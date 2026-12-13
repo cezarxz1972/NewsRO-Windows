@@ -1,0 +1,50 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "NewsRO",
+  "mainBinaryName": "NewsRO",
+  "version": "1.0.0",
+  "identifier": "ro.newsro.windows",
+  "build": {
+    "frontendDist": "../ui"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "label": "main",
+        "title": "NewsRO",
+        "width": 1280,
+        "height": 840,
+        "minWidth": 880,
+        "minHeight": 560,
+        "center": true,
+        "visible": false,
+        "transparent": true,
+        "dragDropEnabled": false,
+        "backgroundThrottling": "suspend",
+        "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate,OptimizationHints,MediaRouter,AutofillServerCommunication,InterestFeedContentSuggestions --disable-background-networking --disable-component-update --disable-domain-reliability --disable-sync --disable-default-apps --disable-breakpad --no-pings --metrics-recording-only --renderer-process-limit=2"
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; img-src 'self' data: thumb: http://thumb.localhost; media-src 'self' blob: media: http://media.localhost; connect-src 'self' ipc: http://ipc.localhost media: http://media.localhost; frame-src https:; style-src 'self' 'unsafe-inline'; script-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'none'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "publisher": "NewsRO",
+    "shortDescription": "Știrile zilei din România, fără reclame",
+    "longDescription": "Digi24, Știrile ProTV, Observator, Agerpres, Kanal D și HotNews, ordonate după importanță, cu Latest în timp real, arhivă completă și Reader fără reclame.",
+    "category": "News",
+    "copyright": "NewsRO",
+    "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.png", "icons/icon.ico"],
+    "windows": {
+      "webviewInstallMode": { "type": "downloadBootstrapper", "silent": true },
+      "nsis": {
+        "installMode": "currentUser",
+        "displayLanguageSelector": false,
+        "languages": ["Romanian", "English"]
+      }
+    }
+  }
+}

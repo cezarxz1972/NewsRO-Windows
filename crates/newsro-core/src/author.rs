@@ -1,0 +1,121 @@
+//! Byline normalization: "Scris de: Ion Popescu | 12.12.2026" → "Ion Popescu".
+
+use crate::text::{collapse_whitespace, normalize, plain_text};
+
+const PREFIXES: &[&str] = &[
+    "scris de", "articol de", "autor:", "autori:", "autorul:", "autor", "redactor:", "redactor", "editor:", "de către",
+    "de catre", "by", "de", "text:", "text de", "foto:", "sursa:",
+];
+
+const TRIM: &[char] = &[' ', ':', '-', '–', '—', '|', ',', '\t', '\n'];
+const EDGE: &[char] = &[' ', ',', '.', ';', ':', '-', '–', '—', '\t', '\n'];
+
+pub fn normalize_author(raw: &str) -> Option<String> {
+    let mut name = plain_text(raw);
+    if name.is_empty() {
+        return None;
+    }
+    loop {
+        let lower = name.to_lowercase();
+        let mut changed = false;
+        for prefix in PREFIXES {
+            if !lower.starts_with(prefix) {
+                continue;
+            }
+            // Byte offsets of a lowercased string may differ from the original; strip by chars.
+            let count = prefix.chars().count();
+            let rest: String = name.chars().skip(count).collect();
+            let next = rest.chars().next();
+            if !(prefix.ends_with(':') || next == Some(' ') || next == Some(':')) {
+                continue;
+            }
+            name = rest.trim_matches(TRIM).to_string();
+            changed = true;
+            break;
+        }
+        if !changed {
+            break;
+        }
+    }
+    if let Some(cut) = name.find(['|', '•']) {
+        name.truncate(cut);
+    }
+    if let Some(pos) = name.to_lowercase().find(" publicat") {
+        // Only cut when the lowercase offset maps to the same byte offset (ASCII prefix).
+        if name.is_char_boundary(pos) {
+            name.truncate(pos);
+        }
+    }
+    let name = collapse_whitespace(name.trim_matches(EDGE));
+    let len = name.chars().count();
+    if !(2..=80).contains(&len) {
+        return None;
+    }
+    let lower = name.to_lowercase();
+    if PREFIXES.iter().any(|p| p.replace(':', "") == lower) {
+        return None;
+    }
+    if lower.contains("http") || lower.contains("www.") || lower.contains('@') {
+        return None;
+    }
+    if name.split(' ').count() > 8 {
+        return None;
+    }
+    if name.chars().all(|c| c.is_ascii_digit() || c.is_ascii_punctuation() || c.is_whitespace()) {
+        return None;
+    }
+    Some(name)
+}
+
+const DESK: &[&str] = &["redactia", "redactie", "agerpres", "digi24", "hotnews", "observator", "kanal d", "stirile protv", "protv", "desk"];
+
+/// True for a newsroom byline ("Redacția", "Digi24.ro") rather than a named journalist.
+pub fn is_desk(name: &str) -> bool {
+    let folded = normalize(name);
+    let folded = crate::text::collapse_whitespace(&folded);
+    DESK.iter().any(|w| folded.contains(w))
+}
+
+/// First named journalist among the candidates, else the first desk byline.
+pub fn best_author<'a, I>(candidates: I) -> Option<String>
+where
+    I: IntoIterator<Item = Option<&'a str>>,
+{
+    let names: Vec<String> = candidates.into_iter().flatten().filter_map(normalize_author).collect();
+    names.iter().find(|n| !is_desk(n)).cloned().or_else(|| names.into_iter().next())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strips_prefixes_dates_and_separators() {
+        assert_eq!(normalize_author("Scris de: Ion Popescu | 12.12.2026").as_deref(), Some("Ion Popescu"));
+        assert_eq!(normalize_author("de Maria Ionescu").as_deref(), Some("Maria Ionescu"));
+        assert_eq!(normalize_author("Autor: Ana Pop • Publicat 10:00").as_deref(), Some("Ana Pop"));
+        assert_eq!(normalize_author("<a href='/autor/x'>Iulia Pop</a>").as_deref(), Some("Iulia Pop"));
+        assert_eq!(normalize_author("By John Smith").as_deref(), Some("John Smith"));
+        assert_eq!(normalize_author("Andrei Ţărână publicat la 12:00").as_deref(), Some("Andrei Ţărână"));
+    }
+
+    #[test]
+    fn rejects_urls_emails_numbers_and_bare_prefixes() {
+        assert_eq!(normalize_author("https://www.facebook.com/digi24"), None);
+        assert_eq!(normalize_author("redactie@digi24.ro"), None);
+        assert_eq!(normalize_author("12.12.2026"), None);
+        assert_eq!(normalize_author("Autor"), None);
+        assert_eq!(normalize_author(""), None);
+        assert_eq!(normalize_author("a b c d e f g h i j"), None);
+    }
+
+    #[test]
+    fn prefers_named_journalists_over_desks() {
+        assert!(is_desk("Redacția Digi24"));
+        assert!(is_desk("Ştirile ProTV"));
+        assert!(!is_desk("Iulia Pop"));
+        assert_eq!(best_author([Some("Redacția"), None, Some("Iulia Pop")]).as_deref(), Some("Iulia Pop"));
+        assert_eq!(best_author([Some("AGERPRES"), None]).as_deref(), Some("AGERPRES"));
+        assert_eq!(best_author([None, Some("")]), None);
+    }
+}

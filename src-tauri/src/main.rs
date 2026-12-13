@@ -1,0 +1,110 @@
+//! NewsRO for Windows: a Tauri v2 shell (native WebView2) around `newsro-core`.
+//!
+//! The window shows a vanilla HTML/CSS/JS frontend. All networking, parsing, ranking, search,
+//! storage, thumbnail downsampling and video resolution run in compiled Rust; the frontend only
+//! renders. When the window is minimized the app cancels background work, drops its in-memory
+//! caches and asks WebView2 to suspend, so idle RAM and CPU drop to near zero.
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod commands;
+mod power;
+mod protocols;
+mod webview;
+
+use std::sync::Arc;
+
+use newsro_core::service::{Engine, EngineConfig};
+use newsro_core::store::Store;
+use tauri::{Emitter, Manager, WindowEvent};
+
+pub struct AppState {
+    pub engine: Arc<Engine>,
+}
+
+fn main() {
+    tauri::Builder::default()
+        // Launching NewsRO.exe again focuses the running window instead of a second WebView2.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.unminimize();
+                let _ = w.show();
+                let _ = w.set_focus();
+            }
+        }))
+        .plugin(tauri_plugin_opener::init())
+        .register_asynchronous_uri_scheme_protocol("thumb", protocols::thumb)
+        .register_asynchronous_uri_scheme_protocol("media", protocols::media)
+        .setup(|app| {
+            let data = app.path().app_data_dir()?;
+            let cache = app.path().app_cache_dir()?.join("thumbs");
+            std::fs::create_dir_all(&data)?;
+            let store = Arc::new(Store::open(&data.join("newsro.sqlite")).map_err(|e| e.to_string())?);
+            let engine = Arc::new(Engine::new(store, Some(&cache), EngineConfig::default()));
+            app.manage(AppState { engine });
+            if let Some(window) = app.get_webview_window("main") {
+                webview::configure(&window);
+                let _ = window.show();
+            }
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            let app = window.app_handle();
+            let Some(state) = app.try_state::<AppState>() else { return };
+            match event {
+                WindowEvent::Resized(_) => {
+                    let minimized = window.is_minimized().unwrap_or(false);
+                    set_active(app, &state, window.label(), !minimized);
+                }
+                WindowEvent::Focused(focused) => {
+                    // Focus changes only pause the frontend's timers; suspension is for minimize.
+                    // Regaining focus always guarantees a resumed renderer.
+                    let _ = app.emit("app-focus", *focused);
+                    if *focused && !window.is_minimized().unwrap_or(false) {
+                        set_active(app, &state, window.label(), true);
+                    }
+                }
+                _ => {}
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::get_feed,
+            commands::get_latest,
+            commands::detect_date,
+            commands::search_local,
+            commands::search_archives,
+            commands::date_archive,
+            commands::get_article,
+            commands::resolve_video,
+            commands::library_list,
+            commands::library_toggle_saved,
+            commands::library_is_saved,
+            commands::library_add_history,
+            commands::library_clear,
+            commands::get_setting,
+            commands::set_setting,
+            commands::power_status,
+            commands::app_info,
+            commands::open_external,
+            commands::set_active,
+        ])
+        .run(tauri::generate_context!())
+        .expect("NewsRO failed to start");
+}
+
+/// Minimized ⇄ restored: suspend or resume background work and the WebView2 renderer.
+pub fn set_active(app: &tauri::AppHandle, state: &AppState, label: &str, active: bool) {
+    let was_paused = state.engine.is_paused();
+    if active == !was_paused {
+        return;
+    }
+    if active {
+        state.engine.resume();
+    } else {
+        state.engine.suspend();
+    }
+    let _ = app.emit("app-active", active);
+    if let Some(w) = app.get_webview_window(label) {
+        webview::set_suspended(&w, !active);
+    }
+}

@@ -1,0 +1,20 @@
+[workspace]
+resolver = "2"
+members = ["crates/newsro-core", "src-tauri"]
+default-members = ["crates/newsro-core", "src-tauri"]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+authors = ["NewsRO"]
+
+[profile.release]
+lto = true
+codegen-units = 1
+opt-level = "s"
+strip = true
+panic = "abort"
+
+[profile.dev.package."*"]
+opt-level = 1

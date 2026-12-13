@@ -1,0 +1,93 @@
+name: Build Windows
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: build-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  test:
+    name: Core tests (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: core
+      - name: cargo test (newsro-core)
+        run: cargo test -p newsro-core --locked
+      - name: cargo clippy (newsro-core)
+        run: cargo clippy -p newsro-core --all-targets --locked -- -D warnings
+
+  build:
+    name: NewsRO.exe + NewsRO-Setup.exe
+    runs-on: windows-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-release
+
+      - name: Install tauri-cli (prebuilt)
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-binstall
+
+      - name: Install tauri-cli
+        shell: pwsh
+        run: cargo binstall -y --force "tauri-cli@^2"
+
+      - name: Shell unit tests (protocols, power)
+        run: cargo test -p newsro --locked
+
+      - name: Build release + NSIS installer
+        working-directory: src-tauri
+        run: cargo tauri build --bundles nsis -- --locked
+
+      - name: Package artifacts
+        shell: pwsh
+        run: |
+          $out = New-Item -ItemType Directory -Force -Path dist
+          $exe = "target/release/NewsRO.exe"
+          if (-not (Test-Path $exe)) { throw "NewsRO.exe not found" }
+          $portable = New-Item -ItemType Directory -Force -Path dist/NewsRO-portable
+          Copy-Item $exe $portable
+          Copy-Item README.md $portable
+          Compress-Archive -Path "$portable/*" -DestinationPath dist/NewsRO-portable-x64.zip -Force
+          $setup = Get-ChildItem target/release/bundle/nsis -Filter *-setup.exe | Select-Object -First 1
+          if (-not $setup) { throw "NSIS installer not found" }
+          Copy-Item $setup.FullName dist/NewsRO-Setup.exe
+          Get-ChildItem dist | Format-Table Name, Length
+
+      - name: Upload portable zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: NewsRO-portable-x64
+          path: dist/NewsRO-portable-x64.zip
+          if-no-files-found: error
+
+      - name: Upload installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: NewsRO-Setup
+          path: dist/NewsRO-Setup.exe
+          if-no-files-found: error

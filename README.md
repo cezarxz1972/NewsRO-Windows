@@ -1,1 +1,74 @@
-# NewsRO-Windows
+# NewsRO for Windows
+
+A native Windows 10/11 news reader for the six big Romanian outlets (Digi24, Știrile ProTV, Observator, Agerpres, Kanal D, HotNews). It is the Windows sibling of the NewsRO macOS app and is built with **Tauri v2**: a small Rust backend and a plain HTML/CSS/JS interface rendered by the system WebView2. No Electron, no frontend framework, no bundled Node.js.
+
+## Download
+
+Every push to `main`, every pull request and every manual run of **Build Windows** produces two downloads:
+
+1. Open the repository's **Actions** tab and pick the latest green **Build Windows** run.
+2. Under **Artifacts**, download one of:
+   - **NewsRO-Setup**: `NewsRO-Setup.exe`, a per-user NSIS installer (no admin rights). It installs the WebView2 runtime silently if it is missing.
+   - **NewsRO-portable-x64**: a zip holding `NewsRO.exe`. Unzip and run. It needs the WebView2 runtime, which Windows 11 and up-to-date Windows 10 already have.
+
+The executables are not code-signed yet, so SmartScreen may ask for confirmation the first time ("More info" → "Run anyway").
+
+## Features
+
+- **Astăzi / Cele mai importante**: stories from all six outlets clustered and ranked (same algorithm as the macOS app), with source pills and coverage lists.
+- **Latest** (pinned above "Actualizat HH:mm:ss"): a newest-first wire from the RSS feeds plus each outlet's "latest" page, with seconds where the outlet publishes them, `NOU` badges, an unread badge and source filters. **Ctrl+R / F5** forces a full refresh that skips every cache. "Auto-refresh 60s" is off by default.
+- **Search**: local SQLite search of everything seen so far, merged with each outlet's own all-time search, with filter chips, Relevanță / Cele mai noi / Cele mai vechi sorting and "Încarcă mai multe rezultate".
+- **Date search**: type `5 dec 2023`, `05.12.2023`, `5 decembrie 2023`, `2023-12-05`, `ieri` or `alaltăieri`, optionally followed by keywords. NewsRO reads the outlets' day archives (sitemaps, WordPress API, Agerpres digests) and shows a "📅 Arhiva: <data>" pill with "◀ Ziua anterioară / Ziua următoare ▶".
+- **Reader View**: clean, ad-free article text with author, reading time, text size and serif controls. Authors are found in the background and saved, so they show everywhere.
+- **Video**: nothing is preloaded; lists only show a ▶ Video badge. In the reader, HLS/MP4 plays in a native `<video>` (hls.js is loaded only on demand) through a Rust proxy that sends the right Referer. Observator streams are resolved with the Observator Referer, with an embedded-player fallback and a "Deschide videoclipul în browser" link. Closing the reader tears down every player.
+- **Saved articles and history**, stored locally.
+- Windows 11 look: Mica backdrop (Windows 11 only), light/dark following the system, Segoe UI Variable.
+
+Keyboard: `Ctrl+K` or `Ctrl+F` search, `F5`/`Ctrl+R` refresh, `Ctrl+S` save, `Ctrl +`/`Ctrl -` text size, `Esc` or `Alt+←` close the reader.
+
+## Memory and battery design
+
+Target: well under 100 MB total RAM in normal use.
+
+- **Thumbnails** are downloaded and downsampled in Rust (240, 640 or 960 px edge, JPEG q78) and served through a custom `thumb` protocol, so the WebView never decodes full-size images. A 15 MB in-memory LRU and a 50 MB on-disk LRU hold them.
+- Lists use lazy images, `content-visibility` and a capped DOM.
+- WebView2 starts with background networking, sync, component updates, translation, crash reporting and other services disabled, and at most two renderer processes.
+- **Minimized**: timers stop, background author lookups are cancelled, the WebView is hidden, its memory target is set to low and it is suspended (`TrySuspend`). Restoring the window resumes it.
+- **Battery**: power state comes from `GetSystemPowerStatus`. Nothing polls while the window is minimized or unfocused, or while Battery Saver is on; auto-refresh pauses itself. Requests time out after 8 s, at most 3 enrichment fetches run at once, and only one instance of the app can run.
+
+## Architecture
+
+```
+crates/newsro-core   pure Rust, no Tauri: networking, parsing, ranking, archives, SQLite, images
+src-tauri            the Tauri shell: commands, thumb/media protocols, power, WebView2 tuning
+ui                   index.html, styles.css, app.js, outlet logos, icons, hls.js (vendored)
+```
+
+- `newsro-core` uses reqwest (rustls with ring, gzip, brotli, HTTP/2), quick-xml, scraper, rusqlite (bundled SQLite), image and chrono-tz (all dates are Europe/Bucharest).
+- Everything the UI does goes through typed `#[tauri::command]`s: `get_feed`, `get_latest`, `search_local`, `search_archives`, `detect_date`, `date_archive`, `get_article`, `resolve_video`, the library commands, `power_status` and `app_info`.
+- Data lives in `%APPDATA%\ro.newsro.windows\newsro.sqlite` (articles, authors, saved, history, settings) and thumbnails in `%LOCALAPPDATA%\ro.newsro.windows\thumbs`.
+
+## Building locally
+
+On Windows 10/11:
+
+1. Install the [Rust toolchain](https://rustup.rs) (stable, MSVC) and the Visual Studio Build Tools with "Desktop development with C++".
+2. Install the Tauri CLI: `cargo install tauri-cli --version "^2" --locked`
+3. From the repository root:
+
+```powershell
+cargo test -p newsro-core          # core tests (also run on Linux/macOS)
+cd src-tauri
+cargo tauri dev                    # run with hot reload of ui/
+cargo tauri build --bundles nsis   # target\release\NewsRO.exe + target\release\bundle\nsis\*-setup.exe
+```
+
+No Node.js is needed: the UI is static files in `ui/`.
+
+## Tests
+
+`cargo test` runs the core suite: unit tests for text folding, Romanian date parsing, feed and sitemap parsing, clustering, search, the SQLite store and image caches, plus integration tests on real captures of all six outlets (feeds, homepages and articles in `crates/newsro-core/tests/fixtures`). The CI workflow runs them on Linux before building on Windows.
+
+## Credits
+
+Outlet names and logos belong to their owners and are shown only to identify the source of each article. hls.js is © its authors, Apache-2.0 (see `ui/vendor/hls.js-LICENSE.txt`).
