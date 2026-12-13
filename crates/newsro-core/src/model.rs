@@ -1,0 +1,262 @@
+//! Shared data types, serialized to the WebView2 frontend as camelCase JSON.
+
+use serde::{Deserialize, Serialize};
+use url::Url;
+
+/// The six Romanian outlets (endpoints verified December 2026).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Source {
+    Digi24,
+    Protv,
+    Observator,
+    Agerpres,
+    Kanald,
+    Hotnews,
+}
+
+impl Source {
+    pub const ALL: [Source; 6] = [
+        Source::Digi24,
+        Source::Protv,
+        Source::Observator,
+        Source::Agerpres,
+        Source::Kanald,
+        Source::Hotnews,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Source::Digi24 => "digi24",
+            Source::Protv => "protv",
+            Source::Observator => "observator",
+            Source::Agerpres => "agerpres",
+            Source::Kanald => "kanald",
+            Source::Hotnews => "hotnews",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Source> {
+        Source::ALL.into_iter().find(|s| s.id() == id)
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Source::Digi24 => "Digi24",
+            Source::Protv => "Știrile ProTV",
+            Source::Observator => "Observator",
+            Source::Agerpres => "Agerpres",
+            Source::Kanald => "Kanal D",
+            Source::Hotnews => "HotNews",
+        }
+    }
+
+    /// RSS feed. Agerpres's /rss redirects to a third-party proxy, so its list comes from the homepage.
+    pub fn rss(self) -> Option<&'static str> {
+        match self {
+            Source::Digi24 => Some("https://www.digi24.ro/rss"),
+            Source::Protv => Some("https://rss.stirileprotv.ro/"),
+            Source::Observator => Some("https://observatornews.ro/rss/"),
+            Source::Agerpres => None,
+            Source::Kanald => Some("https://www.kanald.ro/feed"),
+            Source::Hotnews => Some("https://hotnews.ro/feed"),
+        }
+    }
+
+    pub fn home(self) -> &'static str {
+        match self {
+            Source::Digi24 => "https://www.digi24.ro",
+            Source::Protv => "https://stirileprotv.ro",
+            Source::Observator => "https://observatornews.ro",
+            Source::Agerpres => "https://agerpres.ro",
+            Source::Kanald => "https://www.kanald.ro",
+            Source::Hotnews => "https://hotnews.ro",
+        }
+    }
+
+    fn bare_host(self) -> &'static str {
+        match self {
+            Source::Digi24 => "digi24.ro",
+            Source::Protv => "stirileprotv.ro",
+            Source::Observator => "observatornews.ro",
+            Source::Agerpres => "agerpres.ro",
+            Source::Kanald => "kanald.ro",
+            Source::Hotnews => "hotnews.ro",
+        }
+    }
+
+    /// Outlet of an article URL by host (exact host or a subdomain), or None.
+    pub fn of_url(url: &str) -> Option<Source> {
+        let parsed = Url::parse(url).ok()?;
+        let host = parsed.host_str()?.to_ascii_lowercase();
+        Source::ALL.into_iter().find(|s| {
+            let bare = s.bare_host();
+            host == bare || host.ends_with(&format!(".{bare}"))
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Category {
+    Actualitate,
+    Politica,
+    Economie,
+    Extern,
+    Sport,
+    TechStiinta,
+    Divers,
+}
+
+impl Category {
+    pub fn id(self) -> &'static str {
+        match self {
+            Category::Actualitate => "actualitate",
+            Category::Politica => "politica",
+            Category::Economie => "economie",
+            Category::Extern => "extern",
+            Category::Sport => "sport",
+            Category::TechStiinta => "techStiinta",
+            Category::Divers => "divers",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Category {
+        match id {
+            "actualitate" => Category::Actualitate,
+            "politica" => Category::Politica,
+            "economie" => Category::Economie,
+            "extern" => Category::Extern,
+            "sport" => Category::Sport,
+            "techStiinta" => Category::TechStiinta,
+            _ => Category::Divers,
+        }
+    }
+}
+
+/// How precise a published timestamp is (Latest shows seconds only when the outlet gave them).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Precision {
+    Day = 0,
+    Minute = 1,
+    Second = 2,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Article {
+    /// Canonical URL (no www, query, fragment or trailing slash).
+    pub id: String,
+    pub source: Source,
+    pub title: String,
+    pub summary: String,
+    pub url: String,
+    pub image_url: Option<String>,
+    /// Milliseconds since the Unix epoch.
+    pub published_at: i64,
+    pub category: Category,
+    pub is_noise: bool,
+    pub author: Option<String>,
+    /// Card `▶ Video` badge from the title/URL only (no network, no preloading).
+    pub video: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub precision: Option<Precision>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScoreBreakdown {
+    pub convergence: f64,
+    pub prominence: f64,
+    pub recency: f64,
+    pub noise_penalty: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RankedStory {
+    pub lead: Article,
+    pub related: Vec<Article>,
+    pub score: f64,
+    pub breakdown: ScoreBreakdown,
+    pub source_count: usize,
+    pub homepage_rank: Option<usize>,
+}
+
+impl RankedStory {
+    pub fn sources(&self) -> Vec<Source> {
+        let mut out: Vec<Source> = std::iter::once(&self.lead).chain(&self.related).map(|a| a.source).collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VideoKind {
+    Stream,
+    Embed,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArticleVideo {
+    pub kind: VideoKind,
+    pub url: String,
+    pub embed_url: Option<String>,
+    pub poster_url: Option<String>,
+    pub title: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum Block {
+    Paragraph { text: String },
+    Heading { text: String },
+    Quote { text: String },
+    ListItem { text: String },
+    Image { url: String, caption: Option<String> },
+}
+
+impl Block {
+    pub fn text(&self) -> Option<&str> {
+        match self {
+            Block::Paragraph { text } | Block::Heading { text } | Block::Quote { text } | Block::ListItem { text } => Some(text),
+            Block::Image { .. } => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ExtractionMethod {
+    SourceRules,
+    StructuredData,
+    Readability,
+    FeedSummary,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtractedArticle {
+    pub title: String,
+    pub author: Option<String>,
+    pub published_at: Option<i64>,
+    pub lead_image: Option<String>,
+    pub blocks: Vec<Block>,
+    pub gallery: Vec<String>,
+    pub video: Option<ArticleVideo>,
+    pub method: ExtractionMethod,
+}
+
+impl ExtractedArticle {
+    pub fn word_count(&self) -> usize {
+        self.blocks.iter().filter_map(Block::text).map(|t| t.split_whitespace().count()).sum()
+    }
+
+    pub fn reading_minutes(&self) -> usize {
+        (self.word_count() / 220).max(1)
+    }
+}

@@ -1,0 +1,470 @@
+//! Ad-free Reader View extraction: per-outlet rules, JSON-LD, a readability fallback, video
+//! detection and multi-layer author extraction.
+
+use std::sync::LazyLock;
+
+use ego_tree::NodeId;
+use scraper::{ElementRef, Html, Selector};
+use serde_json::Value;
+
+use crate::author::best_author;
+use crate::dates::parse_romanian_date;
+use crate::model::{ArticleVideo, Block, ExtractedArticle, ExtractionMethod, Source, VideoKind};
+use crate::text::{collapse_whitespace, decode_entities, plain_text};
+use crate::video::{is_stream, is_video_embed, normalize_video_url, observator};
+
+struct Rules {
+    lead: &'static [&'static str],
+    body: &'static [&'static str],
+    author: &'static [&'static str],
+    remove: &'static [&'static str],
+}
+
+fn rules(source: Option<Source>) -> Rules {
+    match source {
+        Some(Source::Digi24) => Rules {
+            lead: &[".article-intro", ".data-app-meta-article > p:first-of-type"],
+            body: &[".entry.data-app-meta-article", "article .entry", ".article-content"],
+            author: &[".author-meta a", ".article-author", "[rel=author]"],
+            remove: &[".article-related", ".related-news", ".entry-video", ".video-player", ".gallery-slider"],
+        },
+        Some(Source::Protv) => Rules {
+            lead: &[".article-content__lead"],
+            body: &[".article-content__text", ".article-text"],
+            author: &[".article-author", "a[href*=\"/autor/\"]"],
+            remove: &[".ai-summary", ".article-summary", ".brands-section", ".suggested-articles", ".main-videoplayer-container"],
+        },
+        Some(Source::Observator) => Rules {
+            lead: &[".header-cnt > p", "article.cnt > p"],
+            body: &["article.cnt", ".center-cnt"],
+            author: &[".article-autor a", ".headline-link"],
+            remove: &[
+                ".lista-linkuri-in-article", ".linkuri-in-article", ".small-news", ".share-nav", ".space-all", ".header-cnt", ".headline-author",
+                "[class*=autor-item]", "[class*=autor-info]",
+            ],
+        },
+        Some(Source::Agerpres) => Rules {
+            lead: &[],
+            body: &[".mx-auto.pt-3", "article .mx-auto"],
+            author: &[".article-author", "[rel=author]"],
+            remove: &[".form-check-reverse", ".news-description"],
+        },
+        Some(Source::Kanald) => Rules {
+            lead: &[".lead-title"],
+            body: &[".article-body.entry-content", ".article-body"],
+            author: &[".author-name", ".article-author", "[rel=author]"],
+            remove: &[".video-wrapper", ".next-slide", ".prev-slide", ".card-body"],
+        },
+        Some(Source::Hotnews) => Rules {
+            lead: &[],
+            body: &[".article-single-content", ".entry-content"],
+            author: &[".author-name", "a[href*=\"/author/\"]", "[rel=author]"],
+            remove: &[".hn-related", ".wp-block-embed", "[class*=hn2-as]"],
+        },
+        None => Rules { lead: &[], body: &["article", "main"], author: &["[rel=author]", ".author"], remove: &[] },
+    }
+}
+
+/// Ads, trackers, cookie banners, newsletter boxes, social widgets and clickbait blocks.
+const GLOBAL_REMOVE: &[&str] = &[
+    "script", "style", "noscript", "iframe", "form", "button", "svg", "ins", "nav", "footer", "aside", "video", "audio", "object", "embed",
+    "[class*=banner]", "[id*=banner]", "[class^=ad-]", "[id^=ad-]", "[id^=div-gpt]", "[class*=adsense]", "[class*=AdSense]",
+    "[class*=advert]", "[class*=dfp]", "[data-ad-slot]", "[class*=outstream]", "[class*=newsletter]", "[class*=cookie]",
+    "[class*=consent]", "[class*=gdpr]", "[class*=share]", "[class*=social]", "[class*=related]", "[class*=recomand]",
+    "[class*=popular]", "[class*=comments]", "[class*=widget]", "[class*=sponsor]", "[class*=promo]", "[class*=taboola]",
+    "[id*=taboola]", "[class*=outbrain]", "[class*=paywall]", "[class*=subscribe]", "[class*=follow]", "[class*=breadcrumb]",
+    "[class*=tags]", "[class*=recommended]", "[class*=most-read]", "[class*=read-also]",
+];
+
+const SECTION_BREAKS: &[&str] = &[
+    "video recomandate", "recomandari", "recomandate", "citeste si", "citeste mai mult", "articole similare", "te ar putea interesa",
+    "mai multe stiri", "cele mai citite", "stiri similare", "vezi si",
+];
+
+const BOILERPLATE: &[&str] = &[
+    "citeste si", "citeste mai mult", "urmareste", "abonea", "descarca aplicatia", "aboneaza", "editor", "sursa foto", "foto shutterstock",
+    "google news", "whatsapp", "te ar putea interesa", "vezi si", "click aici", "loading", "publicitate", "foto ", "video ",
+];
+
+const TITLE_SUFFIXES: &[&str] = &[
+    " - Știrile ProTV", " | Digi24", " - Digi24", " | Observator", " - Observator", " - HotNews.ro", " | HotNews.ro", " - AGERPRES", " | Kanal D",
+    " - Kanal D",
+];
+
+fn sel(s: &str) -> Option<Selector> {
+    Selector::parse(s).ok()
+}
+
+static LD_SEL: LazyLock<Selector> = LazyLock::new(|| Selector::parse(r#"script[type="application/ld+json"]"#).unwrap());
+
+fn element_text(e: ElementRef) -> String {
+    collapse_whitespace(&e.text().collect::<String>())
+}
+
+fn first_text(doc: &Html, selectors: &[&str]) -> Option<String> {
+    selectors.iter().filter_map(|s| sel(s)).find_map(|s| doc.select(&s).next().map(element_text).filter(|t| !t.is_empty()))
+}
+
+fn json_ld(doc: &Html) -> Vec<Value> {
+    doc.select(&LD_SEL)
+        .filter_map(|e| {
+            let raw: String = e.text().collect();
+            serde_json::from_str(raw.trim())
+                .ok()
+                .or_else(|| serde_json::from_str(&raw.replace(['\n', '\r', '\t'], " ")).ok())
+        })
+        .collect()
+}
+
+fn type_contains(v: &Value, needle: &str) -> bool {
+    match v.get("@type") {
+        Some(Value::String(s)) => s.contains(needle),
+        Some(Value::Array(a)) => a.iter().any(|t| t.as_str().is_some_and(|s| s.contains(needle))),
+        _ => false,
+    }
+}
+
+fn video_objects(v: &Value, out: &mut Vec<Value>) {
+    match v {
+        Value::Array(items) => items.iter().for_each(|i| video_objects(i, out)),
+        Value::Object(o) => {
+            if type_contains(v, "VideoObject") {
+                out.push(v.clone());
+            }
+            for key in ["@graph", "video", "associatedMedia", "mainEntity"] {
+                if let Some(n) = o.get(key) {
+                    video_objects(n, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn url_from(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(s.clone()),
+        Value::Array(a) => a.iter().find_map(url_from),
+        Value::Object(o) => o.get("url").and_then(Value::as_str).map(str::to_string),
+        _ => None,
+    }
+}
+
+fn name_from(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(s.clone()),
+        Value::Array(a) => {
+            let names: Vec<String> = a.iter().filter_map(name_from).collect();
+            (!names.is_empty()).then(|| names.join(", "))
+        }
+        Value::Object(o) => o.get("name").and_then(Value::as_str).map(str::to_string),
+        _ => None,
+    }
+}
+
+/// Main video of an article page. Must run before junk removal strips iframes and `<video>`.
+pub fn detect_video(doc: &Html, base: &str, ld: &[Value]) -> Option<ArticleVideo> {
+    let mut objects = Vec::new();
+    ld.iter().for_each(|v| video_objects(v, &mut objects));
+    for o in &objects {
+        let content = o.get("contentUrl").and_then(Value::as_str).and_then(|u| normalize_video_url(u, Some(base)));
+        let embed = o.get("embedUrl").and_then(Value::as_str).and_then(|u| normalize_video_url(u, Some(base)));
+        let poster = o.get("thumbnailUrl").and_then(url_from).and_then(|u| normalize_video_url(&u, Some(base)));
+        let title = o.get("name").and_then(Value::as_str).map(decode_entities);
+        if let Some(content) = content.filter(|c| is_stream(c)) {
+            return Some(ArticleVideo { kind: VideoKind::Stream, url: content, embed_url: embed, poster_url: poster, title });
+        }
+        if let Some(embed) = embed {
+            return Some(ArticleVideo { kind: VideoKind::Embed, url: embed, embed_url: None, poster_url: poster, title });
+        }
+    }
+    let video_sel = sel("video[src], video source[src]")?;
+    for e in doc.select(&video_sel) {
+        let Some(link) = e.value().attr("src").and_then(|s| normalize_video_url(s, Some(base))).filter(|l| is_stream(l)) else { continue };
+        let tag = if e.value().name() == "video" { Some(e) } else { e.parent().and_then(ElementRef::wrap) };
+        let poster = tag.and_then(|t| t.value().attr("poster")).and_then(|p| normalize_video_url(p, Some(base)));
+        return Some(ArticleVideo { kind: VideoKind::Stream, url: link, embed_url: None, poster_url: poster, title: None });
+    }
+    let iframe_sel = sel("iframe")?;
+    for e in doc.select(&iframe_sel) {
+        let src = e.value().attr("src").filter(|s| !s.is_empty()).or_else(|| e.value().attr("data-src")).unwrap_or("");
+        if let Some(link) = normalize_video_url(src, Some(base)).filter(|l| is_video_embed(l)) {
+            return Some(ArticleVideo { kind: VideoKind::Embed, url: link, embed_url: None, poster_url: None, title: None });
+        }
+    }
+    let wrapper = sel(".ivmWrapper[data-guid]")?;
+    let guid = doc.select(&wrapper).next()?.value().attr("data-guid")?;
+    observator::embed_page_url(guid).map(|url| ArticleVideo { kind: VideoKind::Embed, url, embed_url: None, poster_url: None, title: None })
+}
+
+#[derive(Default)]
+struct Structured {
+    headline: Option<String>,
+    body: Option<String>,
+    date: Option<String>,
+    author: Option<String>,
+    image: Option<String>,
+}
+
+fn find_article(v: &Value) -> Option<&Value> {
+    match v {
+        Value::Array(a) => a.iter().find_map(find_article),
+        Value::Object(o) => {
+            if let Some(found) = o.get("@graph").and_then(find_article) {
+                return Some(found);
+            }
+            (type_contains(v, "Article") || type_contains(v, "LiveBlogPosting")).then_some(v)
+        }
+        _ => None,
+    }
+}
+
+fn structured(ld: &[Value]) -> Structured {
+    let mut s = Structured::default();
+    for root in ld {
+        let Some(a) = find_article(root) else { continue };
+        let str_of = |k: &str| a.get(k).and_then(Value::as_str).map(str::to_string);
+        s.headline = s.headline.or_else(|| str_of("headline"));
+        s.body = s.body.or_else(|| str_of("articleBody"));
+        s.date = s.date.or_else(|| str_of("datePublished"));
+        s.author = s.author.or_else(|| a.get("author").and_then(name_from));
+        s.image = s.image.or_else(|| a.get("image").and_then(url_from));
+        if s.body.is_some() {
+            break;
+        }
+    }
+    s
+}
+
+fn meta(doc: &Html, name: &str) -> Option<String> {
+    let s = sel(&format!(r#"meta[property="{name}"], meta[name="{name}"]"#))?;
+    doc.select(&s).next()?.value().attr("content").map(str::trim).filter(|v| !v.is_empty()).map(str::to_string)
+}
+
+fn resolve(raw: &str, base: &str) -> Option<String> {
+    url::Url::parse(base).ok()?.join(raw.trim()).ok().map(|u| u.to_string())
+}
+
+fn image_block(img: ElementRef, caption: Option<String>, base: &str) -> Option<Block> {
+    let raw = ["data-src", "data-lazy-src", "data-original", "src"]
+        .iter()
+        .filter_map(|a| img.value().attr(a))
+        .find(|v| !v.is_empty() && !v.starts_with("data:"))?;
+    let url = resolve(raw, base)?;
+    let lower = url.to_lowercase();
+    if lower.ends_with(".svg") || lower.ends_with(".gif") || lower.contains("logo") || lower.contains("icon") {
+        return None;
+    }
+    if img.value().attr("width").and_then(|w| w.trim().parse::<u32>().ok()).is_some_and(|w| w < 200) {
+        return None;
+    }
+    Some(Block::Image { url, caption: caption.filter(|c| !c.is_empty()) })
+}
+
+fn is_boilerplate(text: &str) -> bool {
+    let n = crate::text::fold(text);
+    n.chars().count() < 140 && BOILERPLATE.iter().any(|p| n.starts_with(p) || n == p.trim())
+}
+
+fn walk(el: ElementRef, base: &str, out: &mut Vec<Block>) {
+    static IMG: LazyLock<Selector> = LazyLock::new(|| Selector::parse("img").unwrap());
+    static FIGCAPTION: LazyLock<Selector> = LazyLock::new(|| Selector::parse("figcaption").unwrap());
+    for child in el.children().filter_map(ElementRef::wrap) {
+        let push = |out: &mut Vec<Block>, make: fn(String) -> Block, t: String| {
+            if t.chars().count() > 1 && !is_boilerplate(&t) {
+                out.push(make(t));
+            }
+        };
+        match child.value().name() {
+            "p" => {
+                for img in child.select(&IMG) {
+                    if let Some(b) = image_block(img, None, base) {
+                        out.push(b);
+                    }
+                }
+                push(out, |text| Block::Paragraph { text }, element_text(child));
+            }
+            "h2" | "h3" | "h4" => push(out, |text| Block::Heading { text }, element_text(child)),
+            "blockquote" => {
+                let q = element_text(child);
+                let l = q.to_lowercase();
+                if !l.contains("pic.twitter.com") && !l.contains("instagram") {
+                    push(out, |text| Block::Quote { text }, q);
+                }
+            }
+            "ul" | "ol" => {
+                for li in child.children().filter_map(ElementRef::wrap).filter(|c| c.value().name() == "li") {
+                    push(out, |text| Block::ListItem { text }, element_text(li));
+                }
+            }
+            "img" => {
+                if let Some(b) = image_block(child, None, base) {
+                    out.push(b);
+                }
+            }
+            "figure" => {
+                let caption = child.select(&FIGCAPTION).next().map(element_text);
+                if let Some(b) = child.select(&IMG).next().and_then(|img| image_block(img, caption, base)) {
+                    out.push(b);
+                }
+            }
+            "table" | "h1" => {}
+            _ => walk(child, base, out),
+        }
+    }
+}
+
+fn blocks_from(el: ElementRef, base: &str) -> Vec<Block> {
+    let mut out = Vec::new();
+    walk(el, base, &mut out);
+    if let Some(cut) = out.iter().position(|b| matches!(b, Block::Heading { text } if SECTION_BREAKS.iter().any(|s| crate::text::fold(text).starts_with(s)))) {
+        out.truncate(cut);
+    }
+    out
+}
+
+fn is_substantial(blocks: &[Block]) -> bool {
+    let paragraphs = blocks.iter().filter(|b| matches!(b, Block::Paragraph { .. })).count();
+    let words: usize = blocks.iter().filter_map(Block::text).map(|t| t.split_whitespace().count()).sum();
+    paragraphs >= 2 && words >= 60
+}
+
+fn densest_block(doc: &Html) -> Option<ElementRef<'_>> {
+    let s = sel("div, article, section, main")?;
+    let mut best = None;
+    let mut best_len = 300;
+    for el in doc.select(&s) {
+        let len: usize = el.children().filter_map(ElementRef::wrap).filter(|c| c.value().name() == "p").map(|p| p.text().map(str::len).sum::<usize>()).sum();
+        if len > best_len {
+            best = Some(el);
+            best_len = len;
+        }
+    }
+    best
+}
+
+fn clean_title(t: &str) -> String {
+    TITLE_SUFFIXES.iter().find_map(|s| t.strip_suffix(s)).unwrap_or(t).to_string()
+}
+
+fn same_image(a: &str, b: &str) -> bool {
+    let last = |u: &str| {
+        url::Url::parse(u)
+            .ok()
+            .and_then(|p| p.path().rsplit('/').next().map(|s| s.rsplit_once('.').map(|x| x.0).unwrap_or(s).to_string()))
+            .unwrap_or_default()
+    };
+    a == b || (!last(a).is_empty() && last(a) == last(b))
+}
+
+/// Author from JSON-LD, meta tags, outlet bylines and generic byline selectors (named
+/// journalists beat desk bylines).
+pub fn find_author(doc: &Html, structured_author: Option<&str>, source: Option<Source>) -> Option<String> {
+    let metas: Vec<String> = ["author", "article:author", "dc.creator", "parsely-author", "sailthru.author"]
+        .iter()
+        .filter_map(|n| meta(doc, n))
+        .filter(|v| !v.to_lowercase().starts_with("http"))
+        .collect();
+    const GENERIC: &[&str] = &[
+        "[rel=author]", "[itemprop=author] [itemprop=name]", "[itemprop=author]", ".byline", ".author-name", ".author", "[class*=autor] a",
+        "a[href*=\"/autor/\"]", "a[href*=\"/author/\"]",
+    ];
+    let from_selectors: Vec<String> = rules(source)
+        .author
+        .iter()
+        .chain(GENERIC)
+        .filter_map(|s| sel(s))
+        .filter_map(|s| doc.select(&s).next().map(element_text))
+        .collect();
+    let candidates = std::iter::once(structured_author)
+        .chain(metas.iter().map(|s| Some(s.as_str())))
+        .chain(from_selectors.iter().map(|s| Some(s.as_str())));
+    best_author(candidates)
+}
+
+/// Lightweight author-only pass for background enrichment (no body extraction).
+pub fn extract_author(html: &str, url: &str) -> Option<String> {
+    let doc = Html::parse_document(html);
+    let sd = structured(&json_ld(&doc));
+    find_author(&doc, sd.author.as_deref(), Source::of_url(url))
+}
+
+fn remove_matching(doc: &mut Html, selectors: &[&str]) {
+    let mut ids: Vec<NodeId> = Vec::new();
+    for s in selectors.iter().filter_map(|s| sel(s)) {
+        ids.extend(doc.select(&s).map(|e| e.id()));
+    }
+    for id in ids {
+        if let Some(mut node) = doc.tree.get_mut(id) {
+            node.detach();
+        }
+    }
+}
+
+/// Clean article from raw HTML; falls back to the feed title/summary when nothing readable is found.
+pub fn extract_article(html: &str, url: &str, fallback_title: &str, fallback_summary: &str) -> ExtractedArticle {
+    let mut doc = Html::parse_document(html);
+    let source = Source::of_url(url);
+    let r = rules(source);
+    let ld = json_ld(&doc);
+    let sd = structured(&ld);
+
+    let h1 = sel("h1").and_then(|s| doc.select(&s).next().map(element_text));
+    let title = [meta(&doc, "og:title").map(|t| clean_title(&t)), sd.headline.clone(), h1]
+        .into_iter()
+        .flatten()
+        .map(|t| decode_entities(&t).trim().to_string())
+        .find(|t| !t.is_empty())
+        .unwrap_or_else(|| fallback_title.to_string());
+    let lead_image = meta(&doc, "og:image").or(sd.image.clone()).and_then(|i| resolve(&i, url));
+    let author = find_author(&doc, sd.author.as_deref(), source);
+    let published_at = meta(&doc, "article:published_time").or(sd.date.clone()).and_then(|d| parse_romanian_date(&d)).map(|p| p.0);
+    let lead_text = first_text(&doc, r.lead).unwrap_or_default();
+    let video = detect_video(&doc, url, &ld);
+
+    remove_matching(&mut doc, GLOBAL_REMOVE);
+    remove_matching(&mut doc, r.remove);
+
+    let mut blocks = Vec::new();
+    let mut method = ExtractionMethod::SourceRules;
+    for s in r.body.iter().filter_map(|s| sel(s)) {
+        let Some(el) = doc.select(&s).next() else { continue };
+        let candidate = blocks_from(el, url);
+        if is_substantial(&candidate) {
+            blocks = candidate;
+            break;
+        }
+    }
+    if !is_substantial(&blocks) {
+        if let Some(body) = sd.body.as_deref().filter(|b| b.chars().count() > 200) {
+            blocks = body.split('\n').map(plain_text).filter(|t| !t.is_empty()).map(|text| Block::Paragraph { text }).collect();
+            method = ExtractionMethod::StructuredData;
+        }
+    }
+    if !is_substantial(&blocks) {
+        if let Some(el) = densest_block(&doc) {
+            blocks = blocks_from(el, url);
+            method = ExtractionMethod::Readability;
+        }
+    }
+    if !is_substantial(&blocks) {
+        let summary = fallback_summary.trim();
+        let blocks = if summary.is_empty() { Vec::new() } else { vec![Block::Paragraph { text: summary.to_string() }] };
+        return ExtractedArticle { title, author, published_at, lead_image, blocks, gallery: Vec::new(), video, method: ExtractionMethod::FeedSummary };
+    }
+    if !lead_text.is_empty() && !blocks.iter().any(|b| matches!(b, Block::Paragraph { text } if *text == lead_text)) {
+        blocks.insert(0, Block::Paragraph { text: lead_text });
+    }
+    let mut gallery = Vec::new();
+    blocks.retain(|b| match b {
+        Block::Image { url: img, .. } => {
+            if lead_image.as_deref().is_some_and(|l| same_image(img, l)) {
+                return false;
+            }
+            gallery.push(img.clone());
+            true
+        }
+        _ => true,
+    });
+    ExtractedArticle { title, author, published_at, lead_image, blocks, gallery, video, method }
+}

@@ -1,0 +1,23 @@
+//! NewsRO core: everything except the window. Pure Rust, compiles and tests on any OS.
+//!
+//! Networking (`reqwest` + rustls), RSS/HTML/JSON-LD parsing, Romanian diacritic folding,
+//! clustering and ranking, Latest wire, all-time archive and exact-day search, author
+//! extraction and persistence (SQLite), thumbnail downsampling and video stream resolution.
+
+pub mod archive;
+pub mod author;
+pub mod dates;
+pub mod extract;
+pub mod images;
+pub mod model;
+pub mod net;
+pub mod parse;
+pub mod ranking;
+pub mod rss;
+pub mod search;
+pub mod service;
+pub mod store;
+pub mod text;
+pub mod video;
+
+pub use model::*;
