@@ -266,3 +266,45 @@ fn kanald_agerpres_observator_and_no_video_pages() {
     let slot = extract_article(bare, OBS, "", "").video.expect("slot");
     assert_eq!(slot.url, "https://observatornews.ro/guid.php?guid=Mk5IrJdtzgk&width=660&height=369");
 }
+
+// ---------- Date edition (Ediție pe dată) ----------
+
+#[test]
+fn date_edition_ranks_with_the_historical_reference_time() {
+    use newsro_core::dates::CalendarDay;
+    // The captured feeds are from 12 Dec 2026. As a "past edition" the reference time is the end
+    // of that day, so recency does not decay to zero (it would against a much later `now`).
+    let day = CalendarDay::containing(CAPTURE);
+    let all: Vec<Article> = Source::ALL.iter().flat_map(|&s| articles(s)).collect();
+    let slugs = homepage_slugs();
+    let config = RankingConfig::default();
+    let stories = rank(&all, &slugs, day.end(), &config);
+    assert!(!stories.is_empty());
+    let top = stories.iter().take(10).filter(|s| s.score > 0.0).count();
+    assert!(top >= 5, "historical reference time must keep scores non-zero");
+    // Against `now` a year later every story has decayed: the reference time is what matters.
+    let stale = rank(&all, &slugs, day.end() + 365 * 86_400_000, &config);
+    assert!(stories[0].breakdown.recency > stale[0].breakdown.recency);
+}
+
+#[test]
+fn iso_and_romanian_date_queries_are_detected() {
+    use newsro_core::dates::parse_date_query;
+    let now = CAPTURE;
+    let a = parse_date_query("2023-02-15", now).expect("iso");
+    let b = parse_date_query("15 februarie 2023", now).expect("long form");
+    assert_eq!(a.day, b.day);
+    assert_eq!(a.day.iso(), "2023-02-15");
+    let c = parse_date_query("15 februarie 2023 ucraina", now).unwrap();
+    assert_eq!(c.keywords.trim(), "ucraina");
+}
+
+#[test]
+fn every_provider_yields_dated_articles_with_precision() {
+    for source in Source::ALL {
+        let list = articles(source);
+        assert!(!list.is_empty(), "{source:?} produced no articles");
+        assert!(list.iter().all(|a| a.source == source));
+        assert!(list.iter().any(|a| a.has_verified_date() || a.precision.is_some()), "{source:?}");
+    }
+}

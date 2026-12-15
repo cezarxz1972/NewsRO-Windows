@@ -8,8 +8,8 @@ Every push to `main`, every pull request and every manual run of **Build Windows
 
 1. Open the repository's **Actions** tab and pick the latest green **Build Windows** run.
 2. Under **Artifacts**, download one of:
-   - **NewsRO-Setup**: `NewsRO-Setup.exe`, a per-user NSIS installer (no admin rights). It installs the WebView2 runtime silently if it is missing.
-   - **NewsRO-portable-x64**: a zip holding `NewsRO.exe`. Unzip and run. It needs the WebView2 runtime, which Windows 11 and up-to-date Windows 10 already have.
+   - **NewsRO-Installer**: `NewsRO-Setup.exe`, a per-user NSIS installer (no admin rights). It installs the WebView2 runtime silently if it is missing.
+   - **NewsRO-Portable**: a zip holding `NewsRO.exe`. Unzip and run. It needs the WebView2 runtime, which Windows 11 and up-to-date Windows 10 already have.
 
 The executables are not code-signed yet, so SmartScreen may ask for confirmation the first time ("More info" → "Run anyway").
 
@@ -24,7 +24,15 @@ The executables are not code-signed yet, so SmartScreen may ask for confirmation
 - **Saved articles and history**, stored locally.
 - Windows 11 look: Mica backdrop (Windows 11 only), light/dark following the system, Segoe UI Variable.
 
-Keyboard: `Ctrl+K` or `Ctrl+F` search, `F5`/`Ctrl+R` refresh, `Ctrl+S` save, `Ctrl +`/`Ctrl -` text size, `Esc` or `Alt+←` close the reader.
+- **Briefing** (Dimineața 00–13, Seara 13–24, Toată ziua) with "Copiază briefing (Markdown)" and "Exportă Markdown (.md)" (native Save dialog).
+- **Ediție pe dată** (right under Briefing): `Știri 15 Februarie 2023` with the Astăzi layout, ranked with that day as the reference time; native date picker, ◀ / ▶ day buttons, shortcuts Ieri / Acum o săptămână / Acum un an, per-source counts and **Reîncearcă**.
+- **ACTUALIZAT** pill when an outlet edits a headline on the same URL (tooltip shows the previous title); **"Se verifică data…"** instead of a guessed "chiar acum"; exact `15 dec. 2026 · 21:37` stamps in search and date editions.
+- **Authors**: fetched on demand for visible cards and all search results (4 concurrent, 6 s, cancellable), then swept in the background; clickable to list a journalist's articles.
+- **Search**: SQLite FTS5 (diacritic folding incl. ş/ţ, prefix, phrase, substring, multi-word AND), pages 1–3 per outlet, "Scanează profund arhiva (toate paginile)" up to page 15 with a live counter and "Oprește scanarea", per-source counts on the chips and Observator hygiene filtering.
+- **Reader**: `Ctrl+F` find bar (Exact toggle, `3 / 17`), `Ctrl+Shift+C` copy menu (citation, Markdown link, clean text, export), "Mod web curat" and "Deschide în browser" for videos, stall recovery.
+- **Stocare & Curățare automată** (Setări): live MB breakdown, 40/60/100 MB cap, Zilnic / La 3 zile / Săptămânal / Doar manual, "Curăță cache-ul acum", "Extinde indexul local". Saved articles, custom logos/sources, alert rules and settings are never deleted.
+
+Keyboard: `Ctrl+K` search, `Ctrl+F` find in the open article, `F5`/`Ctrl+R` refresh, `Ctrl+S` save, `Ctrl +`/`Ctrl -` text size, `Esc` or `Alt+←` close the reader.
 
 ## Memory and battery design
 

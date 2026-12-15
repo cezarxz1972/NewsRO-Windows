@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -15,11 +15,12 @@ use tokio::sync::Semaphore;
 
 use crate::archive::{self, ArchiveStatus, SitemapEntry};
 use crate::dates::{feed_date_has_seconds, now_ms, parse_date_query, CalendarDay, DateQuery};
-use crate::extract::{extract_article, extract_author};
+use crate::extract::{extract_article, extract_page_meta};
+use crate::hygiene::{self, Wanted};
 use crate::images::{self, DiskCache, MemoryCache};
 use crate::model::{Article, ExtractedArticle, Precision, RankedStory, Source};
 use crate::net::Http;
-use crate::parse::{article_from_listing, article_spans, articles_from_items, homepage_articles, homepage_images, ordered_slugs, wordpress_articles};
+use crate::parse::{article_from_listing, article_spans, articles_from_items, homepage_articles, homepage_images, ordered_slugs, search_listing_items, wordpress_articles};
 use crate::ranking::{rank, RankingConfig};
 use crate::rss::parse_rss;
 use crate::search::{self, latest_endpoint, merge_results, merge_wire, search_endpoints, Format, MatchMode, Sort};
@@ -50,13 +51,45 @@ pub struct SearchResult {
     pub page: u32,
     pub failed: Vec<Source>,
     pub with_more: Vec<Source>,
+    /// Exact result count per outlet on this page (shown on every filter chip).
+    pub counts: HashMap<Source, usize>,
     pub articles: Vec<Article>,
+}
+
+/// Live progress of "Scanează profund arhiva (toate paginile)".
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanProgress {
+    pub page: u32,
+    pub max_pages: u32,
+    pub found: usize,
+    pub done: bool,
+    pub cancelled: bool,
+}
+
+/// A hydrated article pushed live to the UI; `evicted` = the post-hydration relevance filter
+/// found it does not match the searched journalist / topic.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HydrationUpdate {
+    pub article: Article,
+    pub evicted: bool,
+}
+
+/// Opened article: the readable content plus the archive row it updated (author + exact date).
+pub struct OpenedArticle {
+    pub content: Arc<ExtractedArticle>,
+    pub updated: Option<Article>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DateArchiveResult {
     pub day: String,
+    /// Same ranking + clustering pipeline as `Astăzi`, with the chosen day as the reference
+    /// timestamp (not `now`, so scores do not decay to zero for historical dates).
+    pub stories: Vec<RankedStory>,
+    pub reference_time: i64,
     pub title: String,
     pub query_text: String,
     pub previous_query: String,
@@ -74,9 +107,14 @@ pub struct EngineConfig {
 
 impl Default for EngineConfig {
     fn default() -> Self {
-        EngineConfig { source_budget: Duration::from_secs(8), enrichment_concurrency: 3 }
+        EngineConfig { source_budget: Duration::from_secs(8), enrichment_concurrency: 4 }
     }
 }
+
+/// Pages fetched per outlet by the first keyword / author search pass.
+pub const INITIAL_PAGES: u32 = 3;
+/// Deepest page of the "Scanează profund arhiva" scan (per outlet).
+pub const DEEP_MAX_PAGES: u32 = 15;
 
 type SitemapCache = Vec<(String, Instant, Arc<Vec<SitemapEntry>>)>;
 
@@ -84,14 +122,25 @@ pub struct Engine {
     http: Http,
     store: Arc<Store>,
     budget: Duration,
-    enrichment: Arc<Semaphore>,
+    /// At most 4 concurrent page / feed / sitemap fetches (battery- and socket-friendly).
+    net: Arc<Semaphore>,
+    /// Hydration (authors + exact dates): batches of 4 concurrent page fetches.
+    hydrate_net: Arc<Semaphore>,
+    /// Thumbnails have their own small pool so images never queue behind feeds.
+    image_net: Arc<Semaphore>,
     decode: Arc<Semaphore>,
     generation: AtomicU64,
+    /// Bumped on every new query / view: cancels in-flight priority-1 hydration of the old one.
+    hydration_epoch: AtomicU64,
+    /// Number of priority-1 hydrations running (the background sweep yields to them).
+    priority_active: AtomicUsize,
     paused: AtomicBool,
     sitemaps: tokio::sync::Mutex<SitemapCache>,
     observator_files: tokio::sync::Mutex<Vec<(u32, String)>>,
     observator_starts: Mutex<HashMap<String, i64>>,
     articles: Mutex<Vec<(String, Arc<ExtractedArticle>)>>,
+    /// The ranked stories of the last feed load (the briefing for today is built from them).
+    last_stories: Mutex<Vec<RankedStory>>,
     memory: MemoryCache,
     disk: Option<DiskCache>,
 }
@@ -106,17 +155,33 @@ impl Engine {
             http: Http::new(config.source_budget),
             store,
             budget: config.source_budget,
-            enrichment: Arc::new(Semaphore::new(config.enrichment_concurrency.max(1))),
+            net: Arc::new(Semaphore::new(config.enrichment_concurrency.max(1))),
+            hydrate_net: Arc::new(Semaphore::new(4)),
+            image_net: Arc::new(Semaphore::new(4)),
             decode: Arc::new(Semaphore::new(2)),
             generation: AtomicU64::new(0),
+            hydration_epoch: AtomicU64::new(0),
+            priority_active: AtomicUsize::new(0),
             paused: AtomicBool::new(false),
             sitemaps: tokio::sync::Mutex::new(Vec::new()),
             observator_files: tokio::sync::Mutex::new(Vec::new()),
             observator_starts: Mutex::new(HashMap::new()),
             articles: Mutex::new(Vec::new()),
+            last_stories: Mutex::new(Vec::new()),
             memory: MemoryCache::new(images::MEMORY_BUDGET),
             disk: cache_dir.and_then(|d| DiskCache::new(d, images::DISK_BUDGET).ok()),
         }
+    }
+
+    /// One bounded fetch: waits for one of the 4 permits, then applies the per-request timeout.
+    async fn net_text(&self, url: &str, force: bool) -> Option<String> {
+        let _permit = self.net.acquire().await.ok()?;
+        within(self.budget, self.http.try_text(url, force)).await.flatten()
+    }
+
+    async fn net_bytes(&self, url: &str, force: bool, headers: &[(&str, &str)], max: usize) -> Option<Vec<u8>> {
+        let _permit = self.net.acquire().await.ok()?;
+        within(self.budget * 2, self.http.get_bytes(url, force, headers, max)).await?.ok()
     }
 
     pub fn store(&self) -> &Arc<Store> {
@@ -172,15 +237,14 @@ impl Engine {
 
     pub async fn load_feed(&self, force: bool) -> FeedResult {
         let now = now_ms();
-        let budget = self.budget;
         let per_source = join_all(Source::ALL.iter().map(|&source| async move {
             let rss = async {
                 match source.rss() {
-                    Some(u) => within(budget, self.http.try_text(u, force)).await.flatten(),
+                    Some(u) => self.net_text(u, force).await,
                     None => None,
                 }
             };
-            let home = async { within(budget, self.http.try_text(source.home(), force)).await.flatten() };
+            let home = async { self.net_text(source.home(), force).await };
             let (rss, home) = tokio::join!(rss, home);
             (source, Self::build_source(source, rss.as_deref(), home.as_deref(), now))
         }))
@@ -198,7 +262,8 @@ impl Engine {
             articles.extend(list);
         }
         let _ = self.store.apply_authors(&mut articles);
-        let _ = self.store.upsert_articles(&articles);
+        // Persists + detects "ACTUALIZAT" revisions + keeps verified dates; the slice is updated in place.
+        let _ = self.store.upsert_articles_at(&mut articles, now);
         let mut stories = rank(&articles, &slugs, now, &RankingConfig::default());
         for st in &mut stories {
             st.lead.summary = truncate(&st.lead.summary, 320);
@@ -206,7 +271,56 @@ impl Engine {
                 r.summary = truncate(&r.summary, 320);
             }
         }
+        *self.last_stories.lock().unwrap_or_else(|e| e.into_inner()) = stories.clone();
         FeedResult { generated_at: now, failed, stories }
+    }
+
+    // ---------- Briefing ----------
+
+    /// The local daily digest for `day` (today: the last feed; any other day: that day's archive
+    /// through the same ranking pipeline). No network beyond the feed / archive itself, no API.
+    pub async fn briefing(&self, day: CalendarDay, period: crate::briefing::BriefingPeriod, sources: &[Source]) -> crate::briefing::DailyBriefing {
+        let now = now_ms();
+        let stories = if day == CalendarDay::containing(now) {
+            let have = self.last_stories.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if have.is_empty() {
+                self.load_feed(false).await.stories
+            } else {
+                have
+            }
+        } else {
+            self.date_archive(&DateQuery { day, keywords: String::new() }, &[]).await.stories
+        };
+        crate::briefing::DailyBriefingBuilder::default().build(&stories, day, period, sources, now)
+    }
+
+    // ---------- Local index extension ----------
+
+    /// "Extinde indexul local (ultimele pagini)": walks the last `days` days of every outlet's
+    /// archive (sitemaps / REST, cached per month) and stores the headlines as lightweight
+    /// metadata rows, so offline search reaches further back. Cancellable, with a progress callback
+    /// `(day_index, days, rows_added)`.
+    pub async fn extend_index<P>(&self, days: u32, cancel: &AtomicBool, mut on_progress: P) -> usize
+    where
+        P: FnMut(u32, u32, usize),
+    {
+        let now = now_ms();
+        let today = CalendarDay::containing(now);
+        let mut added = 0;
+        for i in 0..days {
+            if cancel.load(Ordering::SeqCst) || self.is_paused() {
+                break;
+            }
+            let day = today.adding(-(i as i64));
+            let budget = self.budget * 3;
+            let outcomes = join_all(Source::ALL.iter().map(|&source| async move { within(budget, self.fetch_day(source, day, now)).await })).await;
+            let mut rows: Vec<Article> = outcomes.into_iter().flatten().filter_map(|o| o.0).flat_map(|l| archive::filter_to_day(l, day)).filter(|a| !a.is_noise).collect();
+            let known = self.store.article_count().unwrap_or(0);
+            let _ = self.store.upsert_articles_at(&mut rows, now);
+            added += (self.store.article_count().unwrap_or(known) - known).max(0) as usize;
+            on_progress(i + 1, days, added);
+        }
+        added
     }
 
     // ---------- Latest ----------
@@ -244,16 +358,15 @@ impl Engine {
     /// True force-refresh: RSS + "latest" listings of all outlets concurrently, no caches.
     pub async fn load_latest(&self) -> LatestResult {
         let now = now_ms();
-        let budget = self.budget.min(Duration::from_secs(6));
         let results = join_all(Source::ALL.iter().map(|&source| async move {
             let endpoint = latest_endpoint(source);
             let rss = async {
                 match source.rss() {
-                    Some(u) => within(budget, self.http.try_text(u, true)).await.flatten(),
+                    Some(u) => self.net_text(u, true).await,
                     None => None,
                 }
             };
-            let listing = async { within(budget, self.http.try_text(&endpoint.url, true)).await.flatten() };
+            let listing = async { self.net_text(&endpoint.url, true).await };
             let (rss, listing) = tokio::join!(rss, listing);
             let mut out = Vec::new();
             if let Some(x) = rss {
@@ -269,61 +382,175 @@ impl Engine {
         let mut items = merge_wire(results.into_iter().flat_map(|r| r.1).collect(), now);
         items.truncate(250);
         let _ = self.store.apply_authors(&mut items);
-        let _ = self.store.upsert_articles(&items);
+        let _ = self.store.upsert_articles_at(&mut items, now);
         LatestResult { generated_at: now, failed, items }
     }
 
     // ---------- Search ----------
 
-    pub fn search_local(&self, query: &str, mode: MatchMode, sources: &[Source], sort: Sort) -> Vec<Article> {
-        let found = self.store.search(query, mode, sources, 60).unwrap_or_default();
+    /// The local FTS5 archive (`LIMIT`/`OFFSET` paged in SQLite, never loaded whole into RAM).
+    pub fn search_local(&self, query: &str, mode: MatchMode, sources: &[Source], sort: Sort, offset: usize) -> Vec<Article> {
+        let found = self.store.search(query, mode, sources, 60, offset).unwrap_or_default();
         search::sort_results(found, query, sort)
     }
 
-    /// Live archive search on every selected outlet (no date cutoff), one page at a time.
-    pub async fn search_archives(&self, query: &str, page: u32, sources: &[Source]) -> SearchResult {
-        let now = now_ms();
-        let budget = self.budget;
-        let sources: Vec<Source> = if sources.is_empty() { Source::ALL.to_vec() } else { sources.to_vec() };
-        let results = join_all(sources.iter().map(|&source| async move {
-            let work = async {
-                let mut ok = false;
-                for ep in search_endpoints(source, query, page) {
-                    let Some(text) = self.http.try_text(&ep.url, false).await else { continue };
-                    ok = true;
-                    let articles = match ep.format {
-                        Format::Json => wordpress_articles(&text, source, now),
-                        Format::Html => crate::parse::listing_items(&text, source).iter().map(|i| article_from_listing(i, source, now)).collect(),
-                    };
-                    if !articles.is_empty() {
-                        return Some(articles);
+    /// One page of one outlet's results (None = the outlet did not answer).
+    async fn search_one(&self, source: Source, query: &str, page: u32, now: i64, person: bool) -> Option<Vec<Article>> {
+        let work = async {
+            let mut endpoints: Vec<(String, Format)> = Vec::new();
+            if person {
+                // Real per-source author endpoints first: /autor/ archives, HotNews through the REST author term.
+                endpoints.extend(hygiene::author_endpoints(source, query, page).into_iter().map(|u| (u, Format::Html)));
+                if source == Source::Hotnews {
+                    if let Some(url) = self.hotnews_author_url(query, page).await {
+                        endpoints.push((url, Format::Json));
                     }
                 }
-                ok.then(Vec::new)
-            };
-            (source, within(budget, work).await.flatten())
+            }
+            endpoints.extend(search_endpoints(source, query, page).into_iter().map(|e| (e.url, e.format)));
+            let mut ok = false;
+            for (url, format) in endpoints {
+                let Some(text) = self.net_text(&url, false).await else { continue };
+                ok = true;
+                let articles: Vec<Article> = match format {
+                    Format::Json => wordpress_articles(&text, source, now),
+                    // Sidebars, nav, footers and app banners are cut out before links are extracted.
+                    Format::Html => search_listing_items(&text, source).iter().map(|i| article_from_listing(i, source, now)).collect(),
+                };
+                if !articles.is_empty() {
+                    return Some(articles);
+                }
+            }
+            ok.then(Vec::new)
+        };
+        within(self.budget * 3, work).await.flatten()
+    }
+
+    /// HotNews author archive: the WordPress REST author term (`/users` or `/autori`), then
+    /// `posts?autori=<id>`. None when the term cannot be resolved (plain search is used instead).
+    async fn hotnews_author_url(&self, name: &str, page: u32) -> Option<String> {
+        let e = percent_encoding::utf8_percent_encode(name, percent_encoding::NON_ALPHANUMERIC).to_string();
+        for route in ["users", "autori"] {
+            let url = format!("https://hotnews.ro/wp-json/wp/v2/{route}?search={e}&per_page=5&_fields=id,name");
+            let Some(text) = self.net_text(&url, false).await else { continue };
+            let Ok(serde_json::Value::Array(list)) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
+            let found = list.iter().find(|u| hygiene::author_matches(u.get("name").and_then(|n| n.as_str()), name)).and_then(|u| u.get("id").and_then(|i| i.as_i64()));
+            if let Some(id) = found {
+                let param = if route == "users" { "author" } else { "autori" };
+                return Some(format!(
+                    "https://hotnews.ro/wp-json/wp/v2/posts?{param}={id}&page={page}&per_page=20&orderby=date&_fields={}",
+                    "date,date_gmt,link,title,excerpt,jetpack_featured_media_url,parsely,yoast_head_json"
+                ));
+            }
+        }
+        None
+    }
+
+    /// Pages `pages` of every selected outlet (outlets concurrent, pages of one outlet in order;
+    /// an outlet stops at its first short page). Results are deduplicated and stored.
+    async fn collect_pages(&self, query: &str, sources: &[Source], pages: std::ops::RangeInclusive<u32>, cancel: Option<&AtomicBool>) -> SearchResult {
+        let now = now_ms();
+        let person = hygiene::looks_like_person(query);
+        let first = *pages.start();
+        let results = join_all(sources.iter().map(|&source| {
+            let pages = pages.clone();
+            async move {
+                let mut all: Vec<Article> = Vec::new();
+                let mut more = false;
+                let mut answered = false;
+                for page in pages {
+                    if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+                        break;
+                    }
+                    match self.search_one(source, query, page, now, person).await {
+                        None => break,
+                        Some(list) => {
+                            answered = true;
+                            more = list.len() >= 8;
+                            all.extend(list);
+                            if !more {
+                                break;
+                            }
+                        }
+                    }
+                }
+                (source, answered, more, all)
+            }
         }))
         .await;
         let mut failed = Vec::new();
         let mut with_more = Vec::new();
         let mut all = Vec::new();
-        for (source, r) in results {
-            match r {
-                None => failed.push(source),
-                Some(list) => {
-                    if list.len() >= 8 {
-                        with_more.push(source);
-                    }
-                    all.extend(list);
-                }
+        let mut counts = HashMap::new();
+        for (source, answered, more, list) in results {
+            if !answered {
+                failed.push(source);
             }
+            if more {
+                with_more.push(source);
+            }
+            all.extend(list);
+            counts.insert(source, 0);
         }
         let mut seen = HashSet::new();
         all.retain(|a| seen.insert(a.id.clone()));
         let _ = self.store.apply_authors(&mut all);
-        let _ = self.store.upsert_articles(&all);
+        let _ = self.store.upsert_articles_at(&mut all, now);
+        for a in &all {
+            *counts.entry(a.source).or_insert(0) += 1;
+        }
         let articles = search::sort_results(all, query, Sort::Relevance);
-        SearchResult { query: query.to_string(), page, failed, with_more, articles }
+        SearchResult { query: query.to_string(), page: first, failed, with_more, counts, articles }
+    }
+
+    /// Live archive search on every selected outlet (no date cutoff), one page at a time.
+    pub async fn search_archives(&self, query: &str, page: u32, sources: &[Source]) -> SearchResult {
+        let sources: Vec<Source> = if sources.is_empty() { Source::ALL.to_vec() } else { sources.to_vec() };
+        let mut r = self.collect_pages(query, &sources, page..=page, None).await;
+        r.page = page;
+        r
+    }
+
+    /// First pass of an exhaustive keyword / author search: pages 1–3 of every outlet.
+    pub async fn search_initial(&self, query: &str, sources: &[Source]) -> SearchResult {
+        let sources: Vec<Source> = if sources.is_empty() { Source::ALL.to_vec() } else { sources.to_vec() };
+        let mut r = self.collect_pages(query, &sources, 1..=INITIAL_PAGES, None).await;
+        r.page = INITIAL_PAGES;
+        r
+    }
+
+    /// "Scanează profund arhiva (toate paginile)": pages 4–15 of the outlets that still have more,
+    /// round by round with a live counter, until `cancel` is set ("Oprește scanarea").
+    pub async fn deep_scan<P>(&self, query: &str, sources: &[Source], cancel: &AtomicBool, mut on_progress: P) -> SearchResult
+    where
+        P: FnMut(ScanProgress),
+    {
+        let mut active: Vec<Source> = if sources.is_empty() { Source::ALL.to_vec() } else { sources.to_vec() };
+        let mut merged = SearchResult { query: query.to_string(), page: INITIAL_PAGES, failed: Vec::new(), with_more: Vec::new(), counts: HashMap::new(), articles: Vec::new() };
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut cancelled = false;
+        for page in (INITIAL_PAGES + 1)..=DEEP_MAX_PAGES {
+            if cancel.load(Ordering::SeqCst) || self.is_paused() {
+                cancelled = true;
+                break;
+            }
+            if active.is_empty() {
+                break;
+            }
+            let round = self.collect_pages(query, &active, page..=page, Some(cancel)).await;
+            for a in round.articles {
+                if seen.insert(a.id.clone()) {
+                    *merged.counts.entry(a.source).or_insert(0) += 1;
+                    merged.articles.push(a);
+                }
+            }
+            merged.page = page;
+            active = round.with_more;
+            on_progress(ScanProgress { page, max_pages: DEEP_MAX_PAGES, found: merged.articles.len(), done: false, cancelled: false });
+        }
+        merged.with_more = active;
+        on_progress(ScanProgress { page: merged.page, max_pages: DEEP_MAX_PAGES, found: merged.articles.len(), done: true, cancelled });
+        merged
     }
 
     pub fn detect_date(query: &str) -> Option<DateQuery> {
@@ -344,7 +571,7 @@ impl Engine {
                 statuses.insert(*s, ArchiveStatus::Unavailable { reason: "data este în viitor".into() });
             }
         } else {
-            let budget = self.budget;
+            let budget = self.budget * 3;
             let outcomes = join_all(sources.iter().map(|&source| async move {
                 match within(budget, self.fetch_day(source, day, now)).await {
                     Some(o) => (source, o),
@@ -366,15 +593,26 @@ impl Engine {
         let local = archive::filter_to_day(self.store.between(day.start(), day.next_start(), &sources).unwrap_or_default(), day);
         let mut merged = merge_results(local, articles);
         if !query.keywords.is_empty() {
-            merged.retain(|a| search::matches(a, &query.keywords, MatchMode::All));
+            // Sitemap items carry only slug titles: keep candidates that match now or still await
+            // hydration (the post-hydration relevance filter evicts false positives later).
+            merged.retain(|a| search::matches(a, &query.keywords, MatchMode::All) || !self.store.needs_hydration(std::slice::from_ref(a)).is_empty());
         }
         merged.retain(|a| !a.is_noise);
         merged.sort_by(|a, b| b.published_at.cmp(&a.published_at).then_with(|| b.id.cmp(&a.id)));
         let _ = self.store.apply_authors(&mut merged);
-        let _ = self.store.upsert_articles(&merged);
+        let _ = self.store.upsert_articles_at(&mut merged, now);
+        // The same RankingEngine + clustering as `Astăzi`, ranked against the end of the chosen
+        // day (not `now`), so historical scores do not decay to zero.
+        let reference_time = if day == today { now } else { day.end() };
+        let mut stories = rank(&merged, &HashMap::new(), reference_time, &RankingConfig::default());
+        for st in &mut stories {
+            st.lead.summary = truncate(&st.lead.summary, 320);
+        }
         let next = day.adding(1);
         DateArchiveResult {
             day: day.iso(),
+            stories,
+            reference_time,
             title: day.title(),
             query_text: query.text_for(day),
             previous_query: query.text_for(day.adding(-1)),
@@ -399,7 +637,7 @@ impl Engine {
     async fn hotnews_day(&self, day: CalendarDay, now: i64) -> (Option<Vec<Article>>, Option<ArchiveStatus>) {
         let mut out = Vec::new();
         for page in 1..=4 {
-            let Some(text) = self.http.try_text(&archive::hotnews_url(day, page, 50), false).await else {
+            let Some(text) = self.net_text(&archive::hotnews_url(day, page, 50), false).await else {
                 // WordPress answers 400 past the last page; earlier pages already count.
                 return if page == 1 { (None, Some(ArchiveStatus::Failed)) } else { (Some(out), None) };
             };
@@ -421,7 +659,7 @@ impl Engine {
                 return Some(c.2.clone());
             }
         }
-        let mut data = self.http.get_bytes(url, false, &[], 40 << 20).await.ok()?;
+        let mut data = self.net_bytes(url, false, &[], 40 << 20).await?;
         if archive::is_gzip(&data) {
             data = archive::gunzip(&data, 80 << 20)?;
         }
@@ -463,7 +701,7 @@ impl Engine {
         if let Some(s) = self.observator_starts.lock().unwrap_or_else(|e| e.into_inner()).get(url) {
             return Some(*s);
         }
-        let data = self.http.get_bytes(url, false, &[("Range", "bytes=0-8191")], 1 << 20).await.ok()?;
+        let data = self.net_bytes(url, false, &[("Range", "bytes=0-8191")], 1 << 20).await?;
         let head = &data[..data.len().min(8192)];
         let start = archive::representative_start(&archive::sitemap_entries(head))?;
         self.observator_starts.lock().unwrap_or_else(|e| e.into_inner()).insert(url.to_string(), start);
@@ -477,7 +715,7 @@ impl Engine {
         let files = {
             let mut files = self.observator_files.lock().await;
             if files.is_empty() {
-                let Ok(index) = self.http.get_bytes(archive::OBSERVATOR_INDEX, false, &[], 4 << 20).await else {
+                let Some(index) = self.net_bytes(archive::OBSERVATOR_INDEX, false, &[], 4 << 20).await else {
                     return (None, Some(ArchiveStatus::Failed));
                 };
                 *files = archive::observator_article_sitemaps(&index);
@@ -530,7 +768,7 @@ impl Engine {
             if !tried.insert(number) {
                 break;
             }
-            let Some(html) = self.http.try_text(&archive::agerpres_digest_url(number), false).await else { return (None, Some(ArchiveStatus::Failed)) };
+            let Some(html) = self.net_text(&archive::agerpres_digest_url(number), false).await else { return (None, Some(ArchiveStatus::Failed)) };
             let Some(covered) = archive::agerpres_digest_day(&html) else { return (None, Some(ArchiveStatus::Failed)) };
             if covered == day {
                 return (Some(archive::agerpres_articles(&html, day)), None);
@@ -547,30 +785,52 @@ impl Engine {
 
     // ---------- Reader View ----------
 
-    /// Ad-free article (only the six outlets are fetched). The last 12 are kept for instant re-open.
-    pub async fn article(&self, url: &str, fallback_title: &str, fallback_summary: &str) -> Result<Arc<ExtractedArticle>, String> {
+    /// Ad-free article (only the six outlets are fetched). The last 12 are kept for instant
+    /// re-open. Opening an article immediately writes BOTH its byline and its verified publish
+    /// time back to SQLite (`articles`, `enriched_authors`, `articles_fts`) and stores its text
+    /// (permanent for saved articles, a bounded rolling cache otherwise).
+    pub async fn article(&self, url: &str, fallback_title: &str, fallback_summary: &str) -> Result<OpenedArticle, String> {
         if Source::of_url(url).is_none() {
             return Err("Adresă nepermisă.".into());
         }
         if let Some(hit) = self.articles.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|a| a.0 == url) {
-            return Ok(hit.1.clone());
+            return Ok(OpenedArticle { content: hit.1.clone(), updated: None });
         }
         let html = within(self.budget + Duration::from_secs(1), self.http.get_text(url, false))
             .await
             .ok_or_else(|| "Articolul nu a putut fi încărcat (timp depășit).".to_string())?
             .map_err(|e| format!("Articolul nu a putut fi încărcat: {e}"))?;
         let (u, t, s) = (url.to_string(), fallback_title.to_string(), fallback_summary.to_string());
-        let extracted = tokio::task::spawn_blocking(move || extract_article(&html, &u, &t, &s)).await.map_err(|e| e.to_string())?;
-        if let Some(author) = &extracted.author {
-            let _ = self.store.set_author(&canonical(url), Some(author), now_ms());
+        let (extracted, meta) = tokio::task::spawn_blocking(move || (extract_article(&html, &u, &t, &s), extract_page_meta(&html, &u)))
+            .await
+            .map_err(|e| e.to_string())?;
+        let id = canonical(url);
+        let author = extracted.author.clone().or(meta.author.clone());
+        let published = meta.published.or_else(|| extracted.published_at.map(|p| (p, Precision::Minute)));
+        let page = crate::store::Hydrated { author, published, title: meta.title.clone(), summary: meta.summary.clone(), image: meta.image.clone() };
+        let updated = self.store.record_page(&id, &page, now_ms()).ok().flatten();
+        if extracted.word_count() > 30 {
+            let text = extracted.blocks.iter().filter_map(|b| b.text()).collect::<Vec<_>>().join("\n");
+            let _ = self.store.store_body(&id, &text, now_ms());
         }
-        let extracted = Arc::new(extracted);
+        let content = Arc::new(extracted);
         let mut cache = self.articles.lock().unwrap_or_else(|e| e.into_inner());
-        cache.push((url.to_string(), extracted.clone()));
+        cache.push((url.to_string(), content.clone()));
         if cache.len() > 12 {
             cache.remove(0);
         }
-        Ok(extracted)
+        Ok(OpenedArticle { content, updated })
+    }
+
+    /// The extracted article currently kept in memory (what `Ctrl+F` searches).
+    pub fn cached_article(&self, url: &str) -> Option<Arc<ExtractedArticle>> {
+        self.articles.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|a| a.0 == url).map(|a| a.1.clone())
+    }
+
+    /// `Ctrl+F` in the Reader: headline + every readable block of the open article.
+    pub fn find_in_article(&self, url: &str, query: &str, exact: bool) -> Vec<crate::finder::Match> {
+        let Some(article) = self.cached_article(url) else { return Vec::new() };
+        crate::finder::find(query, &crate::finder::article_segments(&article, None), exact)
     }
 
     /// Observator's signed HLS/MP4 stream, fetched with Observator's Referer/Origin only when the
@@ -602,7 +862,10 @@ impl Engine {
         }
         let referer = Source::of_url(url).map(|s| format!("{}/", s.home())).unwrap_or_default();
         let headers: Vec<(&str, &str)> = if referer.is_empty() { vec![] } else { vec![("Referer", referer.as_str())] };
-        let original = within(self.budget, self.http.get_bytes(url, false, &headers, images::MAX_SOURCE_BYTES)).await?.ok()?;
+        let original = {
+            let _permit = self.image_net.acquire().await.ok()?;
+            within(self.budget, self.http.get_bytes(url, false, &headers, images::MAX_SOURCE_BYTES)).await?.ok()?
+        };
         let _permit = self.decode.acquire().await.ok()?;
         let small = tokio::task::spawn_blocking(move || images::downsample(&original, max_edge)).await.ok()?.ok()?;
         if let Some(disk) = &self.disk {
@@ -611,51 +874,133 @@ impl Engine {
         Some(self.memory.insert(key, small))
     }
 
-    // ---------- Author enrichment ----------
+    // ---------- Hydration (authors + exact dates) ----------
 
-    /// Throttled background author lookups for articles without a byline (max 3 concurrent,
-    /// 6 s each, at most `limit` per round). Stops as soon as the app is hidden, minimized or on
-    /// battery saver (generation bump / pause). `on_found(id, author)` runs for each new byline.
-    pub async fn enrich_authors<F>(self: Arc<Self>, articles: Vec<Article>, limit: usize, on_found: F)
+    /// Starts a new priority-1 hydration generation: a query / view change cancels the previous one.
+    pub fn begin_hydration(&self) -> u64 {
+        self.hydration_epoch.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    fn hydration_cancelled(&self, epoch: u64, generation: u64) -> bool {
+        self.is_paused() || self.generation() != generation || (epoch != 0 && self.hydration_epoch.load(Ordering::SeqCst) != epoch)
+    }
+
+    /// Reads one article page (6 s timeout): byline + exact publish time are written back to
+    /// SQLite immediately. A failed / timed-out fetch records nothing, so it is retried later; a
+    /// successful fetch with no byline is a negative cache entry (each URL fetched at most once).
+    async fn hydrate_one(&self, a: &Article, with_text: bool) -> Option<(Article, Option<String>)> {
+        let html = within(Duration::from_secs(6), self.http.get_text(&a.url, false)).await.and_then(Result::ok)?;
+        let url = a.url.clone();
+        let (meta, text) = tokio::task::spawn_blocking(move || {
+            let meta = extract_page_meta(&html, &url);
+            let text = with_text.then(|| {
+                let article = extract_article(&html, &url, "", "");
+                article.blocks.iter().filter_map(|b| b.text()).collect::<Vec<_>>().join("\n")
+            });
+            (meta, text)
+        })
+        .await
+        .ok()?;
+        let author = meta.author.as_deref().and_then(crate::author::normalize_author);
+        let page = crate::store::Hydrated { author, published: meta.published, title: meta.title.clone(), summary: meta.summary.clone(), image: meta.image.clone() };
+        let updated = self.store.record_page(&a.id, &page, now_ms()).ok().flatten();
+        if let Some(t) = text.as_deref().filter(|t| t.split_whitespace().count() > 30) {
+            let _ = self.store.store_body(&a.id, t, now_ms());
+        }
+        Some((updated.unwrap_or_else(|| a.clone()), text))
+    }
+
+    /// PRIORITY 1: on-demand hydration of the visible cards and ALL loaded search / date-edition
+    /// results missing an author or a verified date. Batches of 4 concurrent fetches, 6 s each,
+    /// cancellable (`begin_hydration` on query change; pause on hide / minimize / Battery Saver).
+    /// With `wanted`, hydrated candidates that do not match the searched journalist / topic are
+    /// reported as `evicted`. `on_update` runs for every article that gained information.
+    pub async fn hydrate<F>(self: Arc<Self>, articles: Vec<Article>, wanted: Option<Wanted>, epoch: u64, on_update: F)
     where
-        F: Fn(String, String) + Send + Sync + 'static,
+        F: Fn(HydrationUpdate) + Send + Sync + 'static,
     {
         let generation = self.generation();
-        let on_found = Arc::new(on_found);
-        let pending: Vec<Article> = articles
-            .into_iter()
-            .filter(|a| a.author.is_none() && matches!(self.store.author(&a.id), Ok(None)))
-            .take(limit)
-            .collect();
+        let on_update = Arc::new(on_update);
+        let pending: HashSet<String> = self.store.needs_hydration(&articles).into_iter().collect();
+        let todo: Vec<Article> = articles.into_iter().filter(|a| pending.contains(&a.id)).collect();
+        if todo.is_empty() {
+            return;
+        }
+        self.priority_active.fetch_add(1, Ordering::SeqCst);
+        let with_text = matches!(wanted, Some(Wanted::Topic(_)));
         let mut tasks = Vec::new();
-        for a in pending {
-            if self.is_paused() || self.generation() != generation {
+        for a in todo {
+            if self.hydration_cancelled(epoch, generation) {
                 break;
             }
-            let Ok(permit) = self.enrichment.clone().acquire_owned().await else { break };
-            if self.is_paused() || self.generation() != generation {
+            let Ok(permit) = self.hydrate_net.clone().acquire_owned().await else { break };
+            if self.hydration_cancelled(epoch, generation) {
                 break;
             }
-            let engine = self.clone();
-            let on_found = on_found.clone();
+            let (engine, on_update, wanted) = (self.clone(), on_update.clone(), wanted.clone());
             tasks.push(tokio::spawn(async move {
                 let _permit = permit;
-                let html = within(Duration::from_secs(6), engine.http.get_text(&a.url, false)).await.and_then(Result::ok);
-                if engine.generation() != generation {
+                let Some((article, text)) = engine.hydrate_one(&a, with_text).await else { return };
+                if engine.hydration_cancelled(epoch, generation) {
                     return;
                 }
-                let Some(html) = html else { return };
-                let url = a.url.clone();
-                let author = tokio::task::spawn_blocking(move || extract_author(&html, &url)).await.ok().flatten();
-                let _ = engine.store.set_author(&a.id, author.as_deref(), now_ms());
-                if let Some(name) = author {
-                    on_found(a.id.clone(), name);
-                }
+                let evicted = wanted.as_ref().is_some_and(|w| !hygiene::is_relevant(&article, true, w, text.as_deref()));
+                on_update(HydrationUpdate { article, evicted });
             }));
-            tokio::time::sleep(Duration::from_millis(150)).await;
         }
         for t in tasks {
             let _ = t.await;
+        }
+        self.priority_active.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    /// PRIORITY 2: background sweep over everything stored (all six outlets, every category, no
+    /// 20–30 item blind spot) that still has no byline check. Yields to priority-1 work and stops
+    /// immediately when the app is hidden, minimized or in Battery Saver (pause / generation bump).
+    pub async fn sweep_authors<F>(self: Arc<Self>, max: usize, on_update: F)
+    where
+        F: Fn(HydrationUpdate) + Send + Sync + 'static,
+    {
+        let generation = self.generation();
+        let mut done = 0;
+        while done < max {
+            let batch = self.store.unchecked_articles(24).unwrap_or_default();
+            if batch.is_empty() {
+                break;
+            }
+            let mut tasks = Vec::new();
+            for a in batch {
+                while self.priority_active.load(Ordering::SeqCst) > 0 {
+                    if self.hydration_cancelled(0, generation) {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                if self.hydration_cancelled(0, generation) {
+                    return;
+                }
+                let Ok(permit) = self.hydrate_net.clone().acquire_owned().await else { return };
+                let engine = self.clone();
+                tasks.push(tokio::spawn(async move {
+                    let _permit = permit;
+                    // Mark the row checked even when the fetch fails once, so a dead URL cannot
+                    // block the sweep forever.
+                    match engine.hydrate_one(&a, false).await {
+                        Some((article, _)) => Some(article),
+                        None => {
+                            let _ = engine.store.set_author(&a.id, None, now_ms());
+                            None
+                        }
+                    }
+                }));
+                done += 1;
+                tokio::time::sleep(Duration::from_millis(120)).await;
+            }
+            for t in tasks {
+                if let Ok(Some(article)) = t.await {
+                    on_update(HydrationUpdate { article, evicted: false });
+                }
+            }
         }
     }
 

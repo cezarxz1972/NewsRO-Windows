@@ -8,7 +8,7 @@ use serde_json::Value;
 use url::Url;
 
 use crate::author::{best_author, normalize_author};
-use crate::dates::{bucharest_time, parse_feed_date, parse_romanian_date};
+use crate::dates::{bucharest_time, feed_date_has_seconds, parse_feed_date, parse_romanian_date};
 use crate::model::{Article, Category, Precision, Source};
 use crate::rss::RssItem;
 use crate::text::{canonical, normalize, plain_text, resolve_url, slug};
@@ -20,30 +20,69 @@ fn path_of(url: &str) -> String {
 }
 
 pub fn classify(source: Source, raw_category: Option<&str>, url: &str) -> Category {
+    classify_with_topics(source, raw_category, url, "", "")
+}
+
+/// Maps each outlet's own taxonomy (RSS `<category>` or URL path) to a [`Category`], then refines
+/// general news into Sănătate / Educație from high-precision headline keywords.
+///
+/// Precedence (most explicit first):
+/// 1. Health / education RSS category or URL section (`Sănătate`, `/sanatate`, `/educatie`, …).
+/// 2. Any other RSS category, then any other URL section (`/politica`, `/sport`, …).
+/// 3. Source defaults (Digi24 `/stiri/…` = Actualitate, Kanal D = Diverse).
+/// 4. Only for the generic buckets (Actualitate / Diverse): headline keywords. One strong signal
+///    ("Ministerul Sănătății", "bacalaureat", "vaccin") or two weak ones ("spital" + "medici",
+///    "școală" + "elevi") are needed, so an accident whose victim was taken to hospital stays
+///    Actualitate. Politics, economy, world, sport and tech are never reclassified by keywords.
+pub fn classify_with_topics(source: Source, raw_category: Option<&str>, url: &str, title: &str, summary: &str) -> Category {
     let raw = normalize(raw_category.unwrap_or(""));
-    if !raw.trim().is_empty() {
-        let has = |w: &str| raw.contains(w);
-        if has("extern") || has("mapamond") || has("international") {
-            return Category::Extern;
-        }
-        if has("politic") {
-            return Category::Politica;
-        }
-        if has("econom") || has("financ") || has("bani") {
-            return Category::Economie;
-        }
-        if has("sport") {
-            return Category::Sport;
-        }
-        if has("stiint") || has("ilikeit") || has("tech") || has("it ") {
-            return Category::TechStiinta;
-        }
-        if ["actual", "social", "eveniment", "vremea", "justit", "sanatat", "educat"].iter().any(|w| has(w)) {
-            return Category::Actualitate;
-        }
-        return Category::Divers;
-    }
+    let raw = raw.trim().to_string();
     let path = path_of(url);
+    if let Some(explicit) = crate::topics::explicit_health_or_education(&raw, &path) {
+        return explicit;
+    }
+    let base = if let Some(c) = from_raw_category(&raw) {
+        c
+    } else if let Some(c) = from_path(&path) {
+        c
+    } else if source == Source::Digi24 && path.starts_with("/stiri/") {
+        Category::Actualitate
+    } else if source == Source::Kanald {
+        Category::Divers
+    } else if raw.is_empty() && source != Source::Digi24 {
+        Category::Actualitate
+    } else {
+        Category::Divers
+    };
+    if !matches!(base, Category::Actualitate | Category::Divers) {
+        return base;
+    }
+    crate::topics::topic(title, summary).unwrap_or(base)
+}
+
+fn from_raw_category(raw: &str) -> Option<Category> {
+    if raw.is_empty() {
+        return None;
+    }
+    let has = |w: &str| raw.contains(w);
+    Some(if has("extern") || has("mapamond") || has("international") {
+        Category::Extern
+    } else if has("politic") {
+        Category::Politica
+    } else if has("econom") || has("financ") || has("bani") {
+        Category::Economie
+    } else if has("sport") {
+        Category::Sport
+    } else if has("stiint") || has("ilikeit") || has("tech") || has("it ") {
+        Category::TechStiinta
+    } else if ["actual", "social", "eveniment", "vremea", "justit"].iter().any(|w| has(w)) {
+        Category::Actualitate
+    } else {
+        Category::Divers
+    })
+}
+
+fn from_path(path: &str) -> Option<Category> {
     const RULES: &[(&str, Category)] = &[
         ("/politica", Category::Politica),
         ("/politic/", Category::Politica),
@@ -63,14 +102,7 @@ pub fn classify(source: Source, raw_category: Option<&str>, url: &str) -> Catego
         ("/eveniment", Category::Actualitate),
         ("/social", Category::Actualitate),
     ];
-    if let Some((_, c)) = RULES.iter().find(|(p, _)| path.contains(p)) {
-        return *c;
-    }
-    match source {
-        Source::Digi24 if path.starts_with("/stiri/") => Category::Actualitate,
-        Source::Kanald | Source::Digi24 => Category::Divers,
-        _ => Category::Actualitate,
-    }
+    RULES.iter().find(|(p, _)| path.contains(p)).map(|(_, c)| *c)
 }
 
 /// Advertorials, horoscopes, promo codes and press releases.
@@ -122,7 +154,7 @@ pub fn make_article(input: ArticleInput) -> Article {
     Article {
         id: canonical(input.url),
         source: input.source,
-        category: classify(input.source, input.raw_category, input.url),
+        category: classify_with_topics(input.source, input.raw_category, input.url, &input.title, &input.summary),
         is_noise: is_noise(&input.title, input.raw_category, input.url),
         video: has_video_hint(input.url, &input.title),
         title: input.title,
@@ -132,6 +164,7 @@ pub fn make_article(input: ArticleInput) -> Article {
         published_at: input.published_at,
         author: input.author,
         precision: None,
+        previous_title: None, previous_summary: None, content_updated_at: None,
     }
 }
 
@@ -153,8 +186,15 @@ pub fn articles_from_items(items: &[RssItem], source: Source, now: i64) -> Vec<A
         }
         let summary = plain_text(if item.description.is_empty() { &item.content_encoded } else { &item.description });
         let raw = (!item.category.is_empty()).then(|| plain_text(&item.category));
-        let published = parse_feed_date(&item.pub_date).unwrap_or(now).min(now);
-        out.push(make_article(ArticleInput {
+        let parsed = parse_feed_date(&item.pub_date);
+        let published = parsed.unwrap_or(now).min(now);
+        let precision = match parsed {
+            Some(_) if feed_date_has_seconds(&item.pub_date) => Precision::Second,
+            Some(_) => Precision::Minute,
+            // Never pretend `now` is a real publish time.
+            None => Precision::Unknown,
+        };
+        let mut article = make_article(ArticleInput {
             url: link,
             title,
             summary,
@@ -163,7 +203,9 @@ pub fn articles_from_items(items: &[RssItem], source: Source, now: i64) -> Vec<A
             source,
             raw_category: raw.as_deref(),
             author: normalize_author(&item.author),
-        }));
+        });
+        article.precision = Some(precision);
+        out.push(article);
     }
     out
 }
@@ -256,7 +298,7 @@ fn img_attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
 
 fn is_icon(v: &str) -> bool {
     let l = v.to_lowercase();
-    l.contains("logo") || l.ends_with(".svg") || l.contains("favicon") || l.contains("avatar")
+    l.contains("logo") || l.ends_with(".svg") || l.contains("favicon") || l.contains("avatar") || crate::hygiene::is_promo_image(v)
 }
 
 fn first_image(text: &str) -> Option<String> {
@@ -352,8 +394,10 @@ pub fn homepage_articles(html: &str, source: Source, now: i64) -> Vec<Article> {
         let ranges = if owning.is_empty() { a.ranges.clone() } else { owning };
         let texts: Vec<&str> = ranges.iter().map(|&(s, e)| cut(html, s, e)).collect();
         let section = Url::parse(&a.url).ok().and_then(|u| u.path_segments().and_then(|mut p| p.next().map(str::to_string))).unwrap_or_default();
-        let published = texts.iter().find_map(|t| stamp_date(t)).or_else(|| url_date(&a.url)).unwrap_or(now).min(now);
-        out.push(make_article(ArticleInput {
+        let stamped = texts.iter().find_map(|t| stamp_date(t));
+        let dated = stamped.map(|ms| (ms, Precision::Minute)).or_else(|| url_date(&a.url).map(|ms| (ms, Precision::Day)));
+        let published = dated.map(|d| d.0).unwrap_or(now).min(now);
+        let mut article = make_article(ArticleInput {
             url: &a.url,
             title: title.clone(),
             summary: texts.iter().find_map(|t| first_paragraph(t)).unwrap_or_default(),
@@ -362,7 +406,9 @@ pub fn homepage_articles(html: &str, source: Source, now: i64) -> Vec<Article> {
             source,
             raw_category: Some(&section),
             author: None,
-        }));
+        });
+        article.precision = Some(dated.map(|d| d.1).unwrap_or(Precision::Unknown));
+        out.push(article);
     }
     out
 }
@@ -412,6 +458,12 @@ pub struct ListingItem {
     pub published: Option<(i64, Precision)>,
 }
 
+/// Search / author / topic result pages: sidebar widgets, navigation, footers and app-download
+/// banners are removed before any link is extracted (see [`crate::hygiene::main_content`]).
+pub fn search_listing_items(html: &str, source: Source) -> Vec<ListingItem> {
+    listing_items(&crate::hygiene::main_content(html), source)
+}
+
 /// Search-result and "latest" listing pages → items with dates and bylines where shown.
 pub fn listing_items(html: &str, source: Source) -> Vec<ListingItem> {
     let spans = article_spans(html, source);
@@ -421,6 +473,7 @@ pub fn listing_items(html: &str, source: Source) -> Vec<ListingItem> {
     let mut out = Vec::new();
     for a in &spans {
         let Some((title, _)) = titles.get(&a.url) else { continue };
+        let title = &crate::hygiene::clean_listing_title(title);
         if title.chars().count() < 15 || !seen.insert(canonical(&a.url)) {
             continue;
         }
@@ -455,7 +508,7 @@ pub fn article_from_listing(item: &ListingItem, source: Source, now: i64) -> Art
         raw_category: None,
         author: item.author.clone(),
     });
-    a.precision = item.published.map(|p| p.1);
+    a.precision = Some(item.published.map(|p| p.1).unwrap_or(Precision::Unknown));
     a
 }
 
@@ -489,8 +542,9 @@ pub fn wordpress_articles(json: &str, source: Source, now: i64) -> Vec<Article> 
                 .and_then(Value::as_str)
                 .and_then(|d| parse_romanian_date(&format!("{d}Z")))
                 .or_else(|| post.get("date").and_then(Value::as_str).and_then(parse_romanian_date))
-                .map(|p| p.0)
-                .unwrap_or(now);
+                .map(|p| p.0);
+            let verified = published.is_some();
+            let published = published.unwrap_or(now);
             let meta = post.pointer("/parsely/meta");
             let a1 = meta.and_then(|m| m.get("author")).and_then(name_from);
             let a2 = meta.and_then(|m| m.get("creator")).and_then(name_from);
@@ -507,7 +561,7 @@ pub fn wordpress_articles(json: &str, source: Source, now: i64) -> Vec<Article> 
                 raw_category: None,
                 author,
             });
-            a.precision = Some(Precision::Second);
+            a.precision = Some(if verified { Precision::Second } else { Precision::Unknown });
             Some(a)
         })
         .collect()

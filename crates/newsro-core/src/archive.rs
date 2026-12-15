@@ -17,6 +17,7 @@ use serde::Serialize;
 
 use crate::dates::{month_number, parse_romanian_date, CalendarDay};
 use crate::model::{Article, Source};
+use crate::model::Precision;
 use crate::parse::{make_article, ArticleInput};
 use crate::text::{canonical, normalize, plain_text, title_from_slug};
 
@@ -272,7 +273,10 @@ pub fn agerpres_articles(html: &str, day: CalendarDay) -> Vec<Article> {
 }
 
 fn day_article(url: &str, title: String, image: Option<String>, published: i64, source: Source) -> Article {
-    make_article(ArticleInput { url, title, summary: String::new(), image_url: image, published_at: published, source, raw_category: None, author: None })
+    let mut a = make_article(ArticleInput { url, title, summary: String::new(), image_url: image, published_at: published, source, raw_category: None, author: None });
+    // The day is verified (sitemap entry filtered to it); the exact time comes from hydration.
+    a.precision = Some(Precision::Day);
+    a
 }
 
 /// Sitemaps also list sections, tags and static pages; keep article-looking URLs only.

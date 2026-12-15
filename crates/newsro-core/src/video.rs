@@ -193,6 +193,198 @@ pub mod observator {
 
 // ---------- HLS proxy rewriting ----------
 
+// ---------- Digi24 ----------
+
+/// Digi24 video pages, checked against a live page (December 2026):
+///
+/// * JSON-LD `VideoObject.contentUrl` is `v1.iw.ro/video/v/<base64>.mp4`, the **untranscoded
+///   original upload** served through a gateway. It is not what Digi24's own player plays, and it
+///   starts, then stalls after about a second.
+/// * The player config is `<script type="text/template" id="video-player-cfg">` with
+///   `{"new-info":{"meta":{"source": <original>, "versions": {"720p.mp4": <transcoded>}, "snapshots": [...]}}}`.
+///   JW Player plays the `versions` rendition (`….mp4.720p.mp4`), a web-optimised MP4. Older pages
+///   put the same `{"meta":…}` JSON in a `data-info` attribute.
+/// * The embeddable player page is `data-embed-base-url-canonical`
+///   (`https://www.digi24.ro/embed/video/<slug>-<id>`).
+///
+/// Stream order: HLS (if ever offered), then the transcoded renditions (720p first, then up to
+/// 1080p, then smaller), and the original upload only as a last resort.
+pub mod digi24 {
+    use scraper::{Html, Selector};
+    use serde_json::Value;
+
+    use url::Url;
+
+    use super::{is_stream, normalize_video_url};
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct PlayerConfig {
+        /// The player's streams, best first.
+        pub streams: Vec<String>,
+        pub embed_url: Option<String>,
+        pub poster_url: Option<String>,
+    }
+
+    pub fn is_digi24(url: &str) -> bool {
+        Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_ascii_lowercase)).is_some_and(|h| {
+            h == "digi24.ro" || h.ends_with(".digi24.ro") || h == "iw.ro" || h.ends_with(".iw.ro")
+        })
+    }
+
+    fn parse_json(text: &str) -> Option<Value> {
+        let trimmed = text.trim();
+        if trimmed.len() >= 200_000 {
+            return None;
+        }
+        // Raw JSON first; then with HTML entities decoded (attributes escaped twice by some CMSs).
+        [trimmed.to_string(), html_escape::decode_html_entities(trimmed).into_owned()]
+            .into_iter()
+            .filter(|c| c.starts_with('{') || c.starts_with('['))
+            .find_map(|c| serde_json::from_str(&c).ok())
+    }
+
+    /// Objects that look like Digi24's player `meta` (a `source` and/or `versions`).
+    fn find_meta(v: &Value, depth: usize, out: &mut Vec<Value>) {
+        if depth >= 6 {
+            return;
+        }
+        match v {
+            Value::Array(a) => a.iter().for_each(|x| find_meta(x, depth + 1, out)),
+            Value::Object(o) => {
+                if o.get("versions").is_some_and(Value::is_object) || o.get("source").is_some_and(Value::is_string) || o.get("sources").is_some_and(Value::is_array) {
+                    out.push(v.clone());
+                } else {
+                    o.values().for_each(|x| find_meta(x, depth + 1, out));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Lower is better: HLS, 720p, 1080p, 480p, 360p, … then unknown labels.
+    pub fn rank_version(label: &str) -> i32 {
+        let lower = label.to_ascii_lowercase();
+        if lower.contains("m3u8") || lower.contains("hls") {
+            return 0;
+        }
+        let height = lower.find('p').and_then(|p| {
+            let digits: String = lower[..p].chars().rev().take_while(char::is_ascii_digit).collect::<Vec<_>>().into_iter().rev().collect();
+            (digits.len() >= 3).then(|| digits.parse::<i32>().ok()).flatten()
+        });
+        match height {
+            None => 500,
+            Some(720) => 10,
+            Some(h) if h > 720 && h <= 1080 => 20,
+            Some(h) if h > 480 && h < 720 => 30,
+            Some(h) if h <= 480 => 40 + (480 - h) / 10,
+            Some(_) => 100, // above 1080p: heavier than a reader needs
+        }
+    }
+
+    fn ranked_streams(meta: &Value, base: &str) -> Vec<String> {
+        let mut ranked: Vec<(i32, String)> = Vec::new();
+        let mut add = |raw: Option<&Value>, rank: i32| {
+            if let Some(u) = raw.and_then(Value::as_str).and_then(|r| normalize_video_url(r, Some(base))).filter(|u| is_stream(u)) {
+                ranked.push((rank, u));
+            }
+        };
+        for key in ["hls", "m3u8", "hlsSource"] {
+            add(meta.get(key), 0);
+        }
+        if let Some(versions) = meta.get("versions").and_then(Value::as_object) {
+            for (label, value) in versions {
+                add(Some(value), rank_version(label));
+            }
+        }
+        if let Some(sources) = meta.get("sources").and_then(Value::as_array) {
+            for s in sources {
+                let label = s.get("label").or_else(|| s.get("res")).and_then(Value::as_str).unwrap_or("");
+                add(s.get("file").or_else(|| s.get("src")), rank_version(label));
+            }
+        }
+        // The original upload: plays, but it is not web-optimised (see module docs).
+        add(meta.get("source"), 900);
+        add(meta.get("file"), 900);
+        ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let mut seen = std::collections::HashSet::new();
+        ranked.into_iter().map(|r| r.1).filter(|u| seen.insert(u.clone())).collect()
+    }
+
+    /// `data-embed-base-url-canonical` on the article body.
+    pub fn embed_url(doc: &Html, base: &str) -> Option<String> {
+        let sel = Selector::parse("[data-embed-base-url-canonical]").ok()?;
+        let raw = doc.select(&sel).next()?.value().attr("data-embed-base-url-canonical")?;
+        normalize_video_url(raw, Some(base)).filter(|u| is_digi24(u))
+    }
+
+    pub fn player_config(doc: &Html, base: &str) -> Option<PlayerConfig> {
+        let mut metas = Vec::new();
+        if let Ok(sel) = Selector::parse(r#"script#video-player-cfg, script[id^="video-player-cfg"]"#) {
+            for s in doc.select(&sel) {
+                if let Some(json) = parse_json(&s.text().collect::<String>()) {
+                    find_meta(&json, 0, &mut metas);
+                }
+            }
+        }
+        if let Ok(sel) = Selector::parse("[data-info]") {
+            for n in doc.select(&sel) {
+                if let Some(json) = n.value().attr("data-info").and_then(parse_json) {
+                    find_meta(&json, 0, &mut metas);
+                }
+            }
+        }
+        let meta = metas.first()?;
+        let streams = ranked_streams(meta, base);
+        if streams.is_empty() {
+            return None;
+        }
+        let poster = meta.get("snapshots").and_then(Value::as_array).and_then(|a| a.iter().find_map(Value::as_str)).and_then(|s| normalize_video_url(s, Some(base)));
+        Some(PlayerConfig { streams, embed_url: embed_url(doc, base), poster_url: poster })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        const PAGE: &str = r#"<html><body data-embed-base-url-canonical="https://www.digi24.ro/embed/video/titlu-123">
+        <script type="application/ld+json">{"@type":"VideoObject","contentUrl":"https://v1.iw.ro/video/v/AAAA.mp4","name":"T"}</script>
+        <script type="text/template" id="video-player-cfg">{"new-info":{"meta":{
+          "source":"https://v1.iw.ro/video/v/AAAA.mp4",
+          "versions":{"360p.mp4":"https://v1.iw.ro/video/v/AAAA.mp4.360p.mp4","720p.mp4":"https://v1.iw.ro/video/v/AAAA.mp4.720p.mp4","1080p.mp4":"https://v1.iw.ro/video/v/AAAA.mp4.1080p.mp4"},
+          "snapshots":["https://v1.iw.ro/snap/1.jpg"]}}}</script></body></html>"#;
+
+        #[test]
+        fn plays_the_transcoded_rendition_not_the_stalling_original() {
+            let doc = Html::parse_document(PAGE);
+            let cfg = player_config(&doc, "https://www.digi24.ro/stiri/x-123").unwrap();
+            assert_eq!(cfg.streams[0], "https://v1.iw.ro/video/v/AAAA.mp4.720p.mp4");
+            assert_eq!(cfg.streams[1], "https://v1.iw.ro/video/v/AAAA.mp4.1080p.mp4");
+            assert_eq!(cfg.streams.last().unwrap(), "https://v1.iw.ro/video/v/AAAA.mp4", "original only as last resort");
+            assert_eq!(cfg.embed_url.as_deref(), Some("https://www.digi24.ro/embed/video/titlu-123"));
+            assert_eq!(cfg.poster_url.as_deref(), Some("https://v1.iw.ro/snap/1.jpg"));
+        }
+
+        #[test]
+        fn older_pages_use_data_info_even_double_escaped() {
+            let html = r#"<div data-info="{&quot;meta&quot;:{&quot;hls&quot;:&quot;https://x.iw.ro/a/index.m3u8&quot;,&quot;versions&quot;:{&quot;720p.mp4&quot;:&quot;https://x.iw.ro/a.720p.mp4&quot;}}}"></div>"#;
+            let cfg = player_config(&Html::parse_document(html), "https://www.digi24.ro/stiri/x-1").unwrap();
+            assert_eq!(cfg.streams[0], "https://x.iw.ro/a/index.m3u8", "HLS first");
+            assert_eq!(cfg.streams.len(), 2);
+            assert!(player_config(&Html::parse_document("<p>fără video</p>"), "https://www.digi24.ro/").is_none());
+        }
+
+        #[test]
+        fn version_ranking() {
+            assert!(rank_version("720p.mp4") < rank_version("1080p.mp4"));
+            assert!(rank_version("1080p.mp4") < rank_version("480p.mp4"));
+            assert!(rank_version("480p.mp4") < rank_version("360p.mp4"));
+            assert!(rank_version("360p.mp4") < rank_version("2160p.mp4") || rank_version("2160p.mp4") == 100);
+            assert_eq!(rank_version("hls"), 0);
+            assert!(is_digi24("https://v1.iw.ro/x") && !is_digi24("https://evil.ro/"));
+        }
+    }
+}
+
 /// Rewrites every URI in an HLS playlist (segments, variant playlists, `URI="…"` attributes of
 /// keys, maps and media) to absolute URLs passed through `proxy`, so a Referer-checking CDN keeps
 /// receiving the Referer for every request the player makes.

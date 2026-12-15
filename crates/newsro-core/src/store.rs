@@ -1,17 +1,28 @@
-//! SQLite persistence (bundled SQLite): every article ever seen (for all-time local search),
-//! enriched authors, the reading library (saved + history) and small settings.
+//! SQLite persistence (bundled SQLite with FTS5): every article ever seen (the all-time local
+//! archive behind search), enriched authors, ACTUALIZAT revisions, read state, the reading
+//! library (saved + history), bounded article bodies and small settings.
+//!
+//! Search runs strictly inside SQLite (`LIMIT`/`OFFSET`), never by loading the table into RAM:
+//! FTS5 prefix/phrase queries for the fast path plus `LIKE '%…%'` for mid-word and 1–2 letter
+//! substrings. Diacritics (including the legacy cedillas ş/ţ) are folded into `title_norm`,
+//! `summary_norm`, `author_norm`, `body_norm`, `source` and `url_slug` columns.
 
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
+use serde::Serialize;
 
-use crate::model::{Article, Category, Source};
-use crate::search::{matches, MatchMode};
-use crate::text::fold;
+use crate::dates::now_ms;
+use crate::model::{Article, Category, Precision, Source};
+use crate::revisions::{is_meaningful_summary_change, is_meaningful_title_change};
+use crate::search::MatchMode;
+use crate::text::{fold, slug, title_from_slug};
 
 pub struct Store {
     conn: Mutex<Connection>,
+    path: Option<PathBuf>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -24,8 +35,14 @@ pub enum StoreError {
 
 pub type Result<T> = std::result::Result<T, StoreError>;
 
-/// Rows kept in the local article cache (newest first); ~25 MB on disk at most.
-const MAX_ARTICLES: i64 = 60_000;
+/// Rows kept in the local article archive (newest first).
+pub const MAX_ARTICLES: i64 = 60_000;
+/// Unsaved article bodies: rolling cache of 7 days / 150 articles. Saved ones are permanent.
+pub const BODY_TTL_MS: i64 = 7 * 24 * 3600 * 1000;
+pub const BODY_MAX_UNSAVED: i64 = 150;
+const SCHEMA_VERSION: i64 = 2;
+/// Per-article body text cap (characters) so one huge page never bloats the database.
+const BODY_MAX_CHARS: usize = 60_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shelf {
@@ -48,58 +65,306 @@ impl Shelf {
     }
 }
 
+/// What reading an article page yields (all optional).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Hydrated {
+    pub author: Option<String>,
+    pub published: Option<(i64, Precision)>,
+    pub title: Option<String>,
+    pub summary: Option<String>,
+    pub image: Option<String>,
+}
+
+/// Live numbers for Settings › Stocare & Curățare automată.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexStats {
+    pub file_bytes: u64,
+    pub fts_bytes: u64,
+    pub articles: i64,
+    pub with_body: i64,
+    pub saved: i64,
+    pub per_source: HashMap<String, i64>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CapReport {
+    pub bodies_stripped: usize,
+    pub rows_deleted: usize,
+}
+
+/// What the SQL search needs from the user's text.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ParsedQuery {
+    /// Folded single words (prefix / substring matched, all required).
+    pub words: Vec<String>,
+    /// Folded quoted phrases (matched as a phrase / substring).
+    pub phrases: Vec<String>,
+}
+
+impl ParsedQuery {
+    pub fn parse(text: &str) -> ParsedQuery {
+        let mut q = ParsedQuery::default();
+        let mut rest = text;
+        while let Some(start) = rest.find('"') {
+            let (before, after) = rest.split_at(start);
+            q.words.extend(crate::search::terms(before));
+            match after[1..].find('"') {
+                Some(end) => {
+                    let phrase = fold(&after[1..1 + end]);
+                    if !phrase.is_empty() {
+                        q.phrases.push(phrase);
+                    }
+                    rest = &after[end + 2..];
+                }
+                None => {
+                    rest = &after[1..];
+                    break;
+                }
+            }
+        }
+        q.words.extend(crate::search::terms(rest));
+        q
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.words.is_empty() && self.phrases.is_empty()
+    }
+}
+
+const ARTICLE_COLUMNS: &str = "a.id, a.source, a.title, a.summary, a.url, a.image_url, a.published_at, a.category, a.is_noise, a.author, a.video, \
+     a.precision, a.previous_title, a.previous_summary, a.content_updated_at";
+
+fn precision_to_i(p: Option<Precision>) -> Option<i64> {
+    p.map(|p| p as i64)
+}
+
+fn precision_from_i(i: Option<i64>) -> Option<Precision> {
+    i.map(|v| match v {
+        0 => Precision::Unknown,
+        1 => Precision::Day,
+        2 => Precision::Minute,
+        _ => Precision::Second,
+    })
+}
+
+fn escape_like(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+}
+
+fn fts_quote(term: &str) -> String {
+    format!("\"{}\"", term.replace('"', ""))
+}
+
 impl Store {
     pub fn open(path: &Path) -> Result<Store> {
-        Self::init(Connection::open(path)?)
+        let conn = Connection::open(path)?;
+        Self::init(conn, Some(path.to_path_buf()))
     }
 
     pub fn in_memory() -> Result<Store> {
-        Self::init(Connection::open_in_memory()?)
+        Self::init(Connection::open_in_memory()?, None)
     }
 
-    fn init(conn: Connection) -> Result<Store> {
+    fn init(conn: Connection, path: Option<PathBuf>) -> Result<Store> {
         // Small page cache and no mmap: the store must not grow the app's working set.
-        conn.execute_batch(
-            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-1024; PRAGMA mmap_size=0; PRAGMA temp_store=FILE;
-             CREATE TABLE IF NOT EXISTS articles (
-                id TEXT PRIMARY KEY, source TEXT NOT NULL, title TEXT NOT NULL, summary TEXT NOT NULL, url TEXT NOT NULL,
-                image_url TEXT, published_at INTEGER NOT NULL, category TEXT NOT NULL, is_noise INTEGER NOT NULL,
-                author TEXT, video INTEGER NOT NULL, folded TEXT NOT NULL);
-             CREATE INDEX IF NOT EXISTS articles_published ON articles(published_at DESC);
-             CREATE TABLE IF NOT EXISTS authors (id TEXT PRIMARY KEY, author TEXT, checked_at INTEGER NOT NULL);
-             CREATE TABLE IF NOT EXISTS library (shelf TEXT NOT NULL, id TEXT NOT NULL, json TEXT NOT NULL, at INTEGER NOT NULL,
-                PRIMARY KEY (shelf, id));
-             CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
-        )?;
-        Ok(Store { conn: Mutex::new(conn) })
+        // auto_vacuum must be set before the first page is written (or followed by a VACUUM) so
+        // that files can really shrink on disk after cleanups.
+        conn.execute_batch("PRAGMA auto_vacuum=INCREMENTAL;")?;
+        let auto_vacuum: i64 = conn.query_row("PRAGMA auto_vacuum", [], |r| r.get(0))?;
+        if auto_vacuum != 2 {
+            conn.execute_batch("VACUUM;")?;
+        }
+        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-1024; PRAGMA mmap_size=0; PRAGMA temp_store=FILE;")?;
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        let store = Store { conn: Mutex::new(conn), path };
+        if version < SCHEMA_VERSION {
+            store.migrate(version)?;
+        }
+        Ok(store)
+    }
+
+    fn migrate(&self, from: i64) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        if from < 1 {
+            // Version 0 is either empty or the first scaffold (articles with a `folded` column and
+            // an `authors` table): the article cache is disposable, authors are carried over.
+            let legacy: bool = tx.query_row("SELECT COUNT(*) FROM pragma_table_info('articles') WHERE name='folded'", [], |r| r.get::<_, i64>(0))? > 0;
+            let mut legacy_authors = Vec::new();
+            if legacy {
+                let mut stmt = tx.prepare("SELECT id, author, checked_at FROM authors")?;
+                legacy_authors = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, i64>(2)?)))?.flatten().collect();
+                drop(stmt);
+                tx.execute_batch("DROP TABLE articles; DROP TABLE authors;")?;
+            }
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS articles (
+                    id TEXT PRIMARY KEY, source TEXT NOT NULL, title TEXT NOT NULL, summary TEXT NOT NULL, url TEXT NOT NULL,
+                    image_url TEXT, published_at INTEGER NOT NULL, category TEXT NOT NULL, is_noise INTEGER NOT NULL,
+                    author TEXT, video INTEGER NOT NULL, precision INTEGER,
+                    previous_title TEXT, previous_summary TEXT, content_updated_at INTEGER,
+                    author_checked_at INTEGER, read_at INTEGER, saved_at INTEGER, body_text TEXT, body_at INTEGER);
+                 CREATE INDEX IF NOT EXISTS articles_published ON articles(published_at DESC);
+                 CREATE INDEX IF NOT EXISTS articles_body ON articles(body_at) WHERE body_text IS NOT NULL;
+                 CREATE TABLE IF NOT EXISTS enriched_authors (id TEXT PRIMARY KEY, author TEXT, checked_at INTEGER NOT NULL);
+                 CREATE VIRTUAL TABLE IF NOT EXISTS articles_fts USING fts5(
+                    title_norm, summary_norm, author_norm, body_norm, source, url_slug, tokenize='unicode61', prefix='2 3');
+                 CREATE TABLE IF NOT EXISTS library (shelf TEXT NOT NULL, id TEXT NOT NULL, json TEXT NOT NULL, at INTEGER NOT NULL,
+                    PRIMARY KEY (shelf, id));
+                 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+            )?;
+            for (id, author, at) in legacy_authors {
+                tx.execute("INSERT OR IGNORE INTO enriched_authors (id, author, checked_at) VALUES (?1, ?2, ?3)", params![id, author, at])?;
+            }
+        }
+        tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
+        tx.commit()?;
+        Ok(())
     }
 
     fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Inserts or refreshes articles; a known author is never replaced by a missing one.
-    pub fn upsert_articles(&self, articles: &[Article]) -> Result<()> {
+    // ---------- FTS maintenance ----------
+
+    fn reindex(conn: &Connection, rowid: i64) -> rusqlite::Result<()> {
+        conn.execute("DELETE FROM articles_fts WHERE rowid = ?1", params![rowid])?;
+        let row = conn
+            .query_row(
+                "SELECT title, summary, author, body_text, source, url FROM articles WHERE rowid = ?1",
+                params![rowid],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                    ))
+                },
+            )
+            .optional()?;
+        if let Some((title, summary, author, body, source, url)) = row {
+            conn.execute(
+                "INSERT INTO articles_fts (rowid, title_norm, summary_norm, author_norm, body_norm, source, url_slug) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                params![
+                    rowid,
+                    fold(&title),
+                    fold(&summary),
+                    fold(author.as_deref().unwrap_or("")),
+                    fold(body.as_deref().unwrap_or("")),
+                    fold(Source::from_id(&source).map(Source::display_name).unwrap_or(&source)),
+                    fold(&slug(&url)),
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
+    // ---------- Articles ----------
+
+    /// Inserts or refreshes articles and tracks edits ("ACTUALIZAT"); see [`Store::upsert_articles_at`].
+    pub fn upsert_articles(&self, articles: &mut [Article]) -> Result<usize> {
+        self.upsert_articles_at(articles, now_ms())
+    }
+
+    /// Inserts or refreshes articles.
+    ///
+    /// * A known author is never replaced by a missing one.
+    /// * A date never gets less certain: an `Unknown`-precision timestamp does not overwrite a
+    ///   verified one, and a more precise one wins over a less precise one.
+    /// * A meaningful headline/summary change on the same canonical URL is recorded as
+    ///   `previous_title` / `previous_summary` + `content_updated_at` (whitespace, quotes, entities
+    ///   and sitemap slug titles are ignored). The incoming slice is updated in place so the UI
+    ///   sees the badge immediately. Returns how many articles were detected as revised.
+    pub fn upsert_articles_at(&self, articles: &mut [Article], now: i64) -> Result<usize> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        {
-            let mut stmt = tx.prepare_cached(
-                "INSERT INTO articles (id, source, title, summary, url, image_url, published_at, category, is_noise, author, video, folded)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
-                 ON CONFLICT(id) DO UPDATE SET title=excluded.title,
-                    summary=CASE WHEN excluded.summary <> '' THEN excluded.summary ELSE articles.summary END,
+        let mut revised = 0;
+        for a in articles.iter_mut() {
+            let existing = tx
+                .query_row(
+                    "SELECT rowid, title, summary, previous_title, previous_summary, content_updated_at, precision, published_at, author FROM articles WHERE id = ?1",
+                    params![a.id],
+                    |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, Option<String>>(3)?,
+                            r.get::<_, Option<String>>(4)?,
+                            r.get::<_, Option<i64>>(5)?,
+                            r.get::<_, Option<i64>>(6)?,
+                            r.get::<_, i64>(7)?,
+                            r.get::<_, Option<String>>(8)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let mut title = a.title.clone();
+            let mut summary = a.summary.clone();
+            let (mut prev_title, mut prev_summary, mut updated_at) = (a.previous_title.clone(), a.previous_summary.clone(), a.content_updated_at);
+            if let Some((_, old_title, old_summary, p_title, p_summary, p_at, old_prec, old_published, old_author)) = &existing {
+                prev_title = p_title.clone().or(prev_title);
+                prev_summary = p_summary.clone().or(prev_summary);
+                updated_at = p_at.or(updated_at);
+                let placeholder = *old_title == title_from_slug(&a.url);
+                if !placeholder && is_meaningful_title_change(old_title, &a.title) {
+                    prev_title = Some(old_title.clone());
+                    updated_at = Some(now);
+                } else if !placeholder && !is_meaningful_title_change(old_title, &a.title) {
+                    // Whitespace / quote / entity noise: keep the stored wording (no flip-flopping).
+                    a.title = old_title.clone();
+                }
+                if !placeholder && is_meaningful_summary_change(old_summary, &a.summary) {
+                    prev_summary = Some(old_summary.clone());
+                    updated_at = Some(now);
+                }
+                if updated_at != *p_at {
+                    revised += 1;
+                }
+                if a.summary.is_empty() {
+                    summary = old_summary.clone();
+                }
+                // Dates never get less certain.
+                let old_p = precision_from_i(*old_prec).unwrap_or(Precision::Second);
+                let new_p = a.precision.unwrap_or(Precision::Second);
+                if new_p < old_p {
+                    a.published_at = *old_published;
+                    a.precision = precision_from_i(*old_prec);
+                } else if new_p == old_p {
+                    a.published_at = a.published_at.min(*old_published);
+                }
+                if a.author.is_none() {
+                    a.author = old_author.clone();
+                }
+                title = a.title.clone();
+            }
+            a.previous_title = prev_title.clone();
+            a.previous_summary = prev_summary.clone();
+            a.content_updated_at = updated_at;
+            a.summary = summary.clone();
+            tx.execute(
+                "INSERT INTO articles (id, source, title, summary, url, image_url, published_at, category, is_noise, author, video, precision,
+                    previous_title, previous_summary, content_updated_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
+                 ON CONFLICT(id) DO UPDATE SET title=excluded.title, summary=excluded.summary,
                     image_url=COALESCE(excluded.image_url, articles.image_url),
                     author=COALESCE(excluded.author, articles.author),
-                    published_at=MIN(articles.published_at, excluded.published_at),
-                    folded=excluded.folded",
-            )?;
-            for a in articles {
-                let folded = fold(&format!("{} {} {}", a.title, a.summary, a.author.as_deref().unwrap_or("")));
-                stmt.execute(params![
+                    published_at=excluded.published_at, precision=excluded.precision,
+                    category=excluded.category, is_noise=excluded.is_noise,
+                    previous_title=excluded.previous_title, previous_summary=excluded.previous_summary,
+                    content_updated_at=excluded.content_updated_at",
+                params![
                     a.id,
                     a.source.id(),
-                    a.title,
-                    a.summary,
+                    title,
+                    summary,
                     a.url,
                     a.image_url,
                     a.published_at,
@@ -107,16 +372,38 @@ impl Store {
                     a.is_noise,
                     a.author,
                     a.video,
-                    folded
-                ])?;
-            }
+                    precision_to_i(a.precision),
+                    prev_title,
+                    prev_summary,
+                    updated_at
+                ],
+            )?;
+            let rowid: i64 = tx.query_row("SELECT rowid FROM articles WHERE id = ?1", params![a.id], |r| r.get(0))?;
+            Self::reindex(&tx, rowid)?;
         }
-        tx.execute(
-            "DELETE FROM articles WHERE id IN (SELECT id FROM articles ORDER BY published_at DESC LIMIT -1 OFFSET ?1)",
-            params![MAX_ARTICLES],
-        )?;
+        // Rolling archive cap: oldest unsaved rows go first.
+        let count: i64 = tx.query_row("SELECT COUNT(*) FROM articles", [], |r| r.get(0))?;
+        if count > MAX_ARTICLES + 500 {
+            Self::delete_oldest(&tx, count - MAX_ARTICLES)?;
+        }
         tx.commit()?;
-        Ok(())
+        Ok(revised)
+    }
+
+    fn delete_oldest(conn: &Connection, n: i64) -> rusqlite::Result<usize> {
+        let ids: Vec<i64> = {
+            let mut stmt = conn.prepare(
+                "SELECT rowid FROM articles WHERE saved_at IS NULL AND id NOT IN (SELECT id FROM library WHERE shelf = 'saved')
+                 ORDER BY published_at ASC LIMIT ?1",
+            )?;
+            let rows: Vec<i64> = stmt.query_map(params![n], |r| r.get(0))?.flatten().collect();
+            rows
+        };
+        for rowid in &ids {
+            conn.execute("DELETE FROM articles_fts WHERE rowid = ?1", params![rowid])?;
+            conn.execute("DELETE FROM articles WHERE rowid = ?1", params![rowid])?;
+        }
+        Ok(ids.len())
     }
 
     fn row_to_article(row: &rusqlite::Row) -> rusqlite::Result<Article> {
@@ -134,40 +421,119 @@ impl Store {
             is_noise: row.get(8)?,
             author: row.get(9)?,
             video: row.get(10)?,
-            precision: None,
+            precision: precision_from_i(row.get(11)?),
+            previous_title: row.get(12)?,
+            previous_summary: row.get(13)?,
+            content_updated_at: row.get(14)?,
         })
     }
 
-    /// Diacritic-insensitive search over everything ever cached (no date cutoff).
-    pub fn search(&self, query: &str, mode: MatchMode, sources: &[Source], limit: usize) -> Result<Vec<Article>> {
-        let terms = crate::search::terms(query);
-        let Some(longest) = terms.iter().max_by_key(|t| t.len()) else { return Ok(Vec::new()) };
+    pub fn get(&self, id: &str) -> Result<Option<Article>> {
         let conn = self.conn();
-        let mut stmt = conn.prepare_cached(
-            "SELECT id, source, title, summary, url, image_url, published_at, category, is_noise, author, video
-             FROM articles WHERE folded LIKE ?1 ESCAPE '\\' ORDER BY published_at DESC LIMIT 2000",
-        )?;
-        let pattern = format!("%{}%", longest.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
-        let rows = stmt.query_map(params![pattern], Self::row_to_article)?;
-        let mut out = Vec::new();
-        for a in rows.flatten() {
-            if (sources.is_empty() || sources.contains(&a.source)) && !a.is_noise && matches(&a, query, mode) {
-                out.push(a);
-                if out.len() >= limit {
-                    break;
+        Ok(conn.query_row(&format!("SELECT {ARTICLE_COLUMNS} FROM articles a WHERE a.id = ?1"), params![id], Self::row_to_article).optional()?)
+    }
+
+    /// Fills revision info and verified dates for freshly parsed articles from the archive.
+    pub fn apply_known(&self, articles: &mut [Article]) -> Result<()> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare_cached("SELECT author, previous_title, previous_summary, content_updated_at FROM articles WHERE id = ?1")?;
+        for a in articles.iter_mut() {
+            if let Some((author, pt, ps, cu)) = stmt
+                .query_row(params![a.id], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, Option<i64>>(3)?)))
+                .optional()?
+            {
+                if a.author.is_none() {
+                    a.author = author;
+                }
+                a.previous_title = a.previous_title.take().or(pt);
+                a.previous_summary = a.previous_summary.take().or(ps);
+                a.content_updated_at = a.content_updated_at.or(cu);
+            }
+        }
+        Ok(())
+    }
+
+    // ---------- Search (all inside SQLite) ----------
+
+    fn column_for(mode: MatchMode) -> Option<&'static str> {
+        match mode {
+            MatchMode::All => None,
+            MatchMode::Title => Some("title_norm"),
+            MatchMode::Author => Some("author_norm"),
+        }
+    }
+
+    /// Diacritic-insensitive search over everything ever stored (no date cutoff), `limit`/`offset`
+    /// paged in SQL. Fast path: FTS5 prefix/phrase `MATCH`. Words that are only a fragment of a
+    /// longer word ("ohan" in "Iohannis", or 1–2 letters) fall back to `LIKE '%…%'`. Every word
+    /// must match (AND), in any of the columns (or only title/author per `mode`).
+    pub fn search(&self, query: &str, mode: MatchMode, sources: &[Source], limit: usize, offset: usize) -> Result<Vec<Article>> {
+        let parsed = ParsedQuery::parse(query);
+        if parsed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn();
+        let want = limit + offset;
+        let source_sql = if sources.is_empty() {
+            String::new()
+        } else {
+            format!(" AND a.source IN ({})", sources.iter().map(|s| format!("'{}'", s.id())).collect::<Vec<_>>().join(","))
+        };
+        let mut found: Vec<Article> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+
+        // 1. FTS5 prefix / phrase match.
+        let mut parts: Vec<String> = parsed.words.iter().map(|w| format!("{}*", fts_quote(w))).collect();
+        parts.extend(parsed.phrases.iter().map(|p| fts_quote(p)));
+        let mut expr = parts.join(" AND ");
+        if let Some(col) = Self::column_for(mode) {
+            expr = format!("{{{col}}} : ({expr})");
+        }
+        let sql = format!(
+            "SELECT {ARTICLE_COLUMNS} FROM articles_fts f JOIN articles a ON a.rowid = f.rowid
+             WHERE articles_fts MATCH ?1 AND a.is_noise = 0{source_sql} ORDER BY a.published_at DESC LIMIT ?2"
+        );
+        if let Ok(mut stmt) = conn.prepare(&sql) {
+            if let Ok(rows) = stmt.query_map(params![expr, want as i64], Self::row_to_article) {
+                for a in rows.flatten() {
+                    seen.insert(a.id.clone());
+                    found.push(a);
                 }
             }
         }
-        Ok(out)
+
+        // 2. Substring fallback (mid-word fragments, 1–2 letters), still inside SQLite.
+        if found.len() < want {
+            let columns = match Self::column_for(mode) {
+                Some(c) => c.to_string(),
+                None => "(f.title_norm || ' ' || f.summary_norm || ' ' || f.author_norm || ' ' || f.body_norm || ' ' || f.source || ' ' || f.url_slug)".to_string(),
+            };
+            let col_expr = if mode == MatchMode::All { columns } else { format!("f.{columns}") };
+            let needles: Vec<String> = parsed.words.iter().chain(parsed.phrases.iter()).map(|w| format!("%{}%", escape_like(w))).collect();
+            let conds = needles.iter().map(|_| format!("{col_expr} LIKE ? ESCAPE '\\'")).collect::<Vec<_>>().join(" AND ");
+            let sql = format!(
+                "SELECT {ARTICLE_COLUMNS} FROM articles_fts f JOIN articles a ON a.rowid = f.rowid
+                 WHERE {conds} AND a.is_noise = 0{source_sql} ORDER BY a.published_at DESC LIMIT {want}"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(needles.iter()), Self::row_to_article)?;
+            for a in rows.flatten() {
+                if seen.insert(a.id.clone()) {
+                    found.push(a);
+                }
+            }
+        }
+        found.sort_by(|a, b| b.published_at.cmp(&a.published_at).then_with(|| b.id.cmp(&a.id)));
+        Ok(found.into_iter().skip(offset).take(limit).collect())
     }
 
-    /// Cached articles published within [start, end) (exact-day archive from the local cache).
+    /// Archived articles published within [start, end) (exact-day archive, tier 3).
     pub fn between(&self, start: i64, end: i64, sources: &[Source]) -> Result<Vec<Article>> {
         let conn = self.conn();
-        let mut stmt = conn.prepare_cached(
-            "SELECT id, source, title, summary, url, image_url, published_at, category, is_noise, author, video
-             FROM articles WHERE published_at >= ?1 AND published_at < ?2 ORDER BY published_at DESC LIMIT 3000",
-        )?;
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT {ARTICLE_COLUMNS} FROM articles a WHERE a.published_at >= ?1 AND a.published_at < ?2 AND COALESCE(a.precision, 3) > 0
+             ORDER BY a.published_at DESC LIMIT 3000"
+        ))?;
         let rows = stmt.query_map(params![start, end], Self::row_to_article)?;
         Ok(rows.flatten().filter(|a| sources.is_empty() || sources.contains(&a.source)).collect())
     }
@@ -176,36 +542,277 @@ impl Store {
         Ok(self.conn().query_row("SELECT COUNT(*) FROM articles", [], |r| r.get(0))?)
     }
 
-    // ---------- Authors ----------
+    // ---------- Authors & hydration write-back ----------
 
-    /// Some(Some(name)) known, Some(None) checked without result, None never checked.
+    /// Some(Some(name)) known, Some(None) checked without result (negative cache), None never checked.
     pub fn author(&self, id: &str) -> Result<Option<Option<String>>> {
-        Ok(self.conn().query_row("SELECT author FROM authors WHERE id = ?1", params![id], |r| r.get(0)).optional()?)
+        Ok(self.conn().query_row("SELECT author FROM enriched_authors WHERE id = ?1", params![id], |r| r.get(0)).optional()?)
     }
 
     pub fn set_author(&self, id: &str, author: Option<&str>, now: i64) -> Result<()> {
-        let conn = self.conn();
-        conn.execute(
-            "INSERT INTO authors (id, author, checked_at) VALUES (?1, ?2, ?3)
-             ON CONFLICT(id) DO UPDATE SET author=COALESCE(excluded.author, authors.author), checked_at=excluded.checked_at",
-            params![id, author, now],
+        self.record_hydrated(id, author, None, now).map(|_| ())
+    }
+
+    /// Immediate write-back after hydrating an article page or opening it in the Reader: the
+    /// byline goes to `enriched_authors` (negative cache included), `articles` and `articles_fts`;
+    /// a verified publish date replaces an unverified or less precise one. Returns the updated row.
+    pub fn record_hydrated(&self, id: &str, author: Option<&str>, published: Option<(i64, Precision)>, now: i64) -> Result<Option<Article>> {
+        self.record_page(id, &Hydrated { author: author.map(str::to_string), published, ..Default::default() }, now)
+    }
+
+    /// Like [`Store::record_hydrated`], and also replaces a slug-derived placeholder headline
+    /// (sitemap archives) with the real title, filling summary and thumbnail when missing.
+    pub fn record_page(&self, id: &str, page: &Hydrated, now: i64) -> Result<Option<Article>> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO enriched_authors (id, author, checked_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(id) DO UPDATE SET author=COALESCE(excluded.author, enriched_authors.author), checked_at=excluded.checked_at",
+            params![id, page.author, now],
         )?;
-        if let Some(name) = author {
-            conn.execute("UPDATE articles SET author = ?2 WHERE id = ?1", params![id, name])?;
+        let existing = tx
+            .query_row("SELECT rowid, title, url FROM articles WHERE id = ?1", params![id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))
+            .optional()?;
+        if let Some((rowid, title, url)) = existing {
+            if let Some(name) = &page.author {
+                tx.execute("UPDATE articles SET author = ?2, author_checked_at = ?3 WHERE id = ?1", params![id, name, now])?;
+            } else {
+                tx.execute("UPDATE articles SET author_checked_at = ?2 WHERE id = ?1", params![id, now])?;
+            }
+            if let Some((ms, precision)) = page.published {
+                // Verified dates beat unknown / less precise ones; same-or-better precision refines.
+                tx.execute(
+                    "UPDATE articles SET published_at = ?2, precision = ?3 WHERE id = ?1 AND COALESCE(precision, 3) <= ?3",
+                    params![id, ms, precision as i64],
+                )?;
+            }
+            if let Some(real) = page.title.as_deref().filter(|t| t.chars().count() > 8) {
+                if title == title_from_slug(&url) {
+                    tx.execute("UPDATE articles SET title = ?2 WHERE id = ?1", params![id, real])?;
+                }
+            }
+            if let Some(summary) = page.summary.as_deref().filter(|t| !t.is_empty()) {
+                tx.execute("UPDATE articles SET summary = ?2 WHERE id = ?1 AND summary = ''", params![id, summary])?;
+            }
+            if let Some(image) = page.image.as_deref().filter(|t| !t.is_empty()) {
+                tx.execute("UPDATE articles SET image_url = ?2 WHERE id = ?1 AND image_url IS NULL", params![id, image])?;
+            }
+            Self::reindex(&tx, rowid)?;
         }
-        Ok(())
+        let row = tx.query_row(&format!("SELECT {ARTICLE_COLUMNS} FROM articles a WHERE a.id = ?1"), params![id], Self::row_to_article).optional()?;
+        tx.commit()?;
+        Ok(row)
     }
 
     /// Fills missing authors from the enrichment cache.
     pub fn apply_authors(&self, articles: &mut [Article]) -> Result<()> {
         let conn = self.conn();
-        let mut stmt = conn.prepare_cached("SELECT author FROM authors WHERE id = ?1 AND author IS NOT NULL")?;
+        let mut stmt = conn.prepare_cached("SELECT author FROM enriched_authors WHERE id = ?1 AND author IS NOT NULL")?;
         for a in articles.iter_mut().filter(|a| a.author.is_none()) {
             if let Some(name) = stmt.query_row(params![a.id], |r| r.get::<_, String>(0)).optional()? {
                 a.author = Some(name);
             }
         }
         Ok(())
+    }
+
+    /// Ids of `articles` that still need hydration: no author checked yet, or no verified date.
+    pub fn needs_hydration(&self, articles: &[Article]) -> Vec<String> {
+        let conn = self.conn();
+        let mut stmt = match conn.prepare_cached("SELECT 1 FROM enriched_authors WHERE id = ?1") {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        articles
+            .iter()
+            .filter(|a| {
+                let author_unchecked = a.author.is_none();
+                // Fetched at most once per URL: a checked row (even with no author) is a negative cache.
+                let unchecked = stmt.query_row(params![a.id], |_| Ok(())).optional().ok().flatten().is_none();
+                unchecked && (author_unchecked || !a.has_verified_date() || a.precision == Some(Precision::Day))
+            })
+            .map(|a| a.id.clone())
+            .collect()
+    }
+
+    /// Articles in the archive still waiting for a byline check (background sweep), newest first.
+    pub fn unchecked_articles(&self, limit: usize) -> Result<Vec<Article>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {ARTICLE_COLUMNS} FROM articles a WHERE a.author IS NULL AND a.author_checked_at IS NULL AND a.is_noise = 0
+             AND a.id NOT IN (SELECT id FROM enriched_authors) ORDER BY a.published_at DESC LIMIT ?1"
+        ))?;
+        let rows = stmt.query_map(params![limit as i64], Self::row_to_article)?;
+        Ok(rows.flatten().collect())
+    }
+
+    // ---------- Read state ----------
+
+    pub fn set_read(&self, id: &str, read: bool, now: i64) -> Result<()> {
+        self.conn().execute("UPDATE articles SET read_at = ?2 WHERE id = ?1", params![id, read.then_some(now)])?;
+        Ok(())
+    }
+
+    pub fn read_ids(&self, limit: usize) -> Result<HashSet<String>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare_cached("SELECT id FROM articles WHERE read_at IS NOT NULL ORDER BY read_at DESC LIMIT ?1")?;
+        let rows = stmt.query_map(params![limit as i64], |r| r.get::<_, String>(0))?;
+        Ok(rows.flatten().collect())
+    }
+
+    // ---------- Bodies ----------
+
+    /// Stores the readable text of an opened article (searchable, cut to 60k characters).
+    pub fn store_body(&self, id: &str, text: &str, now: i64) -> Result<()> {
+        let conn = self.conn();
+        let body: String = text.chars().take(BODY_MAX_CHARS).collect();
+        let rowid: Option<i64> = conn.query_row("SELECT rowid FROM articles WHERE id = ?1", params![id], |r| r.get(0)).optional()?;
+        if let Some(rowid) = rowid {
+            conn.execute("UPDATE articles SET body_text = ?2, body_at = ?3 WHERE id = ?1", params![id, body, now])?;
+            Self::reindex(&conn, rowid)?;
+        }
+        Ok(())
+    }
+
+    pub fn body(&self, id: &str) -> Result<Option<String>> {
+        Ok(self.conn().query_row("SELECT body_text FROM articles WHERE id = ?1", params![id], |r| r.get(0)).optional()?.flatten())
+    }
+
+    fn strip_bodies(conn: &Connection, where_sql: &str, args: &[i64]) -> rusqlite::Result<usize> {
+        let ids: Vec<i64> = {
+            let mut stmt = conn.prepare(&format!("SELECT rowid FROM articles WHERE body_text IS NOT NULL AND {where_sql}"))?;
+            let rows: Vec<i64> = stmt.query_map(params_from_iter(args.iter()), |r| r.get(0))?.flatten().collect();
+            rows
+        };
+        for rowid in &ids {
+            conn.execute("UPDATE articles SET body_text = NULL, body_at = NULL WHERE rowid = ?1", params![rowid])?;
+            Self::reindex(conn, *rowid)?;
+        }
+        Ok(ids.len())
+    }
+
+    /// Rolling body cache: unsaved bodies older than 7 days, then everything beyond the newest 150.
+    /// Saved articles keep their body permanently.
+    pub fn prune_bodies(&self, now: i64) -> Result<usize> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let saved = "saved_at IS NULL AND id NOT IN (SELECT id FROM library WHERE shelf = 'saved')";
+        let mut n = Self::strip_bodies(&tx, &format!("{saved} AND body_at < ?1"), &[now - BODY_TTL_MS])?;
+        n += Self::strip_bodies(
+            &tx,
+            &format!("{saved} AND rowid NOT IN (SELECT rowid FROM articles WHERE body_text IS NOT NULL AND {saved} ORDER BY body_at DESC LIMIT ?1)"),
+            &[BODY_MAX_UNSAVED],
+        )?;
+        tx.commit()?;
+        Ok(n)
+    }
+
+    // ---------- Disk usage & maintenance ----------
+
+    /// Database + WAL + SHM bytes on disk (for in-memory stores: page count × page size).
+    pub fn file_bytes(&self) -> u64 {
+        match &self.path {
+            Some(p) => {
+                let size = |ext: &str| std::fs::metadata(format!("{}{ext}", p.display())).map(|m| m.len()).unwrap_or(0);
+                size("") + size("-wal") + size("-shm")
+            }
+            None => {
+                let conn = self.conn();
+                let pages: i64 = conn.query_row("PRAGMA page_count", [], |r| r.get(0)).unwrap_or(0);
+                let size: i64 = conn.query_row("PRAGMA page_size", [], |r| r.get(0)).unwrap_or(0);
+                (pages * size) as u64
+            }
+        }
+    }
+
+    pub fn index_stats(&self) -> IndexStats {
+        let file_bytes = self.file_bytes();
+        let conn = self.conn();
+        let count = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap_or(0);
+        let mut per_source = HashMap::new();
+        if let Ok(mut stmt) = conn.prepare("SELECT source, COUNT(*) FROM articles GROUP BY source") {
+            if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))) {
+                per_source.extend(rows.flatten());
+            }
+        }
+        let fts_bytes = conn
+            .query_row("SELECT COALESCE(SUM(pgsize), 0) FROM dbstat WHERE name LIKE 'articles_fts%'", [], |r| r.get::<_, i64>(0))
+            .unwrap_or(0)
+            .max(0) as u64;
+        IndexStats {
+            file_bytes,
+            fts_bytes,
+            articles: count("SELECT COUNT(*) FROM articles"),
+            with_body: count("SELECT COUNT(*) FROM articles WHERE body_text IS NOT NULL"),
+            saved: count("SELECT COUNT(*) FROM library WHERE shelf = 'saved'"),
+            per_source,
+        }
+    }
+
+    /// Last write of a cleanup pass: folds the WAL back, truncates it and gives freed pages back
+    /// to the file system so it really shrinks on disk.
+    pub fn compact(&self) {
+        let conn = self.conn();
+        let _ = conn.execute_batch("INSERT INTO articles_fts(articles_fts) VALUES('optimize');");
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        // Every step of incremental_vacuum frees one page: walk the whole statement.
+        if let Ok(mut stmt) = conn.prepare("PRAGMA incremental_vacuum") {
+            if let Ok(mut rows) = stmt.query([]) {
+                while let Ok(Some(_)) = rows.next() {}
+            }
+        }
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    }
+
+    /// Drops unsaved rows beyond [`MAX_ARTICLES`] (oldest first).
+    pub fn prune(&self) -> Result<usize> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let count: i64 = tx.query_row("SELECT COUNT(*) FROM articles", [], |r| r.get(0))?;
+        let n = if count > MAX_ARTICLES { Self::delete_oldest(&tx, count - MAX_ARTICLES)? } else { 0 };
+        tx.commit()?;
+        Ok(n)
+    }
+
+    /// Brings the database under `max_bytes`: strips unsaved bodies first, then deletes the oldest
+    /// unsaved articles in chunks until it fits. Saved articles, settings and the library are
+    /// never touched.
+    pub fn enforce_cap(&self, max_bytes: u64, now: i64) -> CapReport {
+        let mut report = CapReport::default();
+        self.compact();
+        if self.file_bytes() <= max_bytes {
+            return report;
+        }
+        {
+            let mut conn = self.conn();
+            let tx = conn.transaction();
+            if let Ok(tx) = tx {
+                let saved = "saved_at IS NULL AND id NOT IN (SELECT id FROM library WHERE shelf = 'saved')";
+                report.bodies_stripped = Self::strip_bodies(&tx, saved, &[]).unwrap_or(0);
+                let _ = tx.commit();
+            }
+        }
+        let _ = now;
+        self.compact();
+        for _ in 0..40 {
+            if self.file_bytes() <= max_bytes {
+                break;
+            }
+            let removed = {
+                let mut conn = self.conn();
+                let Ok(tx) = conn.transaction() else { break };
+                let total: i64 = tx.query_row("SELECT COUNT(*) FROM articles", [], |r| r.get(0)).unwrap_or(0);
+                let n = Self::delete_oldest(&tx, (total / 10).max(200)).unwrap_or(0);
+                let _ = tx.commit();
+                n
+            };
+            report.rows_deleted += removed;
+            self.compact();
+            if removed == 0 {
+                break;
+            }
+        }
+        report
     }
 
     // ---------- Library ----------
@@ -221,24 +828,40 @@ impl Store {
             "DELETE FROM library WHERE shelf = ?1 AND id IN (SELECT id FROM library WHERE shelf = ?1 ORDER BY at DESC LIMIT -1 OFFSET ?2)",
             params![shelf.key(), shelf.cap()],
         )?;
+        if shelf == Shelf::Saved {
+            conn.execute("UPDATE articles SET saved_at = ?2 WHERE id = ?1", params![article.id, now])?;
+        }
         Ok(())
     }
 
     pub fn remove(&self, shelf: Shelf, id: &str) -> Result<()> {
-        self.conn().execute("DELETE FROM library WHERE shelf = ?1 AND id = ?2", params![shelf.key(), id])?;
+        let conn = self.conn();
+        conn.execute("DELETE FROM library WHERE shelf = ?1 AND id = ?2", params![shelf.key(), id])?;
+        if shelf == Shelf::Saved {
+            conn.execute("UPDATE articles SET saved_at = NULL WHERE id = ?1", params![id])?;
+        }
         Ok(())
     }
 
     pub fn clear(&self, shelf: Shelf) -> Result<()> {
-        self.conn().execute("DELETE FROM library WHERE shelf = ?1", params![shelf.key()])?;
+        let conn = self.conn();
+        conn.execute("DELETE FROM library WHERE shelf = ?1", params![shelf.key()])?;
+        if shelf == Shelf::Saved {
+            conn.execute("UPDATE articles SET saved_at = NULL", [])?;
+        }
         Ok(())
     }
 
     pub fn list(&self, shelf: Shelf) -> Result<Vec<Article>> {
+        Ok(self.list_with_time(shelf)?.into_iter().map(|(a, _)| a).collect())
+    }
+
+    /// Shelf entries with the time they were saved / read.
+    pub fn list_with_time(&self, shelf: Shelf) -> Result<Vec<(Article, i64)>> {
         let conn = self.conn();
-        let mut stmt = conn.prepare_cached("SELECT json FROM library WHERE shelf = ?1 ORDER BY at DESC")?;
-        let rows = stmt.query_map(params![shelf.key()], |r| r.get::<_, String>(0))?;
-        Ok(rows.flatten().filter_map(|j| serde_json::from_str(&j).ok()).collect())
+        let mut stmt = conn.prepare_cached("SELECT json, at FROM library WHERE shelf = ?1 ORDER BY at DESC")?;
+        let rows = stmt.query_map(params![shelf.key()], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        Ok(rows.flatten().filter_map(|(j, at)| serde_json::from_str(&j).ok().map(|a| (a, at))).collect())
     }
 
     pub fn contains(&self, shelf: Shelf, id: &str) -> Result<bool> {
@@ -249,7 +872,7 @@ impl Store {
             .is_some())
     }
 
-    // ---------- Settings ----------
+    // ---------- Settings & meta ----------
 
     pub fn setting(&self, key: &str) -> Result<Option<String>> {
         Ok(self.conn().query_row("SELECT value FROM settings WHERE key = ?1", params![key], |r| r.get(0)).optional()?)
@@ -261,6 +884,17 @@ impl Store {
             params![key, value],
         )?;
         Ok(())
+    }
+
+    pub fn meta_i64(&self, key: &str) -> Option<i64> {
+        self.conn().query_row("SELECT value FROM meta WHERE key = ?1", params![key], |r| r.get::<_, String>(0)).optional().ok().flatten().and_then(|v| v.parse().ok())
+    }
+
+    pub fn set_meta_i64(&self, key: &str, value: i64) {
+        let _ = self.conn().execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params![key, value.to_string()],
+        );
     }
 }
 
@@ -282,40 +916,194 @@ mod tests {
             author: None,
             video: false,
             precision: None,
+            previous_title: None,
+            previous_summary: None,
+            content_updated_at: None,
         }
+    }
+
+    fn up(store: &Store, list: &[Article]) {
+        let mut v = list.to_vec();
+        store.upsert_articles(&mut v).unwrap();
     }
 
     #[test]
     fn all_time_diacritic_insensitive_local_search() {
         let store = Store::in_memory().unwrap();
-        store
-            .upsert_articles(&[article("a", "Klaus Iohannis la Iași", 1_000), article("b", "Bugetul pe 2019", 1_500_000_000_000), article("c", "Altceva", 3)])
-            .unwrap();
-        let found = store.search("iasi IOHAN", MatchMode::All, &[], 50).unwrap();
+        up(&store, &[article("a", "Klaus Iohannis la Iași", 1_000), article("b", "Bugetul pe 2019", 1_500_000_000_000), article("c", "Altceva", 3)]);
+        let found = store.search("iasi IOHAN", MatchMode::All, &[], 50, 0).unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].id, "a");
-        assert_eq!(store.search("bugetul", MatchMode::Title, &[], 50).unwrap().len(), 1, "no date cutoff");
-        assert!(store.search("bugetul", MatchMode::All, &[Source::Digi24], 50).unwrap().is_empty());
+        assert_eq!(store.search("bugetul", MatchMode::Title, &[], 50, 0).unwrap().len(), 1, "no date cutoff");
+        assert!(store.search("bugetul", MatchMode::All, &[Source::Digi24], 50, 0).unwrap().is_empty());
         assert_eq!(store.between(0, 2_000, &[]).unwrap().len(), 2);
     }
 
     #[test]
-    fn authors_persist_and_are_never_lost() {
+    fn legacy_cedillas_phrases_substrings_and_short_letters() {
         let store = Store::in_memory().unwrap();
-        let mut a = article("a", "Titlu", 1);
-        store.upsert_articles(&[a.clone()]).unwrap();
+        up(&store, &[article("a", "Ședința Guvernului la Iași", 5), article("b", "Ţara în alertă", 4)]);
+        assert_eq!(store.search("ŞEDINŢA", MatchMode::All, &[], 10, 0).unwrap().len(), 1, "legacy ş/ţ fold");
+        assert_eq!(store.search("\"guvernului la\"", MatchMode::All, &[], 10, 0).unwrap().len(), 1, "phrase");
+        assert_eq!(store.search("vernului", MatchMode::All, &[], 10, 0).unwrap().len(), 1, "mid-word substring");
+        assert_eq!(store.search("i", MatchMode::All, &[], 10, 0).unwrap().len(), 2, "one letter anywhere");
+        assert_eq!(store.search("ia", MatchMode::All, &[], 10, 0).unwrap().len(), 1, "two letters: only Iași");
+        assert_eq!(store.search("tara alerta", MatchMode::All, &[], 10, 0).unwrap()[0].id, "b", "multi-word AND");
+        assert!(store.search("guvern alerta", MatchMode::All, &[], 10, 0).unwrap().is_empty());
+        // LIMIT / OFFSET are applied in SQL.
+        let many: Vec<Article> = (0..30).map(|i| article(&format!("n{i}"), "Inundații în țară", 100 + i)).collect();
+        up(&store, &many);
+        let page1 = store.search("inundatii", MatchMode::All, &[], 10, 0).unwrap();
+        let page2 = store.search("inundatii", MatchMode::All, &[], 10, 10).unwrap();
+        assert_eq!((page1.len(), page2.len()), (10, 10));
+        assert!(page1[9].published_at > page2[0].published_at);
+    }
+
+    #[test]
+    fn author_and_title_modes_search_their_own_column() {
+        let store = Store::in_memory().unwrap();
+        let mut a = article("a", "Gaz rusesc", 1);
+        a.author = Some("Andreea Groza".into());
+        up(&store, &[a, article("b", "Andreea la Marea Neagră", 2)]);
+        assert_eq!(store.search("andreea", MatchMode::Author, &[], 10, 0).unwrap().len(), 1);
+        assert_eq!(store.search("andreea", MatchMode::Title, &[], 10, 0).unwrap().len(), 1);
+        assert_eq!(store.search("andreea", MatchMode::All, &[], 10, 0).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn authors_persist_negative_cache_and_reach_fts() {
+        let store = Store::in_memory().unwrap();
+        let a = article("a", "Titlu", 1);
+        up(&store, std::slice::from_ref(&a));
         assert_eq!(store.author("a").unwrap(), None);
         store.set_author("a", Some("Ana Pop"), 5).unwrap();
         store.set_author("a", None, 6).unwrap();
         assert_eq!(store.author("a").unwrap(), Some(Some("Ana Pop".into())));
-        store.upsert_articles(&[a.clone()]).unwrap();
-        assert_eq!(store.search("titlu", MatchMode::All, &[], 5).unwrap()[0].author.as_deref(), Some("Ana Pop"));
-        let mut list = [a.clone()];
+        up(&store, std::slice::from_ref(&a));
+        let hit = &store.search("pop", MatchMode::Author, &[], 5, 0).unwrap()[0];
+        assert_eq!(hit.author.as_deref(), Some("Ana Pop"), "author written to articles + articles_fts");
+        let mut list = [a];
         store.apply_authors(&mut list).unwrap();
         assert_eq!(list[0].author.as_deref(), Some("Ana Pop"));
-        a.author = Some("Ion".into());
         store.set_author("b", None, 1).unwrap();
         assert_eq!(store.author("b").unwrap(), Some(None));
+    }
+
+    #[test]
+    fn hydration_writes_back_the_verified_date_and_never_regresses() {
+        let store = Store::in_memory().unwrap();
+        let mut a = article("a", "Titlu", 10_000);
+        a.precision = Some(Precision::Unknown);
+        up(&store, &[a.clone()]);
+        assert_eq!(store.needs_hydration(&[a.clone()]), vec!["a".to_string()]);
+        let row = store.record_hydrated("a", Some("Ion Ionescu"), Some((777_000, Precision::Second)), 99).unwrap().unwrap();
+        assert_eq!((row.published_at, row.precision, row.author.as_deref()), (777_000, Some(Precision::Second), Some("Ion Ionescu")));
+        assert!(store.needs_hydration(&[row]).is_empty());
+        // A later unknown-date refresh from a listing card must not overwrite the verified date.
+        let mut again = a.clone();
+        again.published_at = 999_999_999;
+        up(&store, &[again.clone()]);
+        let kept = store.get("a").unwrap().unwrap();
+        assert_eq!((kept.published_at, kept.precision), (777_000, Some(Precision::Second)));
+        // between() ignores undated rows.
+        let mut u = article("u", "Fără dată", 5_000);
+        u.precision = Some(Precision::Unknown);
+        up(&store, &[u]);
+        assert_eq!(store.between(0, 10_000, &[]).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn actualizat_revisions_are_tracked_and_noise_ignored() {
+        let store = Store::in_memory().unwrap();
+        up(&store, &[article("a", "Explozie la Belgrad: 3 răniți", 10)]);
+        let mut same = vec![article("a", "Explozie la  Belgrad:  3 răniți ", 10)];
+        assert_eq!(store.upsert_articles_at(&mut same, 100).unwrap(), 0, "whitespace is not an edit");
+        let mut edited = vec![article("a", "UPDATE Explozie la Belgrad: 7 răniți", 10)];
+        assert_eq!(store.upsert_articles_at(&mut edited, 200).unwrap(), 1);
+        assert_eq!(edited[0].previous_title.as_deref(), Some("Explozie la Belgrad: 3 răniți"));
+        assert_eq!(edited[0].content_updated_at, Some(200));
+        // The badge survives a later feed refresh that carries no revision info.
+        let mut refresh = vec![article("a", "UPDATE Explozie la Belgrad: 7 răniți", 10)];
+        store.upsert_articles_at(&mut refresh, 300).unwrap();
+        let row = store.get("a").unwrap().unwrap();
+        assert_eq!((row.previous_title.as_deref(), row.content_updated_at), (Some("Explozie la Belgrad: 3 răniți"), Some(200)));
+        assert!(row.is_updated());
+        // A sitemap slug title replaced by the real headline is hydration, not a revision.
+        let slug_title = crate::text::title_from_slug("https://hotnews.ro/b");
+        up(&store, &[article("b", &slug_title, 1)]);
+        let mut real = vec![article("b", "Titlul real al articolului", 1)];
+        assert_eq!(store.upsert_articles_at(&mut real, 400).unwrap(), 0);
+    }
+
+    #[test]
+    fn hydration_replaces_sitemap_slug_titles_with_the_real_headline() {
+        let store = Store::in_memory().unwrap();
+        let slug_title = crate::text::title_from_slug("https://hotnews.ro/b");
+        let mut a = article("b", &slug_title, 5_000);
+        a.precision = Some(Precision::Day);
+        up(&store, &[a.clone()]);
+        assert_eq!(store.needs_hydration(&[a]), vec!["b".to_string()], "day-only precision needs the exact time");
+        let page = Hydrated {
+            author: Some("Ana Pop".into()),
+            published: Some((1234, Precision::Second)),
+            title: Some("Titlul real al știrii".into()),
+            summary: Some("Rezumat real".into()),
+            image: Some("https://x.ro/i.jpg".into()),
+        };
+        let row = store.record_page("b", &page, 9).unwrap().unwrap();
+        assert_eq!((row.title.as_str(), row.published_at, row.image_url.as_deref()), ("Titlul real al știrii", 1234, Some("https://x.ro/i.jpg")));
+        assert_eq!(store.search("titlul real", MatchMode::Title, &[], 5, 0).unwrap().len(), 1, "FTS updated with the real title");
+        // A real (non-placeholder) headline is never overwritten by hydration.
+        let again = Hydrated { title: Some("Alt titlu complet diferit".into()), ..Default::default() };
+        assert_eq!(store.record_page("b", &again, 10).unwrap().unwrap().title, "Titlul real al știrii");
+    }
+
+    #[test]
+    fn read_state_and_bodies_with_rolling_cache() {
+        let store = Store::in_memory().unwrap();
+        let day = 24 * 3600 * 1000;
+        let list: Vec<Article> = (0..160).map(|i| article(&format!("a{i}"), &format!("Titlu {i}"), i)).collect();
+        up(&store, &list);
+        store.set_read("a1", true, 5).unwrap();
+        assert!(store.read_ids(10).unwrap().contains("a1"));
+        store.set_read("a1", false, 6).unwrap();
+        assert!(store.read_ids(10).unwrap().is_empty());
+        for (i, a) in list.iter().enumerate() {
+            store.store_body(&a.id, &format!("Corp unic {i} pământ"), 10 * day + i as i64).unwrap();
+        }
+        assert_eq!(store.search("pamant", MatchMode::All, &[], 5, 0).unwrap().len(), 5, "body is searchable");
+        store.add(Shelf::Saved, &list[0], 11 * day).unwrap();
+        // Rolling cache: newest 150 unsaved bodies survive, the saved one is permanent.
+        let stripped = store.prune_bodies(11 * day).unwrap();
+        assert_eq!(stripped, 9, "160 - 150 newest, minus the saved one");
+        assert!(store.body("a0").unwrap().is_some(), "saved body is permanent");
+        assert!(store.body("a1").unwrap().is_none());
+        // Seven days later every unsaved body expires.
+        store.prune_bodies(30 * day).unwrap();
+        assert!(store.body("a159").unwrap().is_none());
+        assert!(store.body("a0").unwrap().is_some());
+    }
+
+    #[test]
+    fn storage_cap_deletes_oldest_unsaved_but_never_saved_rows() {
+        let dir = std::env::temp_dir().join(format!("newsro-store-{}", now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("t.sqlite")).unwrap();
+        let list: Vec<Article> = (0..3000).map(|i| article(&format!("x{i}"), &format!("Un titlu destul de lung numărul {i} despre guvern și buget"), i)).collect();
+        up(&store, &list);
+        store.add(Shelf::Saved, &list[0], 1).unwrap();
+        store.set_setting("keep", "me").unwrap();
+        let before = store.file_bytes();
+        let report = store.enforce_cap(before / 3, 10);
+        assert!(report.rows_deleted > 0);
+        assert!(store.file_bytes() < before, "file shrinks (WAL truncated, incremental vacuum)");
+        assert!(store.get("x0").unwrap().is_some(), "oldest row is saved, so it is protected");
+        assert_eq!(store.setting("keep").unwrap().as_deref(), Some("me"));
+        assert!(store.contains(Shelf::Saved, "x0").unwrap());
+        let stats = store.index_stats();
+        assert!(stats.articles < 3000 && stats.saved == 1);
+        assert_eq!(stats.per_source.get("hotnews").copied().unwrap_or(0), stats.articles);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -332,5 +1120,12 @@ mod tests {
         assert!(store.list(Shelf::History).unwrap().is_empty());
         store.set_setting("readerSize", "20").unwrap();
         assert_eq!(store.setting("readerSize").unwrap().as_deref(), Some("20"));
+    }
+
+    #[test]
+    fn query_parser_splits_words_and_quoted_phrases() {
+        let q = ParsedQuery::parse("guvern \"Ședința CCR\" iași");
+        assert_eq!(q.words, vec!["guvern", "iasi"]);
+        assert_eq!(q.phrases, vec!["sedinta ccr"]);
     }
 }
