@@ -27,9 +27,11 @@ const ICON = {
   extern: '<path fill="currentColor" d="M12 2a10 10 0 1 1 0 20 10 10 0 0 1 0-20Zm6.9 9a7 7 0 0 0-3-5.2c.6 1.4 1 3.2 1.1 5.2h1.9ZM12 4.2c-.7.8-1.6 3-1.8 6.8h3.6C13.6 7.2 12.7 5 12 4.2ZM8 11c.1-2 .5-3.8 1.1-5.2A7 7 0 0 0 5.1 11H8Zm-2.9 2a7 7 0 0 0 4 5.2C8.5 16.8 8.1 15 8 13H5.1Zm5.1 0c.2 3.8 1.1 6 1.8 6.8.7-.8 1.6-3 1.8-6.8h-3.6Zm5.8 0c-.1 2-.5 3.8-1.1 5.2a7 7 0 0 0 3-5.2H16Z"/>',
   actualitate: '<path fill="currentColor" d="M4 4h16v12H5.2L4 17.2V4Zm2 2v6.8L6.8 12H18V6H6Zm-3 14h18v2H3v-2Z"/>',
   sport: '<path fill="currentColor" d="M12 2a10 10 0 1 1 0 20 10 10 0 0 1 0-20Zm0 4.3-3.3 2.4 1.3 3.9h4l1.3-3.9L12 6.3Z"/>',
+  sanatate: '<path fill="currentColor" d="M10 3h4v7h7v4h-7v7h-4v-7H3v-4h7V3Z"/>',
+  educatie: '<path fill="currentColor" d="M12 3 1 9l11 6 9-4.9V17h2V9L12 3Zm-6 9.2v4L12 20l6-3.8v-4L12 15.5l-6-3.3Z"/>',
   techStiinta: '<path fill="currentColor" d="M7 3h10v2h2v2h2v2h-2v2h2v2h-2v2h2v2h-2v2h-2v2H7v-2H5v-2H3v-2h2v-2H3v-2h2V9H3V7h2V5h2V3Zm0 4v10h10V7H7Zm2 2h6v6H9V9Z"/>',
 };
-const CATEGORIES = { politica: 'Politică', economie: 'Economie', extern: 'Extern', actualitate: 'Actualitate', sport: 'Sport', techStiinta: 'Tech & Știință' };
+const CATEGORIES = { politica: 'Politică', economie: 'Economie', extern: 'Extern', actualitate: 'Actualitate', sport: 'Sport', techStiinta: 'Tech & Știință', sanatate: 'Sănătate', educatie: 'Educație' };
 const PLAY = '<svg viewBox="0 0 24 24"><path fill="currentColor" d="M8 5v14l11-7z"/></svg>';
 
 const $ = (s, r = document) => r.querySelector(s);
@@ -55,6 +57,12 @@ const state = {
   loadingFeed: false,
   loadingLatest: false,
   reader: null,
+  read: new Set(),
+  soft: new Set(),
+  filters: { hardNews: false, hideRead: false },
+  briefing: { period: null, day: null, data: null, loading: false },
+  edition: { day: null, data: null, loading: false, error: null },
+  storage: null,
 };
 
 // ---------- Formatting (Bucharest time) ----------
@@ -81,6 +89,24 @@ function ago(ms) {
   return shortFmt.format(ms);
 }
 
+const monthShort = fmt({ day: 'numeric', month: 'short', year: 'numeric' });
+/** Exact Romanian stamp: "13 dec. 2026 · 21:37" (date only when the outlet gave no time). */
+function exactWhen(a) {
+  if (a.precision === 'unknown') return '';
+  const day = monthShort.format(a.publishedAt);
+  return a.precision === 'day' ? day : `${day} · ${timeFmt.format(a.publishedAt)}`;
+}
+const exactView = () => state.view === 'search' || state.view === 'date';
+/** Never prints a fake "chiar acum": unverified dates say so, day-only dates stay dates. */
+function whenHtml(a) {
+  let text;
+  if (a.precision === 'unknown') text = '<span class="verifying">Se verifică data…</span>';
+  else if (exactView()) text = esc(exactWhen(a));
+  else if (a.precision === 'day') text = esc(monthShort.format(a.publishedAt));
+  else text = esc(ago(a.publishedAt));
+  return `<span data-when="${esc(a.id)}">${text}</span>`;
+}
+
 // ---------- Building blocks ----------
 
 function logo(source, scale = 1) {
@@ -103,8 +129,16 @@ function coverage(story) {
   return `<span class="coverage"><span class="stack">${sources.map(mark).join('')}</span>${story.sourceCount} surse</span>`;
 }
 
-const authorSpan = (a) => `<span class="sep" ${a.author ? '' : 'hidden'} data-aid-sep="${esc(a.id)}"></span><span class="author" data-aid="${esc(a.id)}">${esc(a.author ?? '')}</span>`;
-const metaLine = (a, story) => `<div class="meta"><span>${ago(a.publishedAt)}</span>${authorSpan(a)}${coverage(story)}</div>`;
+const authorSpan = (a, after = false) => {
+  const sep = `<span class="sep" ${a.author ? '' : 'hidden'} data-aid-sep="${esc(a.id)}"></span>`;
+  const who = `<span class="author ${a.author ? 'link' : ''}" data-aid="${esc(a.id)}" ${a.author ? `data-author="${esc(a.author)}" title="Toate articolele autorului"` : ''}>${esc(a.author ?? '')}</span>`;
+  return after ? who + sep : sep + who;
+};
+/** ACTUALIZAT: the outlet edited the headline/summary on the same URL. */
+const updatedTooltip = (a) => `Titlu anterior: „${a.previousTitle ?? a.title}” (actualizat la ${timeFmt.format(a.contentUpdatedAt)})`;
+const updatedPill = (a) => (a.contentUpdatedAt ? `<span class="updated-pill" title="${esc(updatedTooltip(a))}">ACTUALIZAT</span>` : '');
+// Author first when known (cards), then the time, then coverage.
+const metaLine = (a, story) => `<div class="meta">${authorSpan(a, true)}${whenHtml(a)}${updatedPill(a)}${coverage(story)}</div>`;
 const videoBadge = (a, label = true) => (a.video ? `<span class="video-badge">${PLAY}${label ? 'Video' : ''}</span>` : '');
 
 function remember(a, story = null) {
@@ -115,7 +149,7 @@ function remember(a, story = null) {
 function card(a, story, hero = false) {
   remember(a, story);
   const img = a.imageUrl ? `<div class="media"><img src="${thumb(a.imageUrl, hero ? 960 : 640)}" alt="" loading="lazy" decoding="async">${videoBadge(a)}</div>` : '';
-  return `<button class="card ${hero ? 'hero' : ''}" data-id="${esc(a.id)}">${img}
+  return `<button class="card ${hero ? 'hero' : ''} ${state.read.has(a.id) ? 'read' : ''}" data-id="${esc(a.id)}">${img}
     <div class="body">${logo(a.source, hero ? 1.1 : 0.9)}<h2 class="title">${esc(a.title)}</h2>
     ${a.summary ? `<p class="summary">${esc(a.summary)}</p>` : ''}${metaLine(a, story)}</div></button>`;
 }
@@ -124,7 +158,7 @@ function row(a, story = null, highlight = '') {
   remember(a, story);
   const title = highlight ? highlightTerms(a.title, highlight) : esc(a.title);
   const pic = a.imageUrl ? `<div class="thumb"><img src="${thumb(a.imageUrl, 240)}" alt="" loading="lazy" decoding="async">${videoBadge(a, false)}</div>` : '';
-  return `<button class="row ${a.imageUrl ? '' : 'no-thumb'}" data-id="${esc(a.id)}">
+  return `<button class="row ${a.imageUrl ? '' : 'no-thumb'} ${state.read.has(a.id) ? 'read' : ''}" data-id="${esc(a.id)}">
     <div>${logo(a.source, 0.8)}<h3 class="title">${title}</h3>${metaLine(a, story)}</div>${pic}</button>`;
 }
 
@@ -185,6 +219,7 @@ function updateLatestBadge() {
 function setView(view, { keepScroll = false } = {}) {
   if (view !== 'search') state.lastView = view;
   state.view = view;
+  resetHydration();
   if (view !== 'search') $('#search-input').value = '';
   closeReader();
   highlightNav();
@@ -211,9 +246,17 @@ function render() {
   else if (v === 'search') renderSearch();
   else if (v.startsWith('source:')) renderSource(v.slice(7));
   else if (v.startsWith('category:')) renderCategory(v.slice(9));
+  else if (v === 'briefing') renderBriefing();
+  else if (v === 'date') renderEdition();
+  else if (v === 'settings') renderSettings();
+  queueMicrotask(hydrateVisible);
 }
 
-const visibleStories = () => (state.feed?.stories ?? []).filter((s) => !s.lead.isNoise);
+const passes = (a) => !(state.filters.hardNews && state.soft.has(a.id)) && !(state.filters.hideRead && state.read.has(a.id));
+const visibleStories = () => (state.feed?.stories ?? []).filter((s) => !s.lead.isNoise && passes(s.lead));
+/** Quick filters above Astăzi, Latest, categories and sources (there is no video filter). */
+const filterBar = () => `<div class="pills quick"><button class="pill ${state.filters.hardNews ? 'active' : ''}" data-filter="hardNews">Fără advertoriale / monden</button>
+  <button class="pill ${state.filters.hideRead ? 'active' : ''}" data-filter="hideRead">Ascunde citite</button></div>`;
 const updatedNote = () => (state.feed ? `<p class="notice updated">Actualizat la ${clockFmt.format(state.feed.generatedAt)}</p>` : '');
 
 function renderToday() {
@@ -225,7 +268,7 @@ function renderToday() {
   const used = new Set();
   const top = stories.slice(0, 7);
   top.forEach((s) => used.add(s));
-  let html = `<h2 class="section-title accent">Cele mai importante</h2>`;
+  let html = filterBar() + `<h2 class="section-title accent">Cele mai importante</h2>`;
   html += `<div class="top-grid">${card(top[0].lead, top[0], true)}<div class="side">${top.slice(1, 3).map((s) => card(s.lead, s)).join('')}</div></div>`;
   if (top.length > 3) html += `<div class="grid" style="margin-top:16px">${top.slice(3, 7).map((s) => card(s.lead, s)).join('')}</div>`;
   for (const [cat, label] of Object.entries(CATEGORIES)) {
@@ -247,7 +290,7 @@ function renderTop() {
   const page = $('#page');
   if (!state.feed) { page.innerHTML = skeleton(); return; }
   const stories = visibleStories().slice(0, 40);
-  page.innerHTML = `<div class="top-grid" style="margin-top:8px">${stories[0] ? card(stories[0].lead, stories[0], true) : ''}<div class="side">${stories.slice(1, 3).map((s) => card(s.lead, s)).join('')}</div></div>
+  page.innerHTML = filterBar() + `<div class="top-grid" style="margin-top:8px">${stories[0] ? card(stories[0].lead, stories[0], true) : ''}<div class="side">${stories.slice(1, 3).map((s) => card(s.lead, s)).join('')}</div></div>
     <div style="height:16px"></div>${rows(stories.slice(3).map((s) => row(s.lead, s)).join(''))}${updatedNote()}`;
 }
 
@@ -257,7 +300,7 @@ function renderCategory(cat) {
   if (!state.feed) { page.innerHTML = skeleton(); return; }
   const list = visibleStories().filter((s) => s.lead.category === cat).slice(0, 60);
   if (!list.length) { page.innerHTML = '<div class="empty"><strong>Nicio știre acum</strong>Revino mai târziu.</div>'; return; }
-  page.innerHTML = `<div class="top-grid" style="margin-top:8px">${card(list[0].lead, list[0], true)}<div class="side">${list.slice(1, 3).map((s) => card(s.lead, s)).join('')}</div></div>
+  page.innerHTML = filterBar() + `<div class="top-grid" style="margin-top:8px">${card(list[0].lead, list[0], true)}<div class="side">${list.slice(1, 3).map((s) => card(s.lead, s)).join('')}</div></div>
     <div style="height:16px"></div>${rows(list.slice(3).map((s) => row(s.lead, s)).join(''))}${updatedNote()}`;
 }
 
@@ -268,9 +311,9 @@ function renderSource(source) {
   if (!state.feed) { page.innerHTML = skeleton(); return; }
   const list = (state.feed.stories ?? []).flatMap((s) => {
     const a = [s.lead, ...s.related].find((x) => x.source === source && !x.isNoise);
-    return a ? [{ a, s }] : [];
+    return a && passes(a) ? [{ a, s }] : [];
   }).sort((x, y) => y.a.publishedAt - x.a.publishedAt).slice(0, 80);
-  let html = state.failed.has(source) ? `<p class="notice">${esc(SOURCES[source].name)} nu a putut fi actualizată acum; se afișează ultimele știri primite.</p>` : '';
+  let html = filterBar() + (state.failed.has(source) ? `<p class="notice">${esc(SOURCES[source].name)} nu a putut fi actualizată acum; se afișează ultimele știri primite.</p>` : '');
   if (!list.length) { page.innerHTML = html + '<div class="empty"><strong>Nicio știre</strong>Sursa nu a răspuns.</div>'; return; }
   html += `<div class="grid" style="margin-top:8px">${list.slice(0, 6).map(({ a, s }) => card(a, s)).join('')}</div><div style="height:16px"></div>`;
   html += rows(list.slice(6).map(({ a, s }) => row(a, s)).join(''));
@@ -304,6 +347,7 @@ async function loadFeed(force = false) {
     const feed = await invoke('get_feed', { force });
     state.feed = feed;
     state.failed = new Set(feed.failed);
+    await refreshSoft(feed.stories.flatMap((s) => [s.lead, ...s.related]));
     renderSidebar();
     if (!['latest', 'search', 'saved', 'history'].includes(state.view)) render();
     if (feed.failed.length && feed.failed.length < SOURCE_IDS.length) toast(`Nu s-au putut actualiza: ${feed.failed.map((s) => SOURCES[s]?.name).join(', ')}`);
@@ -330,6 +374,7 @@ async function loadLatest() {
     const firstLoad = state.latestSeen.size === 0;
     data.items.forEach((a) => { a.isNew = !firstLoad && !state.latestSeen.has(a.id); });
     state.latest = data;
+    await refreshSoft(data.items);
     if (firstLoad) markLatestSeen();
     if (state.view === 'latest') { render(); markLatestSeen(); }
   } catch (e) {
@@ -364,8 +409,8 @@ function renderLatest() {
   const page = $('#page');
   const data = state.latest;
   if (!data) { page.innerHTML = '<div class="skeleton sk-line"></div>'.repeat(10); return; }
-  const items = data.items.filter((a) => state.latestFilter === 'all' || a.source === state.latestFilter);
-  let html = `<div class="pills"><button class="pill ${state.latestFilter === 'all' ? 'active' : ''}" data-lfilter="all">Toate sursele</button>${SOURCE_IDS.map((s) =>
+  const items = data.items.filter((a) => (state.latestFilter === 'all' || a.source === state.latestFilter) && passes(a));
+  let html = filterBar() + `<div class="pills"><button class="pill ${state.latestFilter === 'all' ? 'active' : ''}" data-lfilter="all">Toate sursele</button>${SOURCE_IDS.map((s) =>
     `<button class="pill ${state.latestFilter === s ? 'active' : ''}" data-lfilter="${s}">${mark(s)}${esc(SOURCES[s].name)}</button>`).join('')}</div>`;
   if (!items.length) { page.innerHTML = html + '<div class="empty"><strong>Nimic nou</strong>Apasă Ctrl+R pentru a verifica din nou.</div>'; return; }
   const today = isoDay(Date.now());
@@ -378,11 +423,11 @@ function renderLatest() {
       html += `</div><div class="wire-day">${esc(cap(weekdayFmt.format(a.publishedAt)))}</div><div class="wire">`;
       lastDay = day;
     }
-    const seconds = a.precision === 'second' ? `<small>:${secFmt.format(a.publishedAt).padStart(2, '0')}</small>` : '';
+    const seconds = a.precision === 'unknown' ? '' : a.precision === 'second' ? `<small>:${secFmt.format(a.publishedAt).padStart(2, '0')}</small>` : '';
     const pic = a.imageUrl ? `<div class="wire-thumb"><img src="${thumb(a.imageUrl, 240)}" alt="" loading="lazy" decoding="async"></div>` : '';
-    html += `<button class="wire-item ${pic ? '' : 'no-thumb'}" data-id="${esc(a.id)}"><div class="wire-time">${timeFmt.format(a.publishedAt)}${seconds}</div>
+    html += `<button class="wire-item ${pic ? '' : 'no-thumb'} ${state.read.has(a.id) ? 'read' : ''}" data-id="${esc(a.id)}"><div class="wire-time" data-when="${esc(a.id)}">${a.precision === 'unknown' ? '<span class="verifying">…</span>' : timeFmt.format(a.publishedAt) + seconds}</div>
       <div><p class="wire-title">${esc(a.title)}</p><div class="wire-meta">${mark(a.source)}<span>${esc(SOURCES[a.source]?.name)}</span>${authorSpan(a)}
-      ${a.video ? '<span>· ▶ Video</span>' : ''}${a.isNew ? '<span class="new-badge">NOU</span>' : ''}</div></div>${pic}</button>`;
+      ${a.video ? '<span>· ▶ Video</span>' : ''}${updatedPill(a)}${a.isNew ? '<span class="new-badge">NOU</span>' : ''}</div></div>${pic}</button>`;
   }
   html += '</div>';
   if (items.length > state.latestShown) html += `<button class="more-btn" id="latest-more">Mai multe (${items.length - state.latestShown})</button>`;
@@ -419,7 +464,8 @@ function setIdle() {
 
 // ---------- Search ----------
 
-const search = { query: '', token: 0, date: null, local: [], remote: [], page: 1, withMore: [], failed: [], loading: false, sources: new Set(), mode: 'all', sort: 'relevance' };
+const search = { query: '', token: 0, date: null, local: [], localMore: false, remote: [], page: 1, withMore: [], failed: [], loading: false, sources: new Set(), mode: 'all', sort: 'relevance', scan: null };
+const LOCAL_PAGE = 60;
 let searchDebounce = null;
 
 function scheduleSearch() {
@@ -434,7 +480,8 @@ async function runSearch() {
   const query = $('#search-input').value.trim();
   if (!query) { if (state.view === 'search') setView(state.lastView); return; }
   const token = ++search.token;
-  Object.assign(search, { query, date: null, local: [], remote: [], page: 1, withMore: [], failed: [], loading: true });
+  Object.assign(search, { query, date: null, local: [], localMore: false, remote: [], page: 1, withMore: [], failed: [], loading: true, scan: null });
+  invoke('deep_scan_cancel').catch(() => {});
   if (state.view !== 'search') { state.view = 'search'; highlightNav(); closeReader(); updateAutoRefresh(); }
   render();
   const detected = await invoke('detect_date', { query }).catch(() => null);
@@ -455,14 +502,16 @@ async function runSearch() {
     render();
     return;
   }
-  search.local = await invoke('search_local', { query, mode: search.mode, sort: search.sort, sources: selectedSources() }).catch(() => []);
+  search.local = await invoke('search_local', { query, mode: search.mode, sort: search.sort, sources: selectedSources(), offset: 0 }).catch(() => []);
+  search.localMore = search.local.length >= LOCAL_PAGE;
   if (token !== search.token) return;
   render();
+  hydrateVisible(true);
   await fetchRemote(1, token);
 }
 
-async function fetchRemote(page, token = search.token) {
-  const targets = page > 1 ? search.withMore : selectedSources();
+async function fetchRemote(page, token = search.token, only = null) {
+  const targets = only ?? (page > 1 ? search.withMore : selectedSources());
   search.loading = true;
   render();
   try {
@@ -470,15 +519,43 @@ async function fetchRemote(page, token = search.token) {
     if (token !== search.token) return;
     const seen = new Set(search.remote.map((a) => a.id));
     search.remote.push(...res.articles.filter((a) => !seen.has(a.id)));
-    search.withMore = res.withMore;
-    search.failed = res.failed;
-    search.page = page;
+    if (only) { search.failed = search.failed.filter((s) => !only.includes(s)).concat(res.failed); search.withMore = [...new Set([...search.withMore, ...res.withMore])]; }
+    else { search.withMore = res.withMore; search.failed = res.failed; search.page = page; }
   } catch (e) {
     if (token !== search.token) return;
     search.failed = targets.length ? targets : SOURCE_IDS;
   }
   search.loading = false;
   render();
+  hydrateVisible(false);
+}
+
+async function deepScan() {
+  const token = search.token;
+  search.scan = { page: 3, maxPages: 15, found: search.remote.length, running: true };
+  render();
+  try {
+    const res = await invoke('deep_scan_start', { query: search.query, sources: selectedSources() });
+    if (token !== search.token) return;
+    const seen = new Set(search.remote.map((a) => a.id));
+    search.remote.push(...res.articles.filter((a) => !seen.has(a.id)));
+    search.failed = res.failed;
+  } catch (e) { toast(String(e)); }
+  if (token !== search.token) return;
+  search.scan = { ...search.scan, running: false, done: true };
+  render();
+  hydrateVisible(false);
+}
+
+async function loadMoreLocal() {
+  const token = search.token;
+  const more = await invoke('search_local', { query: search.query, mode: search.mode, sort: search.sort, sources: selectedSources(), offset: search.local.length }).catch(() => []);
+  if (token !== search.token) return;
+  const seen = new Set(search.local.map((a) => a.id));
+  search.local.push(...more.filter((a) => !seen.has(a.id)));
+  search.localMore = more.length >= LOCAL_PAGE;
+  render();
+  hydrateVisible(false);
 }
 
 function matches(a, query, mode) {
@@ -506,8 +583,13 @@ function sortList(list, query) {
 }
 
 function searchControls() {
-  const chips = `<div class="pills"><button class="pill ${search.sources.size ? '' : 'active'}" data-ssrc="all">Toate sursele</button>${SOURCE_IDS.map((s) =>
-    `<button class="pill ${search.sources.has(s) ? 'active' : ''}" data-ssrc="${s}">${mark(s)}${esc(SOURCES[s].name)}</button>`).join('')}</div>`;
+  const all = search.date ? (search.date.articles ?? []) : [...search.local, ...search.remote];
+  const counts = {};
+  const seenIds = new Set();
+  for (const a of all) if (!seenIds.has(a.id)) { seenIds.add(a.id); counts[a.source] = (counts[a.source] ?? 0) + 1; }
+  const n = (s) => (counts[s] ? `<span class="n">${counts[s]}</span>` : '');
+  const chips = `<div class="pills"><button class="pill ${search.sources.size ? '' : 'active'}" data-ssrc="all">Toate sursele<span class="n">${seenIds.size || ''}</span></button>${SOURCE_IDS.map((s) =>
+    `<button class="pill ${search.sources.has(s) ? 'active' : ''}" data-ssrc="${s}">${mark(s)}${esc(SOURCES[s].name)}${n(s)}</button>`).join('')}</div>`;
   const mode = search.date ? '' : `<select class="select" id="search-mode" aria-label="Potrivire">
       <option value="all" ${search.mode === 'all' ? 'selected' : ''}>Toate</option>
       <option value="title" ${search.mode === 'title' ? 'selected' : ''}>După titlu</option>
@@ -536,8 +618,13 @@ function renderSearch() {
   if (remote.length) html += rows(remote.map((a) => row(a, null, q)).join(''));
   else if (!search.loading) html += `<p class="notice">Niciun rezultat în arhive${search.mode !== 'all' ? ' pentru acest filtru' : ''}.</p>`;
   if (search.loading) html += '<div class="skeleton sk-line"></div><div class="skeleton sk-line"></div><div class="skeleton sk-line" style="width:60%"></div>';
-  if (!search.loading && search.failed.length) html += `<p class="notice">Nu au răspuns: ${search.failed.map((s) => SOURCES[s]?.name).join(', ')}</p>`;
+  if (!search.loading && search.failed.length) html += `<p class="notice">Nu au răspuns: ${search.failed.map((s) => SOURCES[s]?.name).join(', ')} <button class="btn" id="search-retry">Reîncearcă</button></p>`;
+  if (!search.loading && search.localMore) html += '<button class="more-btn" id="local-more">Mai multe din indexul local</button>';
   if (!search.loading && search.withMore.length) html += '<button class="more-btn" id="search-more">Încarcă mai multe rezultate</button>';
+  const sc = search.scan;
+  if (sc?.running) html += `<div class="scan"><span class="spinner small"></span><span id="scan-text">Se scanează arhiva: pagina ${sc.page}/${sc.maxPages} · ${sc.found} rezultate</span><button class="btn" id="scan-stop">Oprește scanarea</button></div>`;
+  else if (!search.loading && !sc?.done) html += '<button class="more-btn" id="deep-scan">Scanează profund arhiva (toate paginile)</button>';
+  else if (sc?.done) html += `<p class="notice">Scanare completă: ${search.remote.length} rezultate din arhive.</p>`;
   page.innerHTML = html;
 }
 
@@ -580,7 +667,9 @@ async function openArticle(id) {
   if (!found) return;
   const { article, story } = found;
   teardownMedia();
-  state.reader = { article, story, content: null, hls: null, video: null };
+  state.reader = { article, story, content: null, hls: null, video: null, playable: null };
+  closeFind();
+  markRead(article.id, true);
   const reader = $('#reader');
   reader.hidden = false;
   requestAnimationFrame(() => reader.classList.add('open'));
@@ -590,9 +679,11 @@ async function openArticle(id) {
   invoke('library_add_history', { article }).catch(() => {});
   invoke('library_is_saved', { id: article.id }).then((saved) => setSaved(saved)).catch(() => {});
   try {
-    const content = await invoke('get_article', { url: article.url, title: article.title, summary: article.summary });
+    const opened = await invoke('get_article', { url: article.url, title: article.title, summary: article.summary });
     if (state.reader?.article.id !== article.id) return;
+    const content = opened.content;
     state.reader.content = content;
+    if (opened.updated) Object.assign(article, opened.updated);
     if (content.author && !article.author) applyAuthor(article.id, content.author);
   } catch (e) {
     if (state.reader?.article.id !== article.id) return;
@@ -615,13 +706,16 @@ function renderReader() {
   const title = content?.title || article.title;
   const author = content?.author || article.author;
   const published = content?.publishedAt || article.publishedAt;
+  const dateKnown = article.precision !== 'unknown' || !!content?.publishedAt;
+  const dateText = !dateKnown ? 'Se verifică data…' : article.precision === 'day' && !content?.publishedAt ? cap(weekdayFmt.format(published)) : cap(longFmt.format(published));
+  const updatedNote = article.contentUpdatedAt ? `<div class="updated-note"><span class="updated-pill">ACTUALIZAT</span> Titlu anterior: „${esc(article.previousTitle ?? '')}” (actualizat la ${timeFmt.format(article.contentUpdatedAt)})</div>` : '';
   const lead = content?.leadImage || article.imageUrl;
   let media = '';
   if (content?.video) {
     const poster = content.video.posterUrl || lead;
     media = `<div class="player" id="player">${poster ? `<img class="poster" src="${thumb(poster, 960)}" alt="">` : ''}
       <button class="play-btn" id="play-btn" aria-label="Redă videoclipul"><span>${PLAY}</span></button></div>
-      <div class="video-fallback"><span id="video-note">Videoclipul pornește doar când apeși Play.</span><button id="video-browser">Deschide videoclipul în browser ↗</button></div>`;
+      <div class="video-fallback"><span id="video-note">Videoclipul pornește doar când apeși Play.</span><span class="video-actions"><button id="video-clean">Mod web curat</button><button id="video-browser">Deschide în browser ↗</button></span></div>`;
   } else if (lead) {
     media = `<img class="reader-hero" src="${thumb(lead, 960)}" alt="">`;
   }
@@ -633,13 +727,13 @@ function renderReader() {
       `<p class="notice">${content.error ? esc(content.error) : 'Acest articol are doar un rezumat.'}</p>`;
   } else {
     let first = true;
-    body = content.blocks.map((b) => {
+    body = content.blocks.map((b, i) => {
       switch (b.type) {
-        case 'paragraph': { const cls = first ? ' class="lead"' : ''; first = false; return `<p${cls}>${esc(b.text)}</p>`; }
-        case 'heading': return `<h2>${esc(b.text)}</h2>`;
-        case 'quote': return `<blockquote>${esc(b.text)}</blockquote>`;
-        case 'listItem': return `<li>${esc(b.text)}</li>`;
-        case 'image': return `<figure><img src="${thumb(b.url, 960)}" alt="" loading="lazy" decoding="async">${b.caption ? `<figcaption>${esc(b.caption)}</figcaption>` : ''}</figure>`;
+        case 'paragraph': { const cls = first ? ' class="lead"' : ''; first = false; return `<p${cls} data-seg="b${i}">${esc(b.text)}</p>`; }
+        case 'heading': return `<h2 data-seg="b${i}">${esc(b.text)}</h2>`;
+        case 'quote': return `<blockquote data-seg="b${i}">${esc(b.text)}</blockquote>`;
+        case 'listItem': return `<li data-seg="b${i}">${esc(b.text)}</li>`;
+        case 'image': return `<figure><img src="${thumb(b.url, 960)}" alt="" loading="lazy" decoding="async">${b.caption ? `<figcaption data-seg="b${i}">${esc(b.caption)}</figcaption>` : ''}</figure>`;
         default: return '';
       }
     }).join('');
@@ -649,8 +743,8 @@ function renderReader() {
   const cov = others.length ? `<section class="coverage-list"><h3>Acoperire: ${story.sourceCount} surse</h3>${others.map((a) => `<button class="coverage-item" data-id="${esc(a.id)}">${mark(a.source)}
     <div><div class="t">${esc(a.title)}</div><div class="m">${esc(SOURCES[a.source]?.name)} · ${ago(a.publishedAt)}${a.author ? ` · ${esc(a.author)}` : ''}</div></div></button>`).join('')}</section>` : '';
   const minutes = content?.blocks ? Math.max(1, Math.round(content.blocks.reduce((n, b) => n + (b.text ? b.text.split(/\s+/).length : 0), 0) / 220)) : 0;
-  $('#reader-body').innerHTML = `${media}<div class="reader-text"><h1>${esc(title)}</h1>
-    <div class="byline">${author ? `<span class="author">${esc(author)}</span><span>·</span>` : ''}<span>${esc(cap(longFmt.format(published)))}</span>${minutes ? `<span>· ${minutes} min</span>` : ''}</div>
+  $('#reader-body').innerHTML = `${media}<div class="reader-text"><h1 data-seg="t">${esc(title)}</h1>
+    <div class="byline">${author ? `<span class="author link" data-author="${esc(author)}" title="Toate articolele autorului">${esc(author)}</span><span>·</span>` : ''}<span>${esc(dateText)}</span>${minutes ? `<span>· ${minutes} min</span>` : ''}</div>${updatedNote}
     ${body}</div><div class="reader-links"><button class="btn" id="reader-open-inline">Deschide pe ${esc(SOURCES[article.source]?.name ?? 'site')} ↗</button></div>${cov}`;
 }
 
@@ -667,6 +761,8 @@ async function playVideo() {
     playable = { src: null, embed: null };
   }
   if (state.reader !== r) return;
+  r.playable = playable;
+  invoke('set_video_active', { active: true }).catch(() => {});
   const note = $('#video-note');
   const embedFallback = () => {
     teardownMedia();
@@ -689,6 +785,7 @@ async function playVideo() {
   player.appendChild(v);
   r.video = v;
   v.addEventListener('error', embedFallback, { once: true });
+  watchStall(v, r, embedFallback);
   if (playable.hls && !v.canPlayType('application/vnd.apple.mpegurl')) {
     try {
       const Hls = await loadHls();
@@ -696,7 +793,14 @@ async function playVideo() {
       if (!Hls.isSupported()) { embedFallback(); return; }
       const hls = new Hls({ maxBufferLength: 20, maxMaxBufferLength: 30, backBufferLength: 10, enableWorker: true, lowLatencyMode: false });
       r.hls = hls;
-      hls.on(Hls.Events.ERROR, (_, data) => { if (data.fatal) embedFallback(); });
+      let recovered = 0;
+      hls.on(Hls.Events.ERROR, (_, data) => {
+        if (!data.fatal) return;
+        // One media / network recovery attempt before the publisher's own player takes over.
+        if (recovered++ < 2 && data.type === Hls.ErrorTypes.MEDIA_ERROR) hls.recoverMediaError();
+        else if (recovered < 3 && data.type === Hls.ErrorTypes.NETWORK_ERROR) hls.startLoad();
+        else embedFallback();
+      });
       hls.loadSource(playable.src);
       hls.attachMedia(v);
     } catch {
@@ -710,6 +814,57 @@ async function playVideo() {
   if (note) note.textContent = 'Redare fără reclame.';
 }
 
+/** Stall recovery (Digi24 originals stall after ~1 s): reload from the current position once,
+ *  then fall back to the publisher's player. */
+function watchStall(v, r, fallback) {
+  let timer = null;
+  let retried = false;
+  const clear = () => { clearTimeout(timer); timer = null; };
+  const arm = () => {
+    if (timer || v.paused || v.ended) return;
+    timer = setTimeout(() => {
+      timer = null;
+      if (state.reader !== r || r.video !== v || v.readyState >= 3) return;
+      if (!retried && !r.hls) {
+        retried = true;
+        const t = v.currentTime;
+        v.load();
+        v.currentTime = t;
+        v.play().catch(() => {});
+        arm();
+      } else if (!r.hls || retried) {
+        fallback();
+      }
+    }, 9000);
+  };
+  v.addEventListener('waiting', arm);
+  v.addEventListener('stalled', arm);
+  for (const e of ['playing', 'canplay', 'pause', 'ended']) v.addEventListener(e, clear);
+}
+
+/** "Mod web curat": the publisher's own player page in an iframe, nothing else of the site. */
+async function cleanWebMode() {
+  const r = state.reader;
+  const video = r?.content?.video;
+  const player = $('#player');
+  if (!video || !player) { openExternal(r?.article.url); return; }
+  let playable = r.playable;
+  if (!playable) {
+    try { playable = await invoke('resolve_video', { video, page: r.article.url }); } catch { playable = null; }
+    if (state.reader !== r) return;
+    r.playable = playable;
+  }
+  const embed = playable?.embed ?? video.embedUrl;
+  if (!embed) { toast('Nu există un player curat pentru acest videoclip. Deschid în browser.'); openExternal(r.article.url); return; }
+  teardownMedia();
+  invoke('set_video_active', { active: true }).catch(() => {});
+  player.innerHTML = `<iframe src="${esc(embed)}" allow="autoplay; fullscreen; picture-in-picture; encrypted-media" allowfullscreen referrerpolicy="strict-origin-when-cross-origin"></iframe>`;
+  const note = $('#video-note');
+  if (note) note.textContent = 'Mod web curat: doar player-ul publicației.';
+}
+
+const openExternal = (url) => url && invoke('open_external', { url }).catch((err) => toast(String(err)));
+
 /** Full media teardown: memory goes back to baseline as soon as the reader closes. */
 /** Stops and removes every player in the reader; `closing` also forgets the open article. */
 function teardownMedia(closing = false) {
@@ -719,6 +874,7 @@ function teardownMedia(closing = false) {
   $$('#reader iframe').forEach((f) => { f.src = 'about:blank'; f.remove(); });
   if (r) r.video = null;
   if (closing) state.reader = null;
+  invoke('set_video_active', { active: false }).catch(() => {});
 }
 
 function closeReader() {
@@ -773,6 +929,13 @@ function bind() {
   }, true);
 
   document.addEventListener('click', (e) => {
+    hideMenu(e);
+    const au = e.target.closest('[data-author]');
+    if (au) { e.stopPropagation(); searchAuthor(au.dataset.author); return; }
+    const flt = e.target.closest('[data-filter]');
+    if (flt) { toggleFilter(flt.dataset.filter); return; }
+    const mi = e.target.closest('[data-menu]');
+    if (mi) { menuAction(mi.dataset.menu); return; }
     const nav = e.target.closest('[data-view]');
     if (nav) { setView(nav.dataset.view); if (nav.dataset.view === 'latest') loadLatestIfStale(); return; }
     const item = e.target.closest('[data-id]');
@@ -791,14 +954,24 @@ function bind() {
       case 'refresh-btn': forceRefresh(); break;
       case 'latest-more': state.latestShown += 130; render(); break;
       case 'search-more': fetchRemote(search.page + 1); break;
+      case 'search-retry': fetchRemote(1, search.token, [...search.failed]); break;
+      case 'deep-scan': deepScan(); break;
+      case 'scan-stop': invoke('deep_scan_cancel').catch(() => {}); break;
+      case 'local-more': loadMoreLocal(); break;
       case 'day-prev': $('#search-input').value = search.date.previousQuery; runSearch(); break;
       case 'day-next': if (search.date.nextQuery) { $('#search-input').value = search.date.nextQuery; runSearch(); } break;
       case 'clear-history': invoke('library_clear', { shelf: 'history' }).then(() => render()); break;
       case 'reader-back': closeReader(); break;
       case 'play-btn': playVideo(); break;
+      case 'video-clean': cleanWebMode(); break;
       case 'video-browser': case 'reader-open': case 'reader-open-inline':
         if (state.reader) invoke('open_external', { url: state.reader.article.url }).catch((err) => toast(String(err)));
         break;
+      case 'reader-find': openFind(); break;
+      case 'reader-copy': openCopyMenu(); break;
+      case 'find-close': closeFind(); break;
+      case 'find-next': stepFind(1); break;
+      case 'find-prev': stepFind(-1); break;
       case 'reader-save':
         if (state.reader) {
           invoke('library_toggle_saved', { article: state.reader.article }).then((saved) => {
@@ -836,6 +1009,15 @@ function bind() {
     }
   });
 
+  document.addEventListener('contextmenu', (e) => {
+    const item = e.target.closest('[data-id]');
+    if (!item || item.closest('#reader')) return;
+    e.preventDefault();
+    openContextMenu(item.dataset.id, e.clientX, e.clientY);
+  });
+  bindFind();
+  bindViewControls();
+
   const input = $('#search-input');
   input.addEventListener('input', scheduleSearch);
   $('#search-form').addEventListener('submit', (e) => { e.preventDefault(); runSearch(); });
@@ -843,11 +1025,15 @@ function bind() {
   document.addEventListener('keydown', (e) => {
     const ctrl = e.ctrlKey || e.metaKey;
     if (e.key === 'F5' || (ctrl && e.key.toLowerCase() === 'r')) { e.preventDefault(); forceRefresh(); return; }
+    if (ctrl && e.shiftKey && e.key.toLowerCase() === 'c' && state.reader) { e.preventDefault(); openCopyMenu(); return; }
+    if (ctrl && e.key.toLowerCase() === 'f' && state.reader) { e.preventDefault(); openFind(); return; }
     if (ctrl && (e.key.toLowerCase() === 'k' || e.key.toLowerCase() === 'f')) { e.preventDefault(); input.focus(); input.select(); return; }
     if (ctrl && e.key.toLowerCase() === 's' && state.reader) { e.preventDefault(); $('#reader-save').click(); return; }
     if (ctrl && (e.key === '+' || e.key === '=') && state.reader) { e.preventDefault(); setReaderSize(1); return; }
     if (ctrl && e.key === '-' && state.reader) { e.preventDefault(); setReaderSize(-1); return; }
     if (e.key === 'Escape') {
+      if (!$('#menu').hidden) { hideMenu(); return; }
+      if (!$('#find-bar').hidden) { closeFind(); return; }
       if (!$('#reader').hidden) closeReader();
       else if (document.activeElement === input && input.value) { input.value = ''; runSearch(); }
       else if (state.view === 'search') { input.value = ''; runSearch(); }
@@ -877,7 +1063,7 @@ async function onFocusReturn() {
 async function start() {
   if (!TAURI) { document.body.innerHTML = '<p style="padding:40px">NewsRO trebuie pornit din aplicația Windows.</p>'; return; }
   bind();
-  const [info, size, serif, auto, seen, saved, power] = await Promise.all([
+  const [info, size, serif, auto, seen, saved, power, readIds, filters] = await Promise.all([
     invoke('app_info').catch(() => ({ mica: false })),
     invoke('get_setting', { key: 'readerSize' }).catch(() => null),
     invoke('get_setting', { key: 'readerSerif' }).catch(() => null),
@@ -885,7 +1071,11 @@ async function start() {
     invoke('get_setting', { key: 'latestSeen' }).catch(() => null),
     invoke('library_list', { shelf: 'saved' }).catch(() => []),
     invoke('power_status').catch(() => state.power),
+    invoke('read_ids').catch(() => []),
+    invoke('get_setting', { key: 'quickFilters' }).catch(() => null),
   ]);
+  state.read = new Set(readIds);
+  try { Object.assign(state.filters, JSON.parse(filters ?? '{}')); } catch { /* defaults */ }
   document.body.classList.toggle('mica', !!info.mica);
   if (size) document.documentElement.style.setProperty('--reader-size', `${size}px`);
   setSerif(serif === '1');
@@ -894,7 +1084,9 @@ async function start() {
   state.savedCount = saved.length;
   state.power = power;
 
-  listen('authors', (e) => applyAuthor(e.payload.id, e.payload.author));
+  listen('hydrated', (e) => applyHydrated(e.payload));
+  listen('scan-progress', (e) => onScanProgress(e.payload));
+  listen('extend-progress', (e) => onExtendProgress(e.payload));
   listen('app-active', (e) => {
     state.active = !!e.payload;
     setIdle();

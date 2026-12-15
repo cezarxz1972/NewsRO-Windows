@@ -5,19 +5,27 @@
 //! extraction and persistence (SQLite), thumbnail downsampling and video stream resolution.
 
 pub mod archive;
+pub mod briefing;
+pub mod citation;
+pub mod cleanup;
+pub mod finder;
+pub mod maintenance;
 pub mod author;
 pub mod dates;
 pub mod extract;
+pub mod hygiene;
 pub mod images;
 pub mod model;
 pub mod net;
 pub mod parse;
 pub mod ranking;
+pub mod revisions;
 pub mod rss;
 pub mod search;
 pub mod service;
 pub mod store;
 pub mod text;
+pub mod topics;
 pub mod video;
 
 pub use model::*;

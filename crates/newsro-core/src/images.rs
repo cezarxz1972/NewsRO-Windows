@@ -14,7 +14,7 @@ use image::{DynamicImage, ImageReader, Limits};
 
 pub const MAX_EDGE: u32 = 640;
 pub const MEMORY_BUDGET: usize = 15 * 1024 * 1024;
-pub const DISK_BUDGET: u64 = 50 * 1024 * 1024;
+pub const DISK_BUDGET: u64 = 25 * 1024 * 1024;
 /// Originals above this are refused before decoding.
 pub const MAX_SOURCE_BYTES: usize = 12 * 1024 * 1024;
 

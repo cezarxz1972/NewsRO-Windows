@@ -248,6 +248,7 @@ mod tests {
             author: author.map(str::to_string),
             video: false,
             precision,
+            previous_title: None, previous_summary: None, content_updated_at: None,
         }
     }
 

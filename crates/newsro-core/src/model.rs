@@ -105,10 +105,38 @@ pub enum Category {
     Extern,
     Sport,
     TechStiinta,
+    Sanatate,
+    Educatie,
     Divers,
 }
 
 impl Category {
+    /// The eight categories listed in the sidebar (Diverse is only used internally).
+    pub const SIDEBAR: [Category; 8] = [
+        Category::Actualitate,
+        Category::Politica,
+        Category::Economie,
+        Category::Extern,
+        Category::Sport,
+        Category::TechStiinta,
+        Category::Sanatate,
+        Category::Educatie,
+    ];
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Category::Actualitate => "Actualitate",
+            Category::Politica => "Politică",
+            Category::Economie => "Economie",
+            Category::Extern => "Extern",
+            Category::Sport => "Sport",
+            Category::TechStiinta => "Tech & Știință",
+            Category::Sanatate => "Sănătate",
+            Category::Educatie => "Educație",
+            Category::Divers => "Diverse",
+        }
+    }
+
     pub fn id(self) -> &'static str {
         match self {
             Category::Actualitate => "actualitate",
@@ -117,6 +145,8 @@ impl Category {
             Category::Extern => "extern",
             Category::Sport => "sport",
             Category::TechStiinta => "techStiinta",
+            Category::Sanatate => "sanatate",
+            Category::Educatie => "educatie",
             Category::Divers => "divers",
         }
     }
@@ -129,6 +159,8 @@ impl Category {
             "extern" => Category::Extern,
             "sport" => Category::Sport,
             "techStiinta" => Category::TechStiinta,
+            "sanatate" => Category::Sanatate,
+            "educatie" => Category::Educatie,
             _ => Category::Divers,
         }
     }
@@ -138,9 +170,11 @@ impl Category {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Precision {
-    Day = 0,
-    Minute = 1,
-    Second = 2,
+    /// No outlet printed a date: `published_at` is only a sort key and must never be shown.
+    Unknown = 0,
+    Day = 1,
+    Minute = 2,
+    Second = 3,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -162,6 +196,26 @@ pub struct Article {
     pub video: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub precision: Option<Precision>,
+    /// Headline before the outlet edited it on the same URL ("ACTUALIZAT").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_summary: Option<String>,
+    /// When a meaningful edit of the headline or summary was detected locally.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_updated_at: Option<i64>,
+}
+
+impl Article {
+    /// A real publication date is known. Legacy rows (`precision == None`) count as verified.
+    pub fn has_verified_date(&self) -> bool {
+        self.precision != Some(Precision::Unknown)
+    }
+
+    /// The outlet edited the headline or summary after we first saw it.
+    pub fn is_updated(&self) -> bool {
+        self.content_updated_at.is_some()
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -185,6 +239,10 @@ pub struct RankedStory {
 }
 
 impl RankedStory {
+    pub fn all_articles(&self) -> impl Iterator<Item = &Article> {
+        std::iter::once(&self.lead).chain(self.related.iter())
+    }
+
     pub fn sources(&self) -> Vec<Source> {
         let mut out: Vec<Source> = std::iter::once(&self.lead).chain(&self.related).map(|a| a.source).collect();
         out.sort();

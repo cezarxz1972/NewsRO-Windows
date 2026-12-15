@@ -242,6 +242,17 @@ impl CalendarDay {
         local_to_ms(self.naive().and_hms_opt(12, 0, 0).unwrap()).unwrap_or(0)
     }
 
+    /// `hour:00` local time of this day (DST-aware), epoch ms.
+    pub fn at_hour(self, hour: u32) -> i64 {
+        local_to_ms(self.naive().and_hms_opt(hour.min(23), 0, 0).unwrap()).unwrap_or(0)
+    }
+
+    /// "Duminică, 13 decembrie 2026".
+    pub fn long_title(self) -> String {
+        const WEEKDAYS: [&str; 7] = ["Duminică", "Luni", "Marți", "Miercuri", "Joi", "Vineri", "Sâmbătă"];
+        format!("{}, {} {} {}", WEEKDAYS[(self.weekday() as usize - 1) % 7], self.day, MONTH_NAMES[self.month as usize - 1], self.year)
+    }
+
     pub fn contains(self, ms: i64) -> bool {
         ms >= self.start() && ms < self.next_start()
     }

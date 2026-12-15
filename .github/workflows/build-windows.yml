@@ -35,7 +35,7 @@ jobs:
         run: cargo clippy -p newsro-core --all-targets --locked -- -D warnings
 
   build:
-    name: NewsRO.exe + NewsRO-Setup.exe
+    name: NewsRO.exe + NewsRO-Setup.exe (windows-latest)
     runs-on: windows-latest
     needs: test
     steps:
@@ -66,28 +66,28 @@ jobs:
       - name: Package artifacts
         shell: pwsh
         run: |
-          $out = New-Item -ItemType Directory -Force -Path dist
           $exe = "target/release/NewsRO.exe"
           if (-not (Test-Path $exe)) { throw "NewsRO.exe not found" }
-          $portable = New-Item -ItemType Directory -Force -Path dist/NewsRO-portable
+          # Portable: the downloaded artifact is a zip that contains NewsRO.exe directly.
+          $portable = New-Item -ItemType Directory -Force -Path dist/NewsRO-Portable
           Copy-Item $exe $portable
           Copy-Item README.md $portable
-          Compress-Archive -Path "$portable/*" -DestinationPath dist/NewsRO-portable-x64.zip -Force
           $setup = Get-ChildItem target/release/bundle/nsis -Filter *-setup.exe | Select-Object -First 1
           if (-not $setup) { throw "NSIS installer not found" }
-          Copy-Item $setup.FullName dist/NewsRO-Setup.exe
-          Get-ChildItem dist | Format-Table Name, Length
+          $installer = New-Item -ItemType Directory -Force -Path dist/NewsRO-Installer
+          Copy-Item $setup.FullName "$installer/NewsRO-Setup.exe"
+          Get-ChildItem -Recurse dist | Format-Table FullName, Length
 
-      - name: Upload portable zip
+      - name: Upload NewsRO-Portable (zip with NewsRO.exe)
         uses: actions/upload-artifact@v4
         with:
-          name: NewsRO-portable-x64
-          path: dist/NewsRO-portable-x64.zip
+          name: NewsRO-Portable
+          path: dist/NewsRO-Portable/
           if-no-files-found: error
 
-      - name: Upload installer
+      - name: Upload NewsRO-Installer (NewsRO-Setup.exe)
         uses: actions/upload-artifact@v4
         with:
-          name: NewsRO-Setup
-          path: dist/NewsRO-Setup.exe
+          name: NewsRO-Installer
+          path: dist/NewsRO-Installer/NewsRO-Setup.exe
           if-no-files-found: error

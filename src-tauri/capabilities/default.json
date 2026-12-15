@@ -3,5 +3,5 @@
   "identifier": "default",
   "description": "NewsRO main window: core events only; every other capability goes through typed Rust commands.",
   "windows": ["main"],
-  "permissions": ["core:default"]
+  "permissions": ["core:default", "dialog:allow-save"]
 }

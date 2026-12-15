@@ -164,6 +164,14 @@ fn name_from(v: &Value) -> Option<String> {
 
 /// Main video of an article page. Must run before junk removal strips iframes and `<video>`.
 pub fn detect_video(doc: &Html, base: &str, ld: &[Value]) -> Option<ArticleVideo> {
+    // Digi24: the player's own transcoded rendition first; JSON-LD points at the untranscoded
+    // original that stalls after about a second.
+    if crate::video::digi24::is_digi24(base) {
+        if let Some(cfg) = crate::video::digi24::player_config(doc, base) {
+            let title = ld.iter().find_map(|v| v.get("name").and_then(Value::as_str)).map(decode_entities);
+            return Some(ArticleVideo { kind: VideoKind::Stream, url: cfg.streams[0].clone(), embed_url: cfg.embed_url, poster_url: cfg.poster_url, title });
+        }
+    }
     let mut objects = Vec::new();
     ld.iter().for_each(|v| video_objects(v, &mut objects));
     for o in &objects {
@@ -251,11 +259,9 @@ fn image_block(img: ElementRef, caption: Option<String>, base: &str) -> Option<B
         .filter_map(|a| img.value().attr(a))
         .find(|v| !v.is_empty() && !v.starts_with("data:"))?;
     let url = resolve(raw, base)?;
-    let lower = url.to_lowercase();
-    if lower.ends_with(".svg") || lower.ends_with(".gif") || lower.contains("logo") || lower.contains("icon") {
-        return None;
-    }
-    if img.value().attr("width").and_then(|w| w.trim().parse::<u32>().ok()).is_some_and(|w| w < 200) {
+    let size = |name: &str| img.value().attr(name).and_then(|w| w.trim().parse::<u32>().ok());
+    let attrs: Vec<&str> = ["class", "id", "alt"].iter().filter_map(|a| img.value().attr(a)).collect();
+    if !crate::cleanup::is_editorial_image(&url, size("width"), size("height"), &attrs) {
         return None;
     }
     Some(Block::Image { url, caption: caption.filter(|c| !c.is_empty()) })
@@ -320,7 +326,7 @@ fn blocks_from(el: ElementRef, base: &str) -> Vec<Block> {
     if let Some(cut) = out.iter().position(|b| matches!(b, Block::Heading { text } if SECTION_BREAKS.iter().any(|s| crate::text::fold(text).starts_with(s)))) {
         out.truncate(cut);
     }
-    out
+    crate::cleanup::clean_blocks(out)
 }
 
 fn is_substantial(blocks: &[Block]) -> bool {
@@ -380,6 +386,32 @@ pub fn find_author(doc: &Html, structured_author: Option<&str>, source: Option<S
         .chain(metas.iter().map(|s| Some(s.as_str())))
         .chain(from_selectors.iter().map(|s| Some(s.as_str())));
     best_author(candidates)
+}
+
+/// What a background hydration needs from an article page: the byline and the exact publish
+/// time (JSON-LD `datePublished`, `article:published_time`, `<time datetime>`), no body.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PageMeta {
+    pub author: Option<String>,
+    pub published: Option<(i64, crate::model::Precision)>,
+    pub title: Option<String>,
+    pub summary: Option<String>,
+    pub image: Option<String>,
+}
+
+pub fn extract_page_meta(html: &str, url: &str) -> PageMeta {
+    let doc = Html::parse_document(html);
+    let sd = structured(&json_ld(&doc));
+    let author = find_author(&doc, sd.author.as_deref(), Source::of_url(url));
+    let time_tag = || sel("time[datetime]").and_then(|s| doc.select(&s).next().and_then(|t| t.value().attr("datetime").map(str::to_string)));
+    let published = [sd.date.clone(), meta(&doc, "article:published_time"), meta(&doc, "og:article:published_time"), meta(&doc, "datePublished"), time_tag()]
+        .into_iter()
+        .flatten()
+        .find_map(|d| parse_romanian_date(&d));
+    let title = meta(&doc, "og:title").map(|t| clean_title(&t)).or(sd.headline.clone()).map(|t| decode_entities(&t).trim().to_string()).filter(|t| !t.is_empty());
+    let summary = meta(&doc, "og:description").or_else(|| meta(&doc, "description")).map(|t| plain_text(&t)).filter(|t| !t.is_empty());
+    let image = meta(&doc, "og:image").or(sd.image.clone()).and_then(|i| resolve(&i, url)).filter(|i| !crate::hygiene::is_promo_image(i));
+    PageMeta { author, published, title, summary, image }
 }
 
 /// Lightweight author-only pass for background enrichment (no body extraction).
@@ -468,3 +500,4 @@ pub fn extract_article(html: &str, url: &str, fallback_title: &str, fallback_sum
     });
     ExtractedArticle { title, author, published_at, lead_image, blocks, gallery, video, method }
 }
+

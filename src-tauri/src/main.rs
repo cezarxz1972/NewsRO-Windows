@@ -12,14 +12,22 @@ mod power;
 mod protocols;
 mod webview;
 
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::Arc;
 
 use newsro_core::service::{Engine, EngineConfig};
+use newsro_core::maintenance::{CacheMaintenanceService, Trigger};
 use newsro_core::store::Store;
 use tauri::{Emitter, Manager, WindowEvent};
 
 pub struct AppState {
     pub engine: Arc<Engine>,
+    pub maintenance: Arc<CacheMaintenanceService>,
+    pub scan_cancel: Arc<AtomicBool>,
+    pub extend_cancel: Arc<AtomicBool>,
+    pub hydration_epoch: AtomicU64,
+    /// A video is playing: the WebView2 cache must not be touched.
+    pub video_active: AtomicBool,
 }
 
 fn main() {
@@ -33,6 +41,7 @@ fn main() {
             }
         }))
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
         .register_asynchronous_uri_scheme_protocol("thumb", protocols::thumb)
         .register_asynchronous_uri_scheme_protocol("media", protocols::media)
         .setup(|app| {
@@ -40,8 +49,26 @@ fn main() {
             let cache = app.path().app_cache_dir()?.join("thumbs");
             std::fs::create_dir_all(&data)?;
             let store = Arc::new(Store::open(&data.join("newsro.sqlite")).map_err(|e| e.to_string())?);
-            let engine = Arc::new(Engine::new(store, Some(&cache), EngineConfig::default()));
-            app.manage(AppState { engine });
+            let engine = Arc::new(Engine::new(store.clone(), Some(&cache), EngineConfig::default()));
+            // WebView2 profile caches (HTTP, code, GPU shader): transient, trimmed by maintenance.
+            let ebwebview = app.path().app_local_data_dir()?.join("EBWebView").join("Default");
+            let web = ["Cache", "Code Cache", "GPUCache"].iter().map(|d| ebwebview.join(d)).collect();
+            let cache_root = app.path().app_cache_dir()?;
+            let maintenance = Arc::new(CacheMaintenanceService::new(store.clone(), Some(cache.clone()), web, Some(cache_root)));
+            app.manage(AppState {
+                engine,
+                maintenance,
+                scan_cancel: Arc::new(AtomicBool::new(false)),
+                extend_cancel: Arc::new(AtomicBool::new(false)),
+                hydration_epoch: AtomicU64::new(0),
+                video_active: AtomicBool::new(false),
+            });
+            // Launch + 5 s, low priority: never competes with the first feed load.
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                run_maintenance(&handle, Trigger::Launch);
+            });
             if let Some(window) = app.get_webview_window("main") {
                 webview::configure(&window);
                 let _ = window.show();
@@ -64,6 +91,7 @@ fn main() {
                         set_active(app, &state, window.label(), true);
                     }
                 }
+                WindowEvent::CloseRequested { .. } => run_maintenance_blocking(app, Trigger::Hide),
                 _ => {}
             }
         })
@@ -73,6 +101,23 @@ fn main() {
             commands::detect_date,
             commands::search_local,
             commands::search_archives,
+            commands::deep_scan_start,
+            commands::deep_scan_cancel,
+            commands::hydrate_visible,
+            commands::find_in_article,
+            commands::set_read,
+            commands::soft_ids,
+            commands::read_ids,
+            commands::get_briefing,
+            commands::citation,
+            commands::save_markdown,
+            commands::export_collection,
+            commands::storage_usage,
+            commands::set_storage_settings,
+            commands::clean_cache_now,
+            commands::extend_index_start,
+            commands::extend_index_cancel,
+            commands::set_video_active,
             commands::date_archive,
             commands::get_article,
             commands::resolve_video,
@@ -104,7 +149,25 @@ pub fn set_active(app: &tauri::AppHandle, state: &AppState, label: &str, active:
         state.engine.suspend();
     }
     let _ = app.emit("app-active", active);
+    if !active {
+        run_maintenance(app, Trigger::Hide);
+    }
     if let Some(w) = app.get_webview_window(label) {
         webview::set_suspended(&w, !active);
     }
+}
+
+/// Policy-gated cleanup on a blocking thread (skipped on Battery Saver unless well over the cap).
+pub fn run_maintenance(app: &tauri::AppHandle, trigger: Trigger) {
+    let Some(state) = app.try_state::<AppState>() else { return };
+    let (m, video) = (state.maintenance.clone(), state.video_active.load(std::sync::atomic::Ordering::SeqCst));
+    tauri::async_runtime::spawn_blocking(move || {
+        m.run_if_due(trigger, power::status().battery_saver, video, newsro_core::dates::now_ms());
+    });
+}
+
+/// Same, but waits: the window is about to close, so the pass must finish first.
+fn run_maintenance_blocking(app: &tauri::AppHandle, trigger: Trigger) {
+    let Some(state) = app.try_state::<AppState>() else { return };
+    state.maintenance.run_if_due(trigger, power::status().battery_saver, false, newsro_core::dates::now_ms());
 }
