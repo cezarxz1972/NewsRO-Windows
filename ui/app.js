@@ -1077,6 +1077,7 @@ async function start() {
   state.read = new Set(readIds);
   try { Object.assign(state.filters, JSON.parse(filters ?? '{}')); } catch { /* defaults */ }
   document.body.classList.toggle('mica', !!info.mica);
+  startUpdates(info.version);
   if (size) document.documentElement.style.setProperty('--reader-size', `${size}px`);
   setSerif(serif === '1');
   state.autoRefresh = auto === '1';

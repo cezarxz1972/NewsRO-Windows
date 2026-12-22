@@ -1,0 +1,160 @@
+name: Release Windows
+
+# Pull requests: builds the installer, installs an older version, and updates it from inside
+# the app, with a throwaway key and a feed on the same machine. Nothing is published.
+#
+# Run by hand (Actions › Release Windows › Run workflow): builds the installer and a DRAFT
+# release that only the repository's owner can see. Pressing "Publish release" there makes it
+# public and offers it to everyone who has the app.
+# Steps in Romanian: docs/LANSARE.md in the StiriRo repository.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Versiunea, de exemplu 1.0.0"
+        required: true
+  pull_request:
+    paths:
+      - "src-tauri/**"
+      - "ui/updates.js"
+      - "Cargo.*"
+      - "scripts/check-update.*"
+      - ".github/workflows/release-windows.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  update-check:
+    name: In-app update from an older version
+    if: github.event_name == 'pull_request'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-release
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-binstall
+      - run: cargo binstall -y --force "tauri-cli@^2"
+        shell: pwsh
+      - run: npm install --no-save --prefix "$RUNNER_TEMP/tools" playwright-core@1
+        shell: bash
+      - run: ./scripts/check-update.ps1
+        shell: pwsh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: update-check
+          path: dist/*.png
+          retention-days: 1
+
+  release:
+    name: Draft release (not public)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the version and the update key
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+          KEY: ${{ secrets.WINDOWS_UPDATE_PRIVATE_KEY }}
+          PUBLIC: ${{ vars.WINDOWS_UPDATE_PUBLIC_KEY }}
+        run: |
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Versiunea trebuie să arate ca 1.0.0"; exit 1; }
+          [[ -n "$KEY" && -n "$PUBLIC" ]] || { echo "::error::Lipsesc cheile de actualizare (vezi docs/LANSARE.md)"; exit 1; }
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-release
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-binstall
+      - run: cargo binstall -y --force "tauri-cli@^2"
+        shell: pwsh
+
+      # Optional: an OV certificate exported as .pfx. Without it Windows shows the
+      # "unknown publisher" warning; updates work either way.
+      - name: Code-signing certificate
+        id: certificate
+        shell: pwsh
+        env:
+          PFX: ${{ secrets.WINDOWS_CERTIFICATE_PFX }}
+          PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        run: |
+          if (-not $env:PFX) { "::notice::Fără certificat: Windows va afișa avertismentul de editor necunoscut."; exit 0 }
+          $file = "$env:RUNNER_TEMP\certificate.pfx"
+          [IO.File]::WriteAllBytes($file, [Convert]::FromBase64String($env:PFX))
+          $certificate = Import-PfxCertificate -FilePath $file -CertStoreLocation Cert:\CurrentUser\My -Password (ConvertTo-SecureString $env:PASSWORD -AsPlainText -Force)
+          Remove-Item $file
+          "thumbprint=$($certificate.Thumbprint)" >> $env:GITHUB_OUTPUT
+
+      - name: Build the signed-for-updates installer
+        shell: pwsh
+        env:
+          VERSION: ${{ inputs.version }}
+          PUBLIC: ${{ vars.WINDOWS_UPDATE_PUBLIC_KEY }}
+          THUMBPRINT: ${{ steps.certificate.outputs.thumbprint }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.WINDOWS_UPDATE_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
+        run: |
+          $config = @{
+            version = $env:VERSION
+            bundle = @{ createUpdaterArtifacts = $true }
+            plugins = @{ updater = @{
+              pubkey = $env:PUBLIC
+              endpoints = @("https://github.com/$env:GITHUB_REPOSITORY/releases/latest/download/latest.json")
+            } }
+          }
+          if ($env:THUMBPRINT) {
+            $config.bundle.windows = @{
+              certificateThumbprint = $env:THUMBPRINT
+              digestAlgorithm = "sha256"
+              timestampUrl = "http://timestamp.digicert.com"
+            }
+          }
+          $config | ConvertTo-Json -Depth 6 | Set-Content "$env:RUNNER_TEMP\release.json"
+          Push-Location src-tauri
+          cargo tauri build --bundles nsis --config "$env:RUNNER_TEMP\release.json" -- --locked
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Pop-Location
+          New-Item -ItemType Directory -Force dist | Out-Null
+          $setup = Get-ChildItem target/release/bundle/nsis -Filter *-setup.exe | Select-Object -First 1
+          Copy-Item $setup.FullName dist/NewsRO-Setup.exe
+          @{
+            version = $env:VERSION
+            pub_date = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+            platforms = @{ "windows-x86_64" = @{
+              signature = (Get-Content "$($setup.FullName).sig" -Raw).Trim()
+              url = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/v$env:VERSION/NewsRO-Setup.exe"
+            } }
+          } | ConvertTo-Json -Depth 4 | Set-Content dist/latest.json
+
+      - name: Draft release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          THUMBPRINT: ${{ steps.certificate.outputs.thumbprint }}
+        run: |
+          NOTES="Ce e nou în această versiune: (de completat)"
+          [[ -n "$THUMBPRINT" ]] || NOTES="ATENȚIE: versiune nesemnată. $NOTES"
+          gh release create "v$VERSION" dist/NewsRO-Setup.exe dist/latest.json --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --draft --title "Windows $VERSION" --notes "$NOTES"

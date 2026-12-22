@@ -451,6 +451,7 @@ async function renderSettings() {
   const perSource = Object.entries(u.index.perSource ?? {}).map(([s, n]) => `<span class="status-note">${mark(s)}${esc(SOURCES[s]?.name ?? s)} · ${n}</span>`).join('');
   const bar = (label, bytes) => `<div class="stor-row"><span>${label}</span><span>${mb(bytes)}</span></div>`;
   page.innerHTML = `<section class="settings">
+    ${updatesSection()}
     <h2 class="section-title">Stocare</h2>
     <div class="card-flat">
       ${bar('Baza de date (articole, autori, căutare)', u.databaseBytes)}

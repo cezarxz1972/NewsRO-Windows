@@ -10,6 +10,7 @@
 mod commands;
 mod power;
 mod protocols;
+mod updates;
 mod webview;
 
 use std::sync::atomic::{AtomicBool, AtomicU64};
@@ -42,6 +43,7 @@ fn main() {
         }))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .register_asynchronous_uri_scheme_protocol("thumb", protocols::thumb)
         .register_asynchronous_uri_scheme_protocol("media", protocols::media)
         .setup(|app| {
@@ -132,6 +134,9 @@ fn main() {
             commands::app_info,
             commands::open_external,
             commands::set_active,
+            updates::updates_enabled,
+            updates::check_update,
+            updates::install_update,
         ])
         .run(tauri::generate_context!())
         .expect("NewsRO failed to start");

@@ -13,6 +13,8 @@ Every push to `main`, every pull request and every manual run of **Build Windows
 
 The executables are not code-signed yet, so SmartScreen may ask for confirmation the first time ("More info" → "Run anyway").
 
+Installed copies made by the **Release Windows** workflow update themselves from Setări › Actualizări; the portable `NewsRO.exe` and CI builds do not. The workflow only makes a draft release, which nobody else sees until it is published.
+
 ## Features
 
 - **Astăzi / Cele mai importante**: stories from all six outlets clustered and ranked (same algorithm as the macOS app), with source pills and coverage lists.

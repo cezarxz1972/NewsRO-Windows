@@ -46,5 +46,8 @@
         "languages": ["Romanian", "English"]
       }
     }
+  },
+  "plugins": {
+    "updater": { "pubkey": "", "endpoints": [] }
   }
 }
