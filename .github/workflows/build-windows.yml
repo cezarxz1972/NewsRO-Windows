@@ -91,3 +91,47 @@ jobs:
           name: NewsRO-Installer
           path: dist/NewsRO-Installer/NewsRO-Setup.exe
           if-no-files-found: error
+
+  # Installs the finished app on fresh Windows machines and uses it: window, memory, every view.
+  try-it:
+    name: Install and use (${{ matrix.os }})
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, windows-11-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: NewsRO-Installer
+          path: setup
+
+      - name: Install
+        shell: pwsh
+        run: |
+          $setup = Start-Process setup/NewsRO-Setup.exe -ArgumentList '/S' -PassThru -Wait
+          if ($setup.ExitCode -ne 0) { throw "Installer returned $($setup.ExitCode)" }
+          $exe = Join-Path $env:LOCALAPPDATA 'NewsRO/NewsRO.exe'
+          if (-not (Test-Path $exe)) { throw "NewsRO.exe was not installed at $exe" }
+          "NEWSRO_EXE=$exe" | Add-Content $env:GITHUB_ENV
+
+      - name: Launch like a person would
+        shell: pwsh
+        run: ./tests/windows/launch.ps1 -Exe $env:NEWSRO_EXE -Out report
+
+      - name: Use every feature
+        if: ${{ !cancelled() && env.NEWSRO_EXE != '' }}
+        shell: pwsh
+        run: |
+          npm install --no-save --no-package-lock --prefix tests/windows playwright-core@1
+          node tests/windows/smoke.mjs $env:NEWSRO_EXE report
+
+      - name: Upload report and screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Test-report-${{ matrix.os }}
+          path: report/
