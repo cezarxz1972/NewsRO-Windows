@@ -47,7 +47,8 @@ const shot = (name) => page.screenshot({ path: join(out, `${String(++shots).padS
 const view = (v) => page.click(`[data-view="${v}"]`);
 /** Windows PowerShell 5.1: the version that can still talk to WinRT. */
 const powershell = (script) => { const r = spawnSync('powershell.exe', ['-NoProfile', '-Command', script], { encoding: 'utf8', timeout: 30000 }); return (r.stdout + r.stderr).trim(); };
-const windowShown = () => powershell(`(Get-Process -Id ${app.pid}).MainWindowHandle -ne 0`) === 'True';
+/** By title: the process also owns an invisible helper window that Windows counts as shown. */
+const windowShown = () => powershell(`Add-Type -Namespace N -Name W -MemberDefinition '[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowW(IntPtr c, string t); [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);'; [N.W]::IsWindowVisible([N.W]::FindWindowW([IntPtr]::Zero, 'NewsRO'))`) === 'True';
 const invoke = (cmd, args = {}) => page.evaluate(([c, a]) => window.__TAURI__.core.invoke(c, a), [cmd, args]);
 function need(ok, message) { if (!ok) throw new Error(message); }
 
@@ -203,14 +204,15 @@ await check('Settings', async () => {
 });
 
 await check('Agerpres articles have their full text', async () => {
-  const list = await page.evaluate(() => (state.latest?.items ?? []).filter((a) => a.source === 'agerpres').slice(0, 4));
+  const list = await page.evaluate(() => (state.latest?.items ?? []).filter((a) => a.source === 'agerpres').slice(0, 12));
   need(list.length, 'no Agerpres article right now');
   const got = [];
   for (const a of list) {
     const { content } = await invoke('get_article', { url: a.url, title: a.title, summary: a.summary });
     got.push(content.method === 'feedSummary' ? 0 : content.blocks.map((b) => b.text ?? '').join(' ').split(/\s+/).length);
   }
-  need(got.every((n) => n > 30), `words per article: ${got}`);
+  // Agerpres keeps some stories for subscribers: those have only their first paragraph.
+  need(got.filter((n) => n > 60).length >= got.length / 2, `words per article: ${got}`);
   return `words per article: ${got}`;
 }, { required: false });
 
@@ -260,6 +262,7 @@ await check('Notification reaches Windows', async () => {
 });
 
 await check('With background alerts, closing hides the window and opening brings it back', async () => {
+  need(windowShown(), 'the window was not visible to begin with');
   await page.selectOption('#al-check', '15');
   await sleep(1000);
   spawnSync('taskkill', ['/PID', String(app.pid)]);
