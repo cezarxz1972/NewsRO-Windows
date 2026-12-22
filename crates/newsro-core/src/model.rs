@@ -1,11 +1,13 @@
 //! Shared data types, serialized to the WebView2 frontend as camelCase JSON.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use url::Url;
 
-/// The six Romanian outlets (endpoints verified December 2026).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+use crate::custom;
+
+/// The six Romanian outlets (endpoints verified December 2026) plus the sites the user adds.
+/// Serialized as its id: `"digi24"`, `"custom:g4media-ro"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Source {
     Digi24,
     Protv,
@@ -13,9 +15,26 @@ pub enum Source {
     Agerpres,
     Kanald,
     Hotnews,
+    /// A user-added site; the interned id keeps `Source` a small `Copy` value. Its name, feed and
+    /// homepage live in the [`custom`] registry.
+    Custom(&'static str),
+}
+
+impl Serialize for Source {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.id())
+    }
+}
+
+impl<'de> Deserialize<'de> for Source {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Source, D::Error> {
+        let id = String::deserialize(d)?;
+        Source::from_id(&id).ok_or_else(|| serde::de::Error::custom("sursă necunoscută"))
+    }
 }
 
 impl Source {
+    /// The built-in outlets.
     pub const ALL: [Source; 6] = [
         Source::Digi24,
         Source::Protv,
@@ -33,11 +52,28 @@ impl Source {
             Source::Agerpres => "agerpres",
             Source::Kanald => "kanald",
             Source::Hotnews => "hotnews",
+            Source::Custom(id) => id,
         }
     }
 
+    /// Any well-formed custom id is accepted, so rows of a removed site still load.
     pub fn from_id(id: &str) -> Option<Source> {
-        Source::ALL.into_iter().find(|s| s.id() == id)
+        Source::ALL.into_iter().find(|s| s.id() == id).or_else(|| custom::is_custom_id(id).then(|| Source::Custom(custom::intern(id))))
+    }
+
+    /// What the feed, Latest, search and day archives read: the built-in outlets, then every
+    /// enabled user-added site.
+    pub fn active() -> Vec<Source> {
+        Source::ALL.into_iter().chain(custom::enabled_sources()).collect()
+    }
+
+    /// The site answers the WordPress REST API (search, authors, exact days).
+    pub fn is_wordpress(self) -> bool {
+        match self {
+            Source::Hotnews => true,
+            Source::Custom(id) => custom::definition(id).is_some_and(|c| c.is_wordpress),
+            _ => false,
+        }
     }
 
     pub fn display_name(self) -> &'static str {
@@ -48,6 +84,7 @@ impl Source {
             Source::Agerpres => "Agerpres",
             Source::Kanald => "Kanal D",
             Source::Hotnews => "HotNews",
+            Source::Custom(id) => custom::definition(id).map(|c| custom::intern(&c.name)).unwrap_or_else(|| custom::intern(&custom::fallback_name(id))),
         }
     }
 
@@ -60,6 +97,7 @@ impl Source {
             Source::Agerpres => None,
             Source::Kanald => Some("https://www.kanald.ro/feed"),
             Source::Hotnews => Some("https://hotnews.ro/feed"),
+            Source::Custom(id) => custom::definition(id).map(|c| custom::intern(&c.feed_url)),
         }
     }
 
@@ -71,6 +109,7 @@ impl Source {
             Source::Agerpres => "https://agerpres.ro",
             Source::Kanald => "https://www.kanald.ro",
             Source::Hotnews => "https://hotnews.ro",
+            Source::Custom(id) => custom::definition(id).map(|c| custom::intern(c.site_url.trim_end_matches('/'))).unwrap_or("https://removed.invalid"),
         }
     }
 
@@ -82,6 +121,7 @@ impl Source {
             Source::Agerpres => "agerpres.ro",
             Source::Kanald => "kanald.ro",
             Source::Hotnews => "hotnews.ro",
+            Source::Custom(_) => self.home().split("://").nth(1).unwrap_or("").trim_start_matches("www."),
         }
     }
 
@@ -89,7 +129,7 @@ impl Source {
     pub fn of_url(url: &str) -> Option<Source> {
         let parsed = Url::parse(url).ok()?;
         let host = parsed.host_str()?.to_ascii_lowercase();
-        Source::ALL.into_iter().find(|s| {
+        Source::ALL.into_iter().chain(custom::all_sources()).find(|s| {
             let bare = s.bare_host();
             host == bare || host.ends_with(&format!(".{bare}"))
         })

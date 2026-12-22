@@ -115,11 +115,11 @@ const WP_FIELDS: &str = "date,date_gmt,link,title,excerpt,jetpack_featured_media
 
 /// Padded by 3 hours on both sides (WordPress interprets bounds in site time); results are then
 /// filtered to the exact Bucharest day.
-pub fn hotnews_url(day: CalendarDay, page: u32, per_page: u32) -> String {
+pub fn wordpress_day_url(home: &str, day: CalendarDay, page: u32, per_page: u32) -> String {
     let after = CalendarDay::local_stamp(day.start() - 3 * 3_600_000);
     let before = CalendarDay::local_stamp(day.next_start() + 3 * 3_600_000);
     format!(
-        "https://hotnews.ro/wp-json/wp/v2/posts?after={after}&before={before}&per_page={per_page}&page={}&orderby=date&order=desc&_fields={WP_FIELDS}",
+        "{home}/wp-json/wp/v2/posts?after={after}&before={before}&per_page={per_page}&page={}&orderby=date&order=desc&_fields={WP_FIELDS}",
         page.max(1)
     )
 }
@@ -291,7 +291,7 @@ pub fn is_article_url(url: &str, source: Source) -> bool {
         Source::Observator => path.ends_with(".html"),
         Source::Digi24 | Source::Kanald => NUM_TAIL.is_match(path),
         Source::Protv => path.split('/').filter(|p| !p.is_empty()).count() >= 2 && !path.starts_with("/video/") && !path.starts_with("/stiri-despre/"),
-        Source::Agerpres | Source::Hotnews => true,
+        Source::Agerpres | Source::Hotnews | Source::Custom(_) => true,
     }
 }
 
@@ -398,7 +398,7 @@ mod tests {
 
     #[test]
     fn hotnews_window_brackets_the_bucharest_day() {
-        let url = hotnews_url(day(2023, 12, 5), 2, 50);
+        let url = wordpress_day_url("https://hotnews.ro", day(2023, 12, 5), 2, 50);
         assert!(url.starts_with("https://hotnews.ro/wp-json/wp/v2/posts?"));
         assert!(url.contains("after=2023-12-04T21:00:00"));
         assert!(url.contains("before=2023-12-06T03:00:00"));

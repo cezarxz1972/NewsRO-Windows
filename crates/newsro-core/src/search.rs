@@ -25,16 +25,19 @@ pub struct Endpoint {
 
 const WP_FIELDS: &str = "date,date_gmt,link,title,excerpt,jetpack_featured_media_url,parsely,yoast_head_json";
 
-/// The "latest" listing of each outlet, fetched next to its RSS feed.
-pub fn latest_endpoint(source: Source) -> Endpoint {
-    match source {
+/// WordPress REST posts of any site (HotNews and the user's WordPress sites).
+pub fn wordpress_posts(home: &str, query: &str) -> Endpoint {
+    Endpoint { url: format!("{home}/wp-json/wp/v2/posts?{query}&_fields={WP_FIELDS}"), format: Format::Json }
+}
+
+/// The "latest" listing of each outlet, fetched next to its RSS feed (None: the feed is all there is).
+pub fn latest_endpoint(source: Source) -> Option<Endpoint> {
+    Some(match source {
         Source::Protv => Endpoint { url: "https://stirileprotv.ro/ultimele-stiri/".into(), format: Format::Html },
-        Source::Hotnews => Endpoint {
-            url: format!("https://hotnews.ro/wp-json/wp/v2/posts?per_page=30&orderby=date&_fields={WP_FIELDS}"),
-            format: Format::Json,
-        },
+        Source::Hotnews => wordpress_posts(source.home(), "per_page=30&orderby=date"),
+        Source::Custom(_) => return None,
         _ => Endpoint { url: source.home().to_string(), format: Format::Html },
-    }
+    })
 }
 
 /// Merges candidates by canonical URL (the most precise timestamp wins, a named author and an
@@ -97,10 +100,11 @@ pub fn search_endpoints(source: Source, query: &str, page: u32) -> Vec<Endpoint>
     let html = |url: String| Endpoint { url, format: Format::Html };
     match source {
         Source::Digi24 => vec![html(format!("https://www.digi24.ro/cautare?q={e}{}", if page > 1 { format!("&p={page}") } else { String::new() }))],
-        Source::Hotnews => vec![Endpoint {
-            url: format!("https://hotnews.ro/wp-json/wp/v2/posts?search={e}&page={page}&per_page=20&orderby=relevance&_fields={WP_FIELDS}"),
-            format: Format::Json,
-        }],
+        Source::Hotnews => vec![wordpress_posts(source.home(), &format!("search={e}&page={page}&per_page=20&orderby=relevance"))],
+        Source::Custom(_) if source.is_wordpress() => {
+            vec![wordpress_posts(source.home(), &format!("search={e}&page={page}&per_page=20&orderby=relevance"))]
+        }
+        Source::Custom(_) => Vec::new(), // searched in the local index only
         Source::Observator => vec![html(format!(
             "https://observatornews.ro/articole-despre/{t}/{}",
             if page > 1 { format!("?p={page}") } else { String::new() }

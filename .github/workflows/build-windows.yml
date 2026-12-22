@@ -126,6 +126,11 @@ jobs:
         if: ${{ !cancelled() && env.NEWSRO_EXE != '' }}
         shell: pwsh
         run: |
+          # GitHub runs everything elevated, and WebView2 ignores the environment variable for
+          # elevated apps: only a machine policy opens the debugging port (never in the app itself).
+          $policy = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments'
+          New-Item -Path $policy -Force | Out-Null
+          Set-ItemProperty -Path $policy -Name 'NewsRO.exe' -Value '--remote-debugging-port=9333'
           npm install --no-save --no-package-lock --prefix tests/windows playwright-core@1
           node tests/windows/smoke.mjs $env:NEWSRO_EXE report
 

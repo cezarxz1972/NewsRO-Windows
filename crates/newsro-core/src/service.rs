@@ -15,7 +15,9 @@ use tokio::sync::Semaphore;
 
 use crate::archive::{self, ArchiveStatus, SitemapEntry};
 use crate::dates::{feed_date_has_seconds, now_ms, parse_date_query, CalendarDay, DateQuery};
+use crate::custom::{self, CustomSource};
 use crate::extract::{extract_article, extract_page_meta};
+use crate::feed::{feed_articles, parse_feed, Feed};
 use crate::hygiene::{self, Wanted};
 use crate::images::{self, DiskCache, MemoryCache};
 use crate::model::{Article, ExtractedArticle, Precision, RankedStory, Source};
@@ -235,9 +237,26 @@ impl Engine {
         (articles, slugs)
     }
 
+    /// A user-added site: its feed, or its newest WordPress posts when the feed does not answer.
+    async fn custom_articles(&self, source: Source, force: bool, now: i64) -> Vec<Article> {
+        let feed = match source.rss() {
+            Some(url) => self.net_text(url, force).await.and_then(|x| parse_feed(&x)),
+            None => None,
+        };
+        let articles = feed.map(|f| feed_articles(&f, source, now)).unwrap_or_default();
+        if articles.is_empty() && source.is_wordpress() {
+            let posts = search::wordpress_posts(source.home(), "per_page=30&orderby=date");
+            return self.net_text(&posts.url, force).await.map(|t| wordpress_articles(&t, source, now)).unwrap_or_default();
+        }
+        articles
+    }
+
     pub async fn load_feed(&self, force: bool) -> FeedResult {
         let now = now_ms();
-        let per_source = join_all(Source::ALL.iter().map(|&source| async move {
+        let per_source = join_all(Source::active().into_iter().map(|source| async move {
+            if let Source::Custom(_) = source {
+                return (source, (self.custom_articles(source, force, now).await, Vec::new()));
+            }
             let rss = async {
                 match source.rss() {
                     Some(u) => self.net_text(u, force).await,
@@ -313,7 +332,7 @@ impl Engine {
             }
             let day = today.adding(-(i as i64));
             let budget = self.budget * 3;
-            let outcomes = join_all(Source::ALL.iter().map(|&source| async move { within(budget, self.fetch_day(source, day, now)).await })).await;
+            let outcomes = join_all(Source::active().into_iter().map(|source| async move { within(budget, self.fetch_day(source, day, now)).await })).await;
             let mut rows: Vec<Article> = outcomes.into_iter().flatten().filter_map(|o| o.0).flat_map(|l| archive::filter_to_day(l, day)).filter(|a| !a.is_noise).collect();
             let known = self.store.article_count().unwrap_or(0);
             let _ = self.store.upsert_articles_at(&mut rows, now);
@@ -358,8 +377,8 @@ impl Engine {
     /// True force-refresh: RSS + "latest" listings of all outlets concurrently, no caches.
     pub async fn load_latest(&self) -> LatestResult {
         let now = now_ms();
-        let results = join_all(Source::ALL.iter().map(|&source| async move {
-            let endpoint = latest_endpoint(source);
+        let results = join_all(Source::active().into_iter().map(|source| async move {
+            let Some(endpoint) = latest_endpoint(source) else { return (source, self.custom_articles(source, true, now).await) };
             let rss = async {
                 match source.rss() {
                     Some(u) => self.net_text(u, true).await,
@@ -401,14 +420,15 @@ impl Engine {
             if person {
                 // Real per-source author endpoints first: /autor/ archives, HotNews through the REST author term.
                 endpoints.extend(hygiene::author_endpoints(source, query, page).into_iter().map(|u| (u, Format::Html)));
-                if source == Source::Hotnews {
-                    if let Some(url) = self.hotnews_author_url(query, page).await {
+                if source.is_wordpress() {
+                    if let Some(url) = self.wordpress_author_url(source, query, page).await {
                         endpoints.push((url, Format::Json));
                     }
                 }
             }
             endpoints.extend(search_endpoints(source, query, page).into_iter().map(|e| (e.url, e.format)));
-            let mut ok = false;
+            // A site without a search of its own is covered by the local index: nothing failed.
+            let mut ok = endpoints.is_empty();
             for (url, format) in endpoints {
                 let Some(text) = self.net_text(&url, false).await else { continue };
                 ok = true;
@@ -426,21 +446,20 @@ impl Engine {
         within(self.budget * 3, work).await.flatten()
     }
 
-    /// HotNews author archive: the WordPress REST author term (`/users` or `/autori`), then
-    /// `posts?autori=<id>`. None when the term cannot be resolved (plain search is used instead).
-    async fn hotnews_author_url(&self, name: &str, page: u32) -> Option<String> {
+    /// WordPress author archive: the REST author term (`/users`, or HotNews's `/autori`), then
+    /// `posts?author=<id>`. None when the term cannot be resolved (plain search is used instead).
+    async fn wordpress_author_url(&self, source: Source, name: &str, page: u32) -> Option<String> {
         let e = percent_encoding::utf8_percent_encode(name, percent_encoding::NON_ALPHANUMERIC).to_string();
-        for route in ["users", "autori"] {
-            let url = format!("https://hotnews.ro/wp-json/wp/v2/{route}?search={e}&per_page=5&_fields=id,name");
+        let home = source.home();
+        let routes: &[&str] = if source == Source::Hotnews { &["users", "autori"] } else { &["users"] };
+        for &route in routes {
+            let url = format!("{home}/wp-json/wp/v2/{route}?search={e}&per_page=5&_fields=id,name");
             let Some(text) = self.net_text(&url, false).await else { continue };
             let Ok(serde_json::Value::Array(list)) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
             let found = list.iter().find(|u| hygiene::author_matches(u.get("name").and_then(|n| n.as_str()), name)).and_then(|u| u.get("id").and_then(|i| i.as_i64()));
             if let Some(id) = found {
                 let param = if route == "users" { "author" } else { "autori" };
-                return Some(format!(
-                    "https://hotnews.ro/wp-json/wp/v2/posts?{param}={id}&page={page}&per_page=20&orderby=date&_fields={}",
-                    "date,date_gmt,link,title,excerpt,jetpack_featured_media_url,parsely,yoast_head_json"
-                ));
+                return Some(search::wordpress_posts(home, &format!("{param}={id}&page={page}&per_page=20&orderby=date")).url);
             }
         }
         None
@@ -505,7 +524,7 @@ impl Engine {
 
     /// Live archive search on every selected outlet (no date cutoff), one page at a time.
     pub async fn search_archives(&self, query: &str, page: u32, sources: &[Source]) -> SearchResult {
-        let sources: Vec<Source> = if sources.is_empty() { Source::ALL.to_vec() } else { sources.to_vec() };
+        let sources: Vec<Source> = if sources.is_empty() { Source::active() } else { sources.to_vec() };
         let mut r = self.collect_pages(query, &sources, page..=page, None).await;
         r.page = page;
         r
@@ -513,7 +532,7 @@ impl Engine {
 
     /// First pass of an exhaustive keyword / author search: pages 1–3 of every outlet.
     pub async fn search_initial(&self, query: &str, sources: &[Source]) -> SearchResult {
-        let sources: Vec<Source> = if sources.is_empty() { Source::ALL.to_vec() } else { sources.to_vec() };
+        let sources: Vec<Source> = if sources.is_empty() { Source::active() } else { sources.to_vec() };
         let mut r = self.collect_pages(query, &sources, 1..=INITIAL_PAGES, None).await;
         r.page = INITIAL_PAGES;
         r
@@ -525,7 +544,7 @@ impl Engine {
     where
         P: FnMut(ScanProgress),
     {
-        let mut active: Vec<Source> = if sources.is_empty() { Source::ALL.to_vec() } else { sources.to_vec() };
+        let mut active: Vec<Source> = if sources.is_empty() { Source::active() } else { sources.to_vec() };
         let mut merged = SearchResult { query: query.to_string(), page: INITIAL_PAGES, failed: Vec::new(), with_more: Vec::new(), counts: HashMap::new(), articles: Vec::new() };
         let mut seen: HashSet<String> = HashSet::new();
         let mut cancelled = false;
@@ -563,7 +582,7 @@ impl Engine {
         let now = now_ms();
         let day = query.day;
         let today = CalendarDay::containing(now);
-        let sources: Vec<Source> = if sources.is_empty() { Source::ALL.to_vec() } else { sources.to_vec() };
+        let sources: Vec<Source> = if sources.is_empty() { Source::active() } else { sources.to_vec() };
         let mut statuses = HashMap::new();
         let mut articles = Vec::new();
         if day > today {
@@ -625,7 +644,10 @@ impl Engine {
 
     async fn fetch_day(&self, source: Source, day: CalendarDay, now: i64) -> (Option<Vec<Article>>, Option<ArchiveStatus>) {
         match source {
-            Source::Hotnews => self.hotnews_day(day, now).await,
+            Source::Hotnews => self.wordpress_day(source, day, now).await,
+            Source::Custom(_) if source.is_wordpress() => self.wordpress_day(source, day, now).await,
+            // No public archive: the caller adds what the local index holds for that day.
+            Source::Custom(_) => (Some(Vec::new()), Some(ArchiveStatus::Unavailable { reason: "doar știrile deja adunate".into() })),
             Source::Digi24 => self.sitemap_day(&[archive::digi24_sitemap_url(day)], day, source, CalendarDay::new(2012, 6, 1).unwrap()).await,
             Source::Protv => self.sitemap_day(&[archive::protv_sitemap_url(day)], day, source, CalendarDay::new(2017, 1, 1).unwrap()).await,
             Source::Kanald => self.sitemap_day(&archive::kanald_sitemap_urls(day, now), day, source, CalendarDay::new(2017, 1, 1).unwrap()).await,
@@ -634,14 +656,14 @@ impl Engine {
         }
     }
 
-    async fn hotnews_day(&self, day: CalendarDay, now: i64) -> (Option<Vec<Article>>, Option<ArchiveStatus>) {
+    async fn wordpress_day(&self, source: Source, day: CalendarDay, now: i64) -> (Option<Vec<Article>>, Option<ArchiveStatus>) {
         let mut out = Vec::new();
         for page in 1..=4 {
-            let Some(text) = self.net_text(&archive::hotnews_url(day, page, 50), false).await else {
+            let Some(text) = self.net_text(&archive::wordpress_day_url(source.home(), day, page, 50), false).await else {
                 // WordPress answers 400 past the last page; earlier pages already count.
                 return if page == 1 { (None, Some(ArchiveStatus::Failed)) } else { (Some(out), None) };
             };
-            let batch = wordpress_articles(&text, Source::Hotnews, now);
+            let batch = wordpress_articles(&text, source, now);
             let n = batch.len();
             out.extend(batch);
             if n < 50 {
@@ -785,12 +807,14 @@ impl Engine {
 
     // ---------- Reader View ----------
 
-    /// Ad-free article (only the six outlets are fetched). The last 12 are kept for instant
+    /// Ad-free article (only the known sources and articles they listed are fetched). The last 12 are kept for instant
     /// re-open. Opening an article immediately writes BOTH its byline and its verified publish
     /// time back to SQLite (`articles`, `enriched_authors`, `articles_fts`) and stores its text
     /// (permanent for saved articles, a bounded rolling cache otherwise).
     pub async fn article(&self, url: &str, fallback_title: &str, fallback_summary: &str) -> Result<OpenedArticle, String> {
-        if Source::of_url(url).is_none() {
+        // A user-added feed may link to another host: the article must then be one it listed.
+        let web = url.starts_with("https://") || url.starts_with("http://");
+        if !web || (Source::of_url(url).is_none() && self.store.get(&canonical(url)).ok().flatten().is_none()) {
             return Err("Adresă nepermisă.".into());
         }
         if let Some(hit) = self.articles.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|a| a.0 == url) {
@@ -1004,6 +1028,110 @@ impl Engine {
         }
     }
 
+    // ---------- User-added sites ----------
+
+    /// Fills the registry behind [`Source`] from the database (at launch and after every change).
+    pub fn reload_sources(&self) -> Vec<CustomSource> {
+        let all = self.store.custom_sources().unwrap_or_default();
+        custom::set_registry(all.clone());
+        all
+    }
+
+    async fn probe(&self, url: &str) -> Result<String, String> {
+        match within(Duration::from_secs(6), self.http.get_text(url, false)).await {
+            Some(Ok(text)) => Ok(text),
+            Some(Err(e)) => Err(e.to_string()),
+            None => Err("timp de așteptare depășit".into()),
+        }
+    }
+
+    async fn probe_feed(&self, url: &str) -> Option<Feed> {
+        self.probe(url).await.ok().and_then(|t| parse_feed(&t))
+    }
+
+    /// "Adaugă site": finds the feed behind any address, its clean name, its icon and whether it is
+    /// WordPress, then stores it. Errors are sentences for the user.
+    pub async fn add_source(&self, address: &str) -> Result<CustomSource, String> {
+        let url = custom::normalize_address(address).ok_or("Adresa nu este validă. Scrie ceva de tipul www.site.ro.")?;
+        let first = self.probe(&url).await;
+        let mut found = None;
+        let mut page = None;
+        match &first {
+            Ok(text) => match parse_feed(text) {
+                Some(feed) => found = Some((url.clone(), feed)),
+                None => {
+                    let facts = custom::page_facts(text, &url);
+                    for link in facts.feeds.iter().take(4) {
+                        if let Some(feed) = self.probe_feed(link).await {
+                            found = Some((link.clone(), feed));
+                            break;
+                        }
+                    }
+                    page = Some(facts);
+                }
+            },
+            // A site that refuses its homepage may still serve /feed; a direct address does not.
+            Err(reason) if url::Url::parse(&url).is_ok_and(|u| u.path().len() > 1) => return Err(format!("Site-ul nu răspunde ({reason}).")),
+            Err(_) => {}
+        }
+        let root = custom::site_root(&url).unwrap_or_else(|| url.clone());
+        if found.is_none() {
+            for path in custom::PROBE_PATHS {
+                let candidate = format!("{}{path}", root.trim_end_matches('/'));
+                if let Some(feed) = self.probe_feed(&candidate).await {
+                    found = Some((candidate, feed));
+                    break;
+                }
+            }
+        }
+        let Some((feed_url, feed)) = found else {
+            return Err(match first {
+                Err(reason) => format!("Site-ul nu răspunde ({reason})."),
+                Ok(_) => "Site-ul nu oferă o listă de știri (RSS) pe care NewsRO s-o poată citi.".into(),
+            });
+        };
+        let key = custom::feed_key(&feed_url);
+        let existing = self.store.custom_sources().map_err(|e| e.to_string())?;
+        let built_in = Source::ALL.into_iter().find(|s| Source::of_url(&feed_url) == Some(*s));
+        if let Some(name) = existing.iter().find(|c| custom::feed_key(&c.feed_url) == key).map(|c| c.name.as_str()).or(built_in.map(Source::display_name)) {
+            return Err(format!("„{name}” este deja în NewsRO."));
+        }
+        let site_url = custom::normalize_address(&feed.channel.link).and_then(|l| custom::site_root(&l)).or_else(|| custom::site_root(&feed_url)).unwrap_or(root.clone());
+        if page.is_none() || site_url != root {
+            page = self.probe(&site_url).await.ok().map(|t| custom::page_facts(&t, &site_url)).or(page);
+        }
+        let page = page.unwrap_or_default();
+        let mut source = CustomSource {
+            id: custom::make_id(&site_url, &existing),
+            name: custom::clean_name(page.name.as_deref().unwrap_or(&feed.channel.title), &site_url),
+            is_wordpress: page.is_wordpress || custom::feed_is_wordpress(&feed),
+            feed_url,
+            site_url,
+            logo: None,
+            logo_is_light: false,
+            is_enabled: true,
+            added_at: now_ms(),
+        };
+        if source.is_wordpress {
+            // Many sites switch the REST API off: only trust it when it really answers.
+            let posts = search::wordpress_posts(source.site_url.trim_end_matches('/'), "per_page=1");
+            source.is_wordpress = self.probe(&posts.url).await.is_ok_and(|t| serde_json::from_str::<Vec<serde_json::Value>>(&t).is_ok());
+        }
+        for icon in custom::icon_candidates(&page, &feed.channel, &source.site_url) {
+            let bytes = within(Duration::from_secs(6), self.http.get_bytes(&icon, false, &[], 2 << 20)).await.and_then(Result::ok);
+            if let Some((logo, light)) = bytes.and_then(|b| custom::encode_logo(&b)) {
+                source.logo = Some(logo);
+                source.logo_is_light = light;
+                break;
+            }
+        }
+        self.store.put_custom_source(&source).map_err(|e| e.to_string())?;
+        self.reload_sources();
+        let mut articles = feed_articles(&feed, Source::Custom(custom::intern(&source.id)), now_ms());
+        let _ = self.store.upsert_articles(&mut articles);
+        Ok(source)
+    }
+
     // ---------- Library ----------
 
     pub fn library(&self, shelf: Shelf) -> Vec<Article> {
@@ -1019,7 +1147,7 @@ mod tests {
     async fn future_days_are_refused_without_network() {
         let engine = Engine::new(Arc::new(Store::in_memory().unwrap()), None, EngineConfig::default());
         let q = DateQuery { day: CalendarDay::new(2099, 1, 1).unwrap(), keywords: String::new() };
-        let r = engine.date_archive(&q, &[]).await;
+        let r = engine.date_archive(&q, &Source::ALL).await;
         assert!(r.articles.is_empty());
         assert_eq!(r.statuses.len(), 6);
         assert!(r.statuses.values().all(|s| matches!(s, ArchiveStatus::Unavailable { .. })));
@@ -1029,9 +1157,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reader_refuses_urls_outside_the_six_outlets() {
+    async fn reader_refuses_urls_no_source_listed() {
         let engine = Engine::new(Arc::new(Store::in_memory().unwrap()), None, EngineConfig::default());
-        assert!(engine.article("https://example.com/a", "", "").await.is_err());
+        assert_eq!(engine.article("https://example.com/a", "", "").await.err().as_deref(), Some("Adresă nepermisă."));
+        assert_eq!(engine.article("file:///c:/a", "", "").await.err().as_deref(), Some("Adresă nepermisă."));
         assert!(engine.thumbnail("file:///c:/a.jpg", 640).await.is_none());
     }
 }

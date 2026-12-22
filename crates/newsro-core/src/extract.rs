@@ -4,7 +4,7 @@
 use std::sync::LazyLock;
 
 use ego_tree::NodeId;
-use scraper::{ElementRef, Html, Selector};
+use scraper::{ElementRef, Html, Node, Selector};
 use serde_json::Value;
 
 use crate::author::best_author;
@@ -61,7 +61,16 @@ fn rules(source: Option<Source>) -> Rules {
             author: &[".author-name", "a[href*=\"/author/\"]", "[rel=author]"],
             remove: &[".hn-related", ".wp-block-embed", "[class*=hn2-as]"],
         },
-        None => Rules { lead: &[], body: &["article", "main"], author: &["[rel=author]", ".author"], remove: &[] },
+        // User-added sites: the containers most news themes (WordPress first) use for the text.
+        Some(Source::Custom(_)) | None => Rules {
+            lead: &[],
+            body: &[
+                "[itemprop=articleBody]", ".entry-content", ".post-content", ".article-content", ".article-body", ".article__body", ".single-content",
+                ".td-post-content", "article", "main",
+            ],
+            author: &["[rel=author]", ".author"],
+            remove: &[".wp-block-embed", ".jp-relatedposts", ".post-tags", ".entry-meta", ".post-navigation", ".author-box"],
+        },
     }
 }
 
@@ -272,6 +281,36 @@ fn is_boilerplate(text: &str) -> bool {
     n.chars().count() < 140 && BOILERPLATE.iter().any(|p| n.starts_with(p) || n == p.trim())
 }
 
+/// Text of a `<p>`, split where the outlet separates paragraphs with a double `<br>` (Agerpres
+/// puts the whole article in one `<p>`).
+fn paragraph_texts(p: ElementRef) -> Vec<String> {
+    const BREAK: char = '\u{1}';
+    let mut raw = String::new();
+    for node in p.descendants() {
+        match node.value() {
+            Node::Text(t) => raw.push_str(t),
+            Node::Element(e) if e.name() == "br" => raw.push(BREAK),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut lines = raw.split(BREAK).peekable();
+    while let Some(line) = lines.next() {
+        current.push(' ');
+        current.push_str(line);
+        // An empty line between two breaks ends the paragraph.
+        if lines.peek().is_none_or(|next| next.trim().is_empty()) {
+            let text = collapse_whitespace(&current);
+            if !text.is_empty() {
+                out.push(text);
+            }
+            current.clear();
+        }
+    }
+    out
+}
+
 fn walk(el: ElementRef, base: &str, out: &mut Vec<Block>) {
     static IMG: LazyLock<Selector> = LazyLock::new(|| Selector::parse("img").unwrap());
     static FIGCAPTION: LazyLock<Selector> = LazyLock::new(|| Selector::parse("figcaption").unwrap());
@@ -288,7 +327,9 @@ fn walk(el: ElementRef, base: &str, out: &mut Vec<Block>) {
                         out.push(b);
                     }
                 }
-                push(out, |text| Block::Paragraph { text }, element_text(child));
+                for text in paragraph_texts(child) {
+                    push(out, |text| Block::Paragraph { text }, text);
+                }
             }
             "h2" | "h3" | "h4" => push(out, |text| Block::Heading { text }, element_text(child)),
             "blockquote" => {
