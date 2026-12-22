@@ -1,6 +1,7 @@
 // Drives the real NewsRO.exe (real WebView2, real Rust backend, live news sites) through the
 // DevTools protocol and checks each feature. Usage: node smoke.mjs <NewsRO.exe> <output dir>
-import { spawn } from 'node:child_process';
+// Port 9333 is opened by a machine policy that build-windows.yml sets, not by the app.
+import { spawn, spawnSync } from 'node:child_process';
 import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { chromium } from 'playwright-core';
@@ -15,7 +16,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let app, browser, page;
 
 async function launch() {
-  app = spawn(exe, [], { env: { ...process.env, WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${PORT}` }, stdio: 'ignore' });
+  app = spawn(exe, [], { stdio: 'ignore' });
   for (let i = 0; i < 80; i++) {
     if (app.exitCode !== null) throw new Error(`NewsRO exited with ${app.exitCode}`);
     try { browser = await chromium.connectOverCDP(`http://127.0.0.1:${PORT}`); break; } catch { await sleep(500); }
@@ -44,6 +45,9 @@ async function quit() {
 let shots = 0;
 const shot = (name) => page.screenshot({ path: join(out, `${String(++shots).padStart(2, '0')}-${name}.png`) }).catch(() => {});
 const view = (v) => page.click(`[data-view="${v}"]`);
+/** Windows PowerShell 5.1: the version that can still talk to WinRT. */
+const powershell = (script) => { const r = spawnSync('powershell.exe', ['-NoProfile', '-Command', script], { encoding: 'utf8', timeout: 30000 }); return (r.stdout + r.stderr).trim(); };
+const windowShown = () => powershell(`(Get-Process -Id ${app.pid}).MainWindowHandle -ne 0`) === 'True';
 const invoke = (cmd, args = {}) => page.evaluate(([c, a]) => window.__TAURI__.core.invoke(c, a), [cmd, args]);
 function need(ok, message) { if (!ok) throw new Error(message); }
 
@@ -198,12 +202,85 @@ await check('Settings', async () => {
   await shot('setari');
 });
 
+await check('Agerpres articles have their full text', async () => {
+  const list = await page.evaluate(() => (state.latest?.items ?? []).filter((a) => a.source === 'agerpres').slice(0, 4));
+  need(list.length, 'no Agerpres article right now');
+  const got = [];
+  for (const a of list) {
+    const { content } = await invoke('get_article', { url: a.url, title: a.title, summary: a.summary });
+    got.push(content.method === 'feedSummary' ? 0 : content.blocks.map((b) => b.text ?? '').join(' ').split(/\s+/).length);
+  }
+  need(got.every((n) => n > 30), `words per article: ${got}`);
+  return `words per article: ${got}`;
+}, { required: false });
+
+await check('Own site is added from its address', async () => {
+  const tried = [];
+  // Romanian sites may refuse machines abroad; the last one answers anywhere.
+  for (const host of ['g4media.ro', 'economedia.ro', 'spotmedia.ro', 'blog.rust-lang.org']) {
+    await page.click('#nav-add-site');
+    await page.fill('#site-address', host);
+    await page.keyboard.press('Enter');
+    const status = await page.waitForFunction(() => !document.querySelector('#sheet').open || document.querySelector('#sheet-status.warn')?.textContent, null, { timeout: 90000 }).then((h) => h.jsonValue());
+    if (status === true) {
+      const site = (await invoke('list_sources')).at(-1);
+      await page.click(`[data-view="source:${site.id}"]`);
+      await page.waitForFunction(() => !state.loadingFeed, null, { timeout: 60000 });
+      await sleep(1500);
+      await shot('site-propriu');
+      return `${site.name}, ${await page.locator('#page [data-id]').count()} stories, logo: ${site.logo ? 'yes' : 'no'}${tried.length ? `; refused: ${tried.join(' | ')}` : ''}`;
+    }
+    tried.push(`${host}: ${status}`);
+    await page.click('#sheet-cancel');
+  }
+  throw new Error(tried.join(' | '));
+});
+
+await check('Folder gathers matching stories', async () => {
+  await page.click('#new-folder');
+  await page.fill('#folder-query', 'guvern SAU ministrul');
+  await page.click('#sheet .btn.primary');
+  await page.waitForSelector('#folder-edit');
+  await page.waitForSelector('#page .row');
+  await shot('dosar');
+  return page.textContent('#view-subtitle');
+});
+
+await check('Notification reaches Windows', async () => {
+  await view('settings');
+  await page.click('#al-on');
+  await page.fill('#al-word', 'guvern');
+  await page.keyboard.press('Enter');
+  await page.waitForSelector('[data-al-remove="guvern"]');
+  await page.click('#al-test');
+  await sleep(3000);
+  await shot('alerte');
+  const list = powershell(`[void][Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]; [Windows.UI.Notifications.ToastNotificationManager]::History.GetHistory('ro.newsro.windows') | ForEach-Object { $_.Content.GetXml() }`);
+  need(list.includes('Alertele NewsRO'), list.slice(0, 200) || 'the notification list is empty');
+});
+
+await check('With background alerts, closing hides the window and opening brings it back', async () => {
+  await page.selectOption('#al-check', '15');
+  await sleep(1000);
+  spawnSync('taskkill', ['/PID', String(app.pid)]);
+  await sleep(4000);
+  need(app.exitCode === null, 'NewsRO closed completely');
+  need(!windowShown(), 'the window is still visible');
+  spawnSync(exe, [], { timeout: 15000 });
+  await sleep(3000);
+  need(windowShown(), 'the window did not come back');
+  await page.waitForFunction(() => state.active, null, { timeout: 15000 });
+  await page.selectOption('#al-check', '0');
+  await sleep(1000);
+});
+
 await check('Saved article and settings survive a restart', async () => {
   await invoke('set_setting', { key: 'readerSize', value: '21' });
   await quit();
   await launch();
   await page.waitForSelector('#page .card', { timeout: 60000 });
   need(await invoke('library_is_saved', { id: savedId }), 'saved article is gone');
+  need((await invoke('list_sources')).length && (await invoke('list_folders')).length, 'own site or folder is gone');
   need((await page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue('--reader-size'))).trim() === '21px', 'text size was not kept');
 });
 

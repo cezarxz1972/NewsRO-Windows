@@ -35,6 +35,9 @@
         <button class="nav-item" data-view="saved"><span class="ico accent" aria-hidden="true"><svg viewBox="0 0 24 24"><path fill="currentColor" d="M6 3h12a1 1 0 0 1 1 1v17l-7-4-7 4V4a1 1 0 0 1 1-1Z"/></svg></span>Articole salvate<span class="count" id="saved-count"></span></button>
         <button class="nav-item" data-view="history"><span class="ico accent" aria-hidden="true"><svg viewBox="0 0 24 24"><path fill="currentColor" d="M12 2a10 10 0 1 1 0 20 10 10 0 0 1 0-20Zm1 5h-2v6.4l4.8 2.9 1-1.7-3.8-2.3V7Z"/></svg></span>Istoric</button>
 
+        <h3 class="nav-section">Dosare</h3>
+        <div id="nav-folders"></div>
+
         <h3 class="nav-section">Surse</h3>
         <div id="nav-sources"></div>
 
@@ -107,8 +110,10 @@
     </main>
   </div>
   <div id="menu" class="menu" role="menu" hidden></div>
+  <dialog id="sheet" class="sheet"></dialog>
   <div id="toast" class="toast" role="status" hidden></div>
   <script src="views.js"></script>
+  <script src="personal.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

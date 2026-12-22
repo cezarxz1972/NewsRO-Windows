@@ -30,6 +30,7 @@ function markRead(id, read) {
   if (read === state.read.has(id)) return;
   if (read) state.read.add(id); else state.read.delete(id);
   invoke('set_read', { id, read }).catch(() => {});
+  refreshFoldersSoon();
   $$(`[data-id="${CSS.escape(id)}"]`).forEach((el) => el.classList.toggle('read', read));
 }
 
@@ -439,7 +440,7 @@ const LIMITS = [40, 60, 100];
 const extend = { running: false, text: '' };
 
 async function renderSettings() {
-  setTitle('Setări', 'Stocare & Curățare automată', true);
+  setTitle('Setări');
   const page = $('#page');
   if (!state.storage) {
     page.innerHTML = '<div class="skeleton sk-line"></div>'.repeat(6);
@@ -451,6 +452,7 @@ async function renderSettings() {
   const perSource = Object.entries(u.index.perSource ?? {}).map(([s, n]) => `<span class="status-note">${mark(s)}${esc(SOURCES[s]?.name ?? s)} · ${n}</span>`).join('');
   const bar = (label, bytes) => `<div class="stor-row"><span>${label}</span><span>${mb(bytes)}</span></div>`;
   page.innerHTML = `<section class="settings">
+    ${personalSettings()}
     <h2 class="section-title">Stocare</h2>
     <div class="card-flat">
       ${bar('Baza de date (articole, autori, căutare)', u.databaseBytes)}
@@ -471,7 +473,7 @@ async function renderSettings() {
     </div>
     <h2 class="section-title">Index local</h2>
     <div class="card-flat form">
-      <p class="notice">Adaugă în indexul local titlurile ultimelor 14 zile din arhivele celor șase publicații, pentru căutare offline mai departe în timp.</p>
+      <p class="notice">Adaugă în indexul local titlurile ultimelor 14 zile din arhivele publicațiilor, pentru căutare offline mai departe în timp.</p>
       <div class="scan"><button class="btn" id="extend-start" ${extend.running ? 'disabled' : ''}>Extinde indexul local (ultimele pagini)</button>
         ${extend.running ? '<button class="btn" id="extend-stop">Anulează</button>' : ''}<span id="extend-text">${esc(extend.text)}</span></div>
     </div>

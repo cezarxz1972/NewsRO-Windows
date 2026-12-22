@@ -310,7 +310,11 @@ impl Store {
 
     /// Removes the site; its saved articles and history stay readable.
     pub fn delete_custom_source(&self, id: &str) -> Result<()> {
-        self.conn().execute("DELETE FROM custom_sources WHERE id = ?1", params![id])?;
+        let conn = self.conn();
+        // The library keeps its own copy, so saved articles stay.
+        conn.execute("DELETE FROM articles_fts WHERE rowid IN (SELECT rowid FROM articles WHERE source = ?1)", params![id])?;
+        conn.execute("DELETE FROM articles WHERE source = ?1", params![id])?;
+        conn.execute("DELETE FROM custom_sources WHERE id = ?1", params![id])?;
         Ok(())
     }
 }
@@ -400,7 +404,10 @@ mod tests {
         c.is_enabled = false;
         store.put_custom_source(&c).unwrap();
         assert_eq!(store.custom_sources().unwrap(), [c]);
+        let article = |url: &str, source| crate::parse::make_article(crate::parse::ArticleInput { url, title: "Guvernul decide".into(), summary: String::new(), image_url: None, published_at: 1, source, raw_category: None, author: None });
+        store.upsert_articles(&mut [article("https://www.g4media.ro/a", Source::Custom("custom:g4media-ro")), article("https://hotnews.ro/a", Source::Hotnews)]).unwrap();
         store.delete_custom_source("custom:g4media-ro").unwrap();
         assert!(store.custom_sources().unwrap().is_empty());
+        assert_eq!(store.article_count().unwrap(), 1, "only the removed site's articles go");
     }
 }
