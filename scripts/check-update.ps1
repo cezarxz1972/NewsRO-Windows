@@ -11,9 +11,14 @@ $env:TAURI_SIGNING_PRIVATE_KEY = Get-Content "$work\key" -Raw
 $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = ""
 $public = (Get-Content "$work\key.pub" -Raw).Trim()
 
+# The app sets its own WebView2 arguments, so the debugging port the check needs goes there.
+$windows = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).app.windows
+$windows[0].additionalBrowserArgs += " --remote-debugging-port=9222"
+
 function Build($version) {
   @{
     version = $version
+    app = @{ windows = @($windows) }
     bundle = @{ createUpdaterArtifacts = $true }
     plugins = @{ updater = @{
       pubkey = $public
@@ -45,11 +50,14 @@ if (-not (Test-Path $exe)) { throw "not installed at $exe" }
 "Installed $((Get-Item $exe).VersionInfo.ProductVersion)"
 
 $server = Start-Process python -ArgumentList "-m http.server $port --bind 127.0.0.1 --directory $work\feed" -PassThru -WindowStyle Hidden
-$env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=9222"
 $env:NODE_PATH = "$env:RUNNER_TEMP\tools\node_modules"
 try {
   Start-Process $exe
   node scripts/check-update.js
+  if ($LASTEXITCODE) {
+    Get-Process NewsRO, msedgewebview2 -ErrorAction SilentlyContinue | Format-Table Id, ProcessName, StartTime | Out-String
+    Get-WinEvent -FilterHashtable @{ LogName = "Application"; Level = 2 } -MaxEvents 3 -ErrorAction SilentlyContinue | Format-List TimeCreated, Message | Out-String
+  }
   if ($LASTEXITCODE) { throw "the app did not start the update" }
   foreach ($i in 1..60) {
     Start-Sleep 2
