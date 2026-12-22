@@ -18,10 +18,11 @@ ego-tree = "0.11"
 regex = "1"
 html-escape = "0.3"
 rusqlite = { version = "0.44", features = ["bundled"] }
-image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "ico"] }
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 chrono-tz = { version = "0.10", default-features = false, features = ["std"] }
 flate2 = "1"
+base64 = "0.22"
 url = "2"
 percent-encoding = "2"
 serde = { version = "1", features = ["derive"] }

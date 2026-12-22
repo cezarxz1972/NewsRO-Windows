@@ -1,0 +1,301 @@
+// Drives the real NewsRO.exe (real WebView2, real Rust backend, live news sites) through the
+// DevTools protocol and checks each feature. Usage: node smoke.mjs <NewsRO.exe> <output dir>
+// Port 9333 is opened by a machine policy that build-windows.yml sets, not by the app.
+import { spawn, spawnSync } from 'node:child_process';
+import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { chromium } from 'playwright-core';
+
+const [exe, out] = process.argv.slice(2);
+const PORT = 9333;
+mkdirSync(out, { recursive: true });
+
+const results = [];
+const errors = [];
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+let app, browser, page;
+
+async function launch() {
+  app = spawn(exe, [], { stdio: 'ignore' });
+  for (let i = 0; i < 80; i++) {
+    if (app.exitCode !== null) throw new Error(`NewsRO exited with ${app.exitCode}`);
+    try { browser = await chromium.connectOverCDP(`http://127.0.0.1:${PORT}`); break; } catch { await sleep(500); }
+  }
+  if (!browser) throw new Error('WebView2 did not open its debugging port');
+  for (let i = 0; i < 40 && !page; i++) {
+    page = browser.contexts().flatMap((c) => c.pages()).find((p) => p.url().includes('tauri'));
+    if (!page) await sleep(250);
+  }
+  if (!page) throw new Error('No NewsRO page in WebView2');
+  page.setDefaultTimeout(20000);
+  page.on('pageerror', (e) => errors.push(`exception: ${e.message}`));
+  page.on('console', (m) => { if (m.type() === 'error' && !/Failed to load resource/.test(m.text())) errors.push(`console: ${m.text()}`); });
+}
+
+async function quit() {
+  await browser?.close().catch(() => {});
+  const gone = new Promise((r) => app.once('exit', r));
+  spawn('taskkill', ['/PID', String(app.pid)], { stdio: 'ignore' }); // a polite WM_CLOSE
+  await Promise.race([gone, sleep(10000)]);
+  if (app.exitCode === null) spawn('taskkill', ['/F', '/T', '/PID', String(app.pid)], { stdio: 'ignore' });
+  await sleep(3000);
+  browser = page = null;
+}
+
+let shots = 0;
+const shot = (name) => page.screenshot({ path: join(out, `${String(++shots).padStart(2, '0')}-${name}.png`) }).catch(() => {});
+const view = (v) => page.click(`[data-view="${v}"]`);
+/** Windows PowerShell 5.1: the version that can still talk to WinRT. */
+const powershell = (script) => { const r = spawnSync('powershell.exe', ['-NoProfile', '-Command', script], { encoding: 'utf8', timeout: 30000 }); return (r.stdout + r.stderr).trim(); };
+/** By title: the process also owns an invisible helper window that Windows counts as shown. */
+const windowShown = () => powershell(`Add-Type -Namespace N -Name W -MemberDefinition '[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowW(IntPtr c, string t); [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);'; [N.W]::IsWindowVisible([N.W]::FindWindowW([IntPtr]::Zero, 'NewsRO'))`) === 'True';
+const invoke = (cmd, args = {}) => page.evaluate(([c, a]) => window.__TAURI__.core.invoke(c, a), [cmd, args]);
+function need(ok, message) { if (!ok) throw new Error(message); }
+
+/** `required: false` = depends on a site answering this machine; reported, never fails the run. */
+async function check(name, fn, { required = true } = {}) {
+  const t = Date.now();
+  try {
+    const detail = await fn();
+    results.push({ name, ok: true, required, detail: detail ?? '', ms: Date.now() - t });
+  } catch (e) {
+    results.push({ name, ok: false, required, detail: String(e.message ?? e).split('\n')[0], ms: Date.now() - t });
+    if (page) await shot(`FAIL-${name.replace(/[^a-z0-9]+/gi, '-')}`);
+  }
+  const r = results.at(-1);
+  console.log(`${r.ok ? 'ok  ' : 'FAIL'} ${name} (${r.ms} ms) ${r.detail}`);
+}
+
+async function closeReader() {
+  await page.keyboard.press('Escape');
+  await page.waitForSelector('#reader', { state: 'hidden' });
+}
+
+await check('App starts', launch);
+if (!page) finish();
+
+await check('Astăzi shows stories', async () => {
+  await page.waitForSelector('#page .card', { timeout: 60000 });
+  await page.waitForFunction(() => !state.loadingFeed, null, { timeout: 60000 });
+  const n = await page.locator('#page [data-id]').count();
+  await sleep(4000);
+  await shot('astazi');
+  need(n >= 10, `only ${n} stories`);
+  return `${n} stories on screen`;
+});
+
+const failed = await page.evaluate(() => [...state.failed]).catch(() => []);
+for (const s of ['digi24', 'protv', 'observator', 'agerpres', 'kanald', 'hotnews']) {
+  await check(`Source answers: ${s}`, async () => { need(!failed.includes(s), 'no articles from this machine'); }, { required: false });
+}
+
+await check('Pictures load', async () => {
+  const r = await page.evaluate(() => {
+    const seen = [...document.querySelectorAll('#page .media img')].filter((i) => i.getBoundingClientRect().top < innerHeight);
+    return { all: seen.length, ok: seen.filter((i) => i.naturalWidth > 100).length };
+  });
+  need(r.all && r.ok / r.all >= 0.6, `${r.ok} of ${r.all}`);
+  return `${r.ok} of ${r.all} visible`;
+});
+
+await check('Article opens as clean text', async () => {
+  const ids = await page.$$eval('#page .card[data-id]', (els) => els.slice(0, 5).map((e) => e.dataset.id));
+  const tried = [];
+  for (const id of ids) {
+    await page.click(`#page [data-id="${id}"]`);
+    await page.waitForFunction(() => state.reader?.content, null, { timeout: 20000 });
+    const words = await page.evaluate(() => document.querySelector('.reader-text').innerText.split(/\s+/).length);
+    tried.push(words);
+    if (words > 80) { await sleep(1500); await shot('articol'); return `${words} words`; }
+    await closeReader();
+  }
+  throw new Error(`words per article: ${tried}`);
+});
+
+await check('Ctrl+F finds a word in the article', async () => {
+  const word = await page.evaluate(() => state.reader.content.blocks.flatMap((b) => (b.text ?? '').split(/[^\p{L}]+/u)).find((w) => w.length > 5));
+  await page.keyboard.press('Control+f');
+  await page.fill('#find-input', word);
+  await page.waitForFunction(() => /^[1-9]\d* \/ [1-9]/.test(document.querySelector('#find-count').textContent));
+  const count = await page.textContent('#find-count');
+  await page.keyboard.press('Escape');
+  return count;
+});
+
+let savedId;
+await check('Article is saved and listed', async () => {
+  savedId = await page.evaluate(() => state.reader.article.id);
+  if (!(await invoke('library_is_saved', { id: savedId }))) await page.keyboard.press('Control+s');
+  await page.waitForFunction(() => document.querySelector('#reader-save').classList.contains('on'));
+  await closeReader();
+  await view('saved');
+  await page.waitForSelector(`#page [data-id="${savedId}"]`);
+});
+
+await check('Latest', async () => {
+  await view('latest');
+  await page.waitForFunction(() => state.latest && !state.loadingLatest, null, { timeout: 60000 });
+  await sleep(2000);
+  await shot('latest');
+  const n = await page.evaluate(() => state.latest.items.length);
+  need(n > 20, `only ${n}`);
+  return `${n} items`;
+});
+
+await check('Briefing', async () => {
+  await view('briefing');
+  await page.click('[data-period="allDay"]');
+  await page.waitForSelector('.brief-item', { timeout: 60000 });
+  await shot('briefing');
+  return `${await page.locator('.brief-item').count()} items`;
+});
+
+await check('Search', async () => {
+  await page.keyboard.press('Control+k');
+  await page.keyboard.type('guvern');
+  await page.keyboard.press('Enter');
+  await page.waitForFunction(() => search.query === 'guvern' && !search.loading, null, { timeout: 90000 });
+  await shot('cautare');
+  const r = await page.evaluate(() => ({ local: search.local.length, remote: search.remote.length, failed: search.failed }));
+  need(r.local > 0 && r.remote > 0, JSON.stringify(r));
+  return `${r.local} local, ${r.remote} from archives${r.failed.length ? `, silent: ${r.failed}` : ''}`;
+});
+
+await check('Edition of a past day', async () => {
+  await view('date');
+  await page.click('[data-edition-shift="7"]');
+  await page.waitForFunction(() => !state.edition.loading && (state.edition.data || state.edition.error), null, { timeout: 90000 });
+  await sleep(1500);
+  await shot('editie-pe-data');
+  const n = await page.evaluate(() => state.edition.data?.articles.length ?? 0);
+  need(n > 20, `only ${n} articles`);
+  return `${n} articles`;
+});
+
+await check('Video starts', async () => {
+  const candidates = await page.evaluate(() => {
+    const all = [...(state.latest?.items ?? []), ...(state.feed?.stories ?? []).flatMap((s) => [s.lead, ...s.related])];
+    const seen = new Set();
+    return all.filter((a) => a.video && !seen.has(a.id) && seen.add(a.id)).slice(0, 8);
+  });
+  need(candidates.length, 'no article marked as video right now');
+  await view('today');
+  const why = [];
+  for (const a of candidates) {
+    await page.evaluate((x) => { remember(x); openArticle(x.id); }, a);
+    await page.waitForFunction(() => state.reader?.content, null, { timeout: 20000 });
+    if (await page.locator('#play-btn').count()) {
+      await page.click('#play-btn');
+      const played = await page.waitForFunction(() => { const v = document.querySelector('#player video'); return v && v.currentTime > 1; }, null, { timeout: 25000 }).then(() => true, () => false);
+      await shot('video');
+      const embed = await page.locator('#player iframe').count();
+      await closeReader();
+      if (played) return `${a.source}, native player`;
+      why.push(`${a.source}: ${embed ? 'outlet player shown instead' : 'did not start'}`);
+    } else await closeReader();
+  }
+  throw new Error(why.join('; ') || 'no candidate page had a video');
+}, { required: false });
+
+await check('Settings', async () => {
+  await view('settings');
+  await page.waitForSelector('#clean-now');
+  await shot('setari');
+});
+
+await check('Agerpres articles have their full text', async () => {
+  const list = await page.evaluate(() => (state.latest?.items ?? []).filter((a) => a.source === 'agerpres').slice(0, 12));
+  need(list.length, 'no Agerpres article right now');
+  const got = [];
+  for (const a of list) {
+    const { content } = await invoke('get_article', { url: a.url, title: a.title, summary: a.summary });
+    got.push(content.method === 'feedSummary' ? 0 : content.blocks.map((b) => b.text ?? '').join(' ').split(/\s+/).length);
+  }
+  // Agerpres keeps some stories for subscribers: those have only their first paragraph.
+  need(got.filter((n) => n > 60).length >= got.length / 2, `words per article: ${got}`);
+  return `words per article: ${got}`;
+}, { required: false });
+
+await check('Own site is added from its address', async () => {
+  const tried = [];
+  // Romanian sites may refuse machines abroad; the last one answers anywhere.
+  for (const host of ['g4media.ro', 'economedia.ro', 'spotmedia.ro', 'blog.rust-lang.org']) {
+    await page.click('#nav-add-site');
+    await page.fill('#site-address', host);
+    await page.keyboard.press('Enter');
+    const status = await page.waitForFunction(() => !document.querySelector('#sheet').open || document.querySelector('#sheet-status.warn')?.textContent, null, { timeout: 90000 }).then((h) => h.jsonValue());
+    if (status === true) {
+      const site = (await invoke('list_sources')).at(-1);
+      await page.click(`[data-view="source:${site.id}"]`);
+      await page.waitForFunction(() => !state.loadingFeed, null, { timeout: 60000 });
+      await sleep(1500);
+      await shot('site-propriu');
+      return `${site.name}, ${await page.locator('#page [data-id]').count()} stories, logo: ${site.logo ? 'yes' : 'no'}${tried.length ? `; refused: ${tried.join(' | ')}` : ''}`;
+    }
+    tried.push(`${host}: ${status}`);
+    await page.click('#sheet-cancel');
+  }
+  throw new Error(tried.join(' | '));
+});
+
+await check('Folder gathers matching stories', async () => {
+  await page.click('#new-folder');
+  await page.fill('#folder-query', 'guvern SAU ministrul');
+  await page.click('#sheet .btn.primary');
+  await page.waitForSelector('#folder-edit');
+  await page.waitForSelector('#page .row');
+  await shot('dosar');
+  return page.textContent('#view-subtitle');
+});
+
+await check('Notification reaches Windows', async () => {
+  await view('settings');
+  await page.click('#al-on');
+  await page.fill('#al-word', 'guvern');
+  await page.keyboard.press('Enter');
+  await page.waitForSelector('[data-al-remove="guvern"]');
+  await page.click('#al-test');
+  await sleep(3000);
+  await shot('alerte');
+  const list = powershell(`[void][Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]; [Windows.UI.Notifications.ToastNotificationManager]::History.GetHistory('ro.newsro.windows') | ForEach-Object { $_.Content.GetXml() }`);
+  need(list.includes('Alertele NewsRO'), list.slice(0, 200) || 'the notification list is empty');
+});
+
+await check('With background alerts, closing hides the window and opening brings it back', async () => {
+  need(windowShown(), 'the window was not visible to begin with');
+  await page.selectOption('#al-check', '15');
+  await sleep(1000);
+  spawnSync('taskkill', ['/PID', String(app.pid)]);
+  await sleep(4000);
+  need(app.exitCode === null, 'NewsRO closed completely');
+  need(!windowShown(), 'the window is still visible');
+  spawnSync(exe, [], { timeout: 15000 });
+  await sleep(3000);
+  need(windowShown(), 'the window did not come back');
+  await page.waitForFunction(() => state.active, null, { timeout: 15000 });
+  await page.selectOption('#al-check', '0');
+  await sleep(1000);
+});
+
+await check('Saved article and settings survive a restart', async () => {
+  await invoke('set_setting', { key: 'readerSize', value: '21' });
+  await quit();
+  await launch();
+  await page.waitForSelector('#page .card', { timeout: 60000 });
+  need(await invoke('library_is_saved', { id: savedId }), 'saved article is gone');
+  need((await invoke('list_sources')).length && (await invoke('list_folders')).length, 'own site or folder is gone');
+  need((await page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue('--reader-size'))).trim() === '21px', 'text size was not kept');
+});
+
+await check('No errors inside the interface', async () => { need(!errors.length, errors.slice(0, 5).join(' | ')); });
+await quit().catch(() => {});
+finish();
+
+function finish() {
+  writeFileSync(join(out, 'smoke.json'), JSON.stringify({ results, errors }, null, 2));
+  if (process.env.GITHUB_STEP_SUMMARY) {
+    const lines = results.map((r) => `| ${r.ok ? '✅' : r.required ? '❌' : '⚠️'} | ${r.name} | ${String(r.detail).replaceAll('|', '/')} |`);
+    appendFileSync(process.env.GITHUB_STEP_SUMMARY, `\n### Features\n\n| | Check | Detail |\n|---|---|---|\n${lines.join('\n')}\n`);
+  }
+  process.exit(results.some((r) => !r.ok && r.required) ? 1 : 0);
+}

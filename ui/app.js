@@ -112,6 +112,7 @@ function whenHtml(a) {
 function logo(source, scale = 1) {
   const s = SOURCES[source];
   if (!s) return '';
+  if (s.custom) return customLogo(s);
   const h = Math.round(s.h * scale);
   const img = `<img src="logos/${s.logo}" alt="${esc(s.name)}" style="height:${h}px">`;
   const pic = s.dark ? `<picture><source srcset="logos/${s.dark}" media="(prefers-color-scheme: dark)">${img}</picture>` : img;
@@ -120,6 +121,7 @@ function logo(source, scale = 1) {
 
 const mark = (source) => {
   const s = SOURCES[source];
+  if (s?.custom) return customMark(s);
   return s ? `<span class="mark ${s.fit}" role="img" aria-label="${esc(s.name)}" style="background-image:url(logos/${s.mark})${s.markBg ? `;background-color:${s.markBg}` : ''}"></span>` : '';
 };
 
@@ -186,11 +188,12 @@ function toast(message) {
 
 function renderSidebar() {
   $('#nav-sources').innerHTML = SOURCE_IDS.map((s) => `<button class="nav-item" data-view="source:${s}">${mark(s)}${esc(SOURCES[s].name)}
-    ${state.failed.has(s) ? '<span class="offline" title="Nu s-a putut actualiza">⚠</span>' : ''}</button>`).join('');
+    ${state.failed.has(s) ? '<span class="offline" title="Nu s-a putut actualiza">⚠</span>' : ''}</button>`).join('')
+    + `<button class="nav-item quiet" id="nav-add-site">${PLUS}Adaugă site…</button>`;
   $('#nav-categories').innerHTML = Object.entries(CATEGORIES).map(([k, v]) => `<button class="nav-item" data-view="category:${k}">
     <span class="ico tile"><svg viewBox="0 0 24 24">${ICON[k]}</svg></span>${esc(v)}</button>`).join('');
   $('#saved-count').textContent = state.savedCount || '';
-  highlightNav();
+  renderFolderNav();
 }
 
 function highlightNav() {
@@ -219,6 +222,7 @@ function updateLatestBadge() {
 function setView(view, { keepScroll = false } = {}) {
   if (view !== 'search') state.lastView = view;
   state.view = view;
+  folderView.id = null;
   resetHydration();
   if (view !== 'search') $('#search-input').value = '';
   closeReader();
@@ -245,6 +249,7 @@ function render() {
   else if (v === 'saved' || v === 'history') renderLibrary(v);
   else if (v === 'search') renderSearch();
   else if (v.startsWith('source:')) renderSource(v.slice(7));
+  else if (v.startsWith('folder:')) renderFolder(v.slice(7));
   else if (v.startsWith('category:')) renderCategory(v.slice(9));
   else if (v === 'briefing') renderBriefing();
   else if (v === 'date') renderEdition();
@@ -349,7 +354,9 @@ async function loadFeed(force = false) {
     state.failed = new Set(feed.failed);
     await refreshSoft(feed.stories.flatMap((s) => [s.lead, ...s.related]));
     renderSidebar();
-    if (!['latest', 'search', 'saved', 'history'].includes(state.view)) render();
+    if (state.view.startsWith('folder:')) { if (folderView.items.length <= 60) loadFolder(state.view.slice(7)); }
+    else if (!['latest', 'search', 'saved', 'history', 'settings'].includes(state.view)) render();
+    refreshFoldersSoon();
     if (feed.failed.length && feed.failed.length < SOURCE_IDS.length) toast(`Nu s-au putut actualiza: ${feed.failed.map((s) => SOURCES[s]?.name).join(', ')}`);
     if (feed.failed.length === SOURCE_IDS.length) toast('Fără conexiune la surse. Încearcă din nou cu Ctrl+R.');
   } catch (e) {
@@ -375,6 +382,7 @@ async function loadLatest() {
     data.items.forEach((a) => { a.isNew = !firstLoad && !state.latestSeen.has(a.id); });
     state.latest = data;
     await refreshSoft(data.items);
+    refreshFoldersSoon();
     if (firstLoad) markLatestSeen();
     if (state.view === 'latest') { render(); markLatestSeen(); }
   } catch (e) {
@@ -607,6 +615,7 @@ function renderSearch() {
   const { chips, selects } = searchControls();
   $('#toolbar-actions').innerHTML = selects;
   if (search.date) { renderDateSearch(chips); return; }
+  $('#toolbar-actions').insertAdjacentHTML('beforeend', '<button class="btn" id="search-folder">Salvează ca dosar</button>');
   setTitle(`„${q}”`, 'în toate arhivele, fără limită de dată', true);
   const inSources = (a) => !search.sources.size || search.sources.has(a.source);
   const local = sortList(search.local.filter((a) => inSources(a) && matches(a, q, search.mode)), q).slice(0, 40);
@@ -1017,6 +1026,7 @@ function bind() {
   });
   bindFind();
   bindViewControls();
+  bindPersonal();
 
   const input = $('#search-input');
   input.addEventListener('input', scheduleSearch);
@@ -1073,6 +1083,7 @@ async function start() {
     invoke('power_status').catch(() => state.power),
     invoke('read_ids').catch(() => []),
     invoke('get_setting', { key: 'quickFilters' }).catch(() => null),
+    startPersonal(),
   ]);
   state.read = new Set(readIds);
   try { Object.assign(state.filters, JSON.parse(filters ?? '{}')); } catch { /* defaults */ }

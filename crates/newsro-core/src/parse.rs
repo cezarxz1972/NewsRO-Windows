@@ -60,7 +60,7 @@ pub fn classify_with_topics(source: Source, raw_category: Option<&str>, url: &st
     crate::topics::topic(title, summary).unwrap_or(base)
 }
 
-fn from_raw_category(raw: &str) -> Option<Category> {
+pub(crate) fn from_raw_category(raw: &str) -> Option<Category> {
     if raw.is_empty() {
         return None;
     }
@@ -247,7 +247,8 @@ pub struct Span {
 /// Splits HTML into spans owned by article links (up to the next link to a different article).
 pub fn article_spans(html: &str, source: Source) -> Vec<Span> {
     let base = source.home();
-    let occ: Vec<(String, String, usize)> = PATTERNS[&source]
+    let Some(pattern) = PATTERNS.get(&source) else { return Vec::new() };
+    let occ: Vec<(String, String, usize)> = pattern
         .captures_iter(html)
         .filter_map(|m| {
             let url = resolve_url(&m[1], base)?;
@@ -272,7 +273,8 @@ pub fn article_spans(html: &str, source: Source) -> Vec<Span> {
 pub fn ordered_slugs(html: &str, source: Source, limit: usize) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
-    for m in PATTERNS[&source].captures_iter(html) {
+    let Some(pattern) = PATTERNS.get(&source) else { return out };
+    for m in pattern.captures_iter(html) {
         let Some(url) = resolve_url(&m[1], source.home()) else { continue };
         let s = slug(&url);
         if s.len() <= 12 || !seen.insert(s.clone()) {
@@ -512,7 +514,7 @@ pub fn article_from_listing(item: &ListingItem, source: Source, now: i64) -> Art
     a
 }
 
-// ---------- WordPress REST (HotNews) ----------
+// ---------- WordPress REST (HotNews, user-added WordPress sites) ----------
 
 fn name_from(v: &Value) -> Option<String> {
     match v {

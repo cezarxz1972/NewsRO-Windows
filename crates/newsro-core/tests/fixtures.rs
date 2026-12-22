@@ -26,6 +26,7 @@ fn articles(source: Source) -> Vec<Article> {
         Source::Observator => "feed_obs.xml",
         Source::Kanald => "feed_kanald.xml",
         Source::Hotnews => "feed_hotnews.xml",
+        Source::Custom(_) => unreachable!(),
         Source::Agerpres => return homepage_articles(&fixture("home_agerpres.html"), source, CAPTURE),
     };
     articles_from_items(&parse_rss(&fixture(file)).unwrap(), source, CAPTURE)
@@ -39,6 +40,7 @@ fn home(source: Source) -> String {
         Source::Agerpres => "home_agerpres.html",
         Source::Kanald => "home_kanald.html",
         Source::Hotnews => "home_hotnews.html",
+        Source::Custom(_) => unreachable!(),
     })
 }
 
@@ -307,4 +309,13 @@ fn every_provider_yields_dated_articles_with_precision() {
         assert!(list.iter().all(|a| a.source == source));
         assert!(list.iter().any(|a| a.has_verified_date() || a.precision.is_some()), "{source:?}");
     }
+}
+
+/// Agerpres (22 Dec 2026) puts the whole article in one `<p>`, paragraphs separated by a double `<br>`.
+#[test]
+fn agerpres_single_paragraph_articles_are_split_and_open_in_full() {
+    let a = extract_article(&fixture("article_agerpres_br.html"), "https://agerpres.ro/administratie/2026/12/22/ciucu-in-bucuresti-nu-cresc-taxele--1624737", "", "Rezumat");
+    assert_ne!(a.method, ExtractionMethod::FeedSummary);
+    let n = a.blocks.iter().filter(|b| matches!(b, Block::Paragraph { .. })).count();
+    assert!(n >= 4 && a.word_count() > 100, "{n} paragraphs, {} words", a.word_count());
 }

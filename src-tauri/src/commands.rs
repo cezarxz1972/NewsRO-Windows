@@ -51,6 +51,8 @@ fn spawn_sweep(app: &AppHandle, engine: &Arc<Engine>) {
 pub async fn get_feed(app: AppHandle, state: State<'_, AppState>, force: bool) -> CmdResult<FeedResult> {
     let engine = state.engine.clone();
     let feed = engine.load_feed(force).await;
+    let listed: Vec<Article> = feed.stories.iter().flat_map(|s| std::iter::once(&s.lead).chain(&s.related)).cloned().collect();
+    crate::alerts::evaluate(&app, &listed);
     spawn_sweep(&app, &engine);
     Ok(feed)
 }
@@ -59,6 +61,7 @@ pub async fn get_feed(app: AppHandle, state: State<'_, AppState>, force: bool) -
 pub async fn get_latest(app: AppHandle, state: State<'_, AppState>) -> CmdResult<LatestResult> {
     let engine = state.engine.clone();
     let latest = engine.load_latest().await;
+    crate::alerts::evaluate(&app, &latest.items);
     spawn_sweep(&app, &engine);
     Ok(latest)
 }

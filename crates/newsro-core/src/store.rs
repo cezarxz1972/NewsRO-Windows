@@ -40,7 +40,7 @@ pub const MAX_ARTICLES: i64 = 60_000;
 /// Unsaved article bodies: rolling cache of 7 days / 150 articles. Saved ones are permanent.
 pub const BODY_TTL_MS: i64 = 7 * 24 * 3600 * 1000;
 pub const BODY_MAX_UNSAVED: i64 = 150;
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 /// Per-article body text cap (characters) so one huge page never bloats the database.
 const BODY_MAX_CHARS: usize = 60_000;
 
@@ -133,7 +133,7 @@ impl ParsedQuery {
     }
 }
 
-const ARTICLE_COLUMNS: &str = "a.id, a.source, a.title, a.summary, a.url, a.image_url, a.published_at, a.category, a.is_noise, a.author, a.video, \
+pub(crate) const ARTICLE_COLUMNS: &str = "a.id, a.source, a.title, a.summary, a.url, a.image_url, a.published_at, a.category, a.is_noise, a.author, a.video, \
      a.precision, a.previous_title, a.previous_summary, a.content_updated_at";
 
 fn precision_to_i(p: Option<Precision>) -> Option<i64> {
@@ -220,12 +220,26 @@ impl Store {
                 tx.execute("INSERT OR IGNORE INTO enriched_authors (id, author, checked_at) VALUES (?1, ?2, ?3)", params![id, author, at])?;
             }
         }
+        if from < 3 {
+            // User data: no cleanup, cap or prune pass ever touches sites and folders.
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS custom_sources (
+                    id TEXT PRIMARY KEY, name TEXT NOT NULL, feed_url TEXT NOT NULL, site_url TEXT NOT NULL, logo TEXT,
+                    logo_is_light INTEGER NOT NULL DEFAULT 0, is_wordpress INTEGER NOT NULL DEFAULT 0, is_enabled INTEGER NOT NULL DEFAULT 1,
+                    added_at INTEGER NOT NULL);
+                 CREATE TABLE IF NOT EXISTS smart_folders (
+                    id TEXT PRIMARY KEY, name TEXT NOT NULL, query TEXT NOT NULL DEFAULT '', author TEXT,
+                    sources TEXT NOT NULL DEFAULT '[]', categories TEXT NOT NULL DEFAULT '[]',
+                    created_at INTEGER NOT NULL, sort_order INTEGER NOT NULL DEFAULT 0);
+                 CREATE TABLE IF NOT EXISTS sent_alerts (id TEXT PRIMARY KEY, sent_at INTEGER NOT NULL);",
+            )?;
+        }
         tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
         tx.commit()?;
         Ok(())
     }
 
-    fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
+    pub(crate) fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -406,7 +420,7 @@ impl Store {
         Ok(ids.len())
     }
 
-    fn row_to_article(row: &rusqlite::Row) -> rusqlite::Result<Article> {
+    pub(crate) fn row_to_article(row: &rusqlite::Row) -> rusqlite::Result<Article> {
         let source: String = row.get(1)?;
         let category: String = row.get(7)?;
         Ok(Article {

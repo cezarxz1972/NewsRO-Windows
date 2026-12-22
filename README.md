@@ -31,6 +31,9 @@ The executables are not code-signed yet, so SmartScreen may ask for confirmation
 - **Search**: SQLite FTS5 (diacritic folding incl. ş/ţ, prefix, phrase, substring, multi-word AND), pages 1–3 per outlet, "Scanează profund arhiva (toate paginile)" up to page 15 with a live counter and "Oprește scanarea", per-source counts on the chips and Observator hygiene filtering.
 - **Reader**: `Ctrl+F` find bar (Exact toggle, `3 / 17`), `Ctrl+Shift+C` copy menu (citation, Markdown link, clean text, export), "Mod web curat" and "Deschide în browser" for videos, stall recovery.
 - **Stocare & Curățare automată** (Setări): live MB breakdown, 40/60/100 MB cap, Zilnic / La 3 zile / Săptămânal / Doar manual, "Curăță cache-ul acum", "Extinde indexul local". Saved articles, custom logos/sources, alert rules and settings are never deleted.
+- **Own sites** ("Adaugă site…"): any site with an RSS/Atom feed, found from its address with its name and icon; shown in Astăzi, Latest, search and (WordPress) day archives. OPML import and export in Setări.
+- **Dosare**: saved filters (words, `"exact phrases"`, `SAU`, author, sources, categories) in the sidebar with an unread count, evaluated in the local index only. "Salvează ca dosar" makes one from a search.
+- **Alerte** (Setări, off by default): Windows notifications for watched words and sources, quiet hours, each story once, one summary above 3 at once. With a background check chosen (15/30/60 min) closing the window keeps NewsRO in the notification area; otherwise it exits as before.
 
 Keyboard: `Ctrl+K` search, `Ctrl+F` find in the open article, `F5`/`Ctrl+R` refresh, `Ctrl+S` save, `Ctrl +`/`Ctrl -` text size, `Esc` or `Alt+←` close the reader.
 
@@ -42,14 +45,14 @@ Target: well under 100 MB total RAM in normal use.
 - Lists use lazy images, `content-visibility` and a capped DOM.
 - WebView2 starts with background networking, sync, component updates, translation, crash reporting and other services disabled, and at most two renderer processes.
 - **Minimized**: timers stop, background author lookups are cancelled, the WebView is hidden, its memory target is set to low and it is suspended (`TrySuspend`). Restoring the window resumes it.
-- **Battery**: power state comes from `GetSystemPowerStatus`. Nothing polls while the window is minimized or unfocused, or while Battery Saver is on; auto-refresh pauses itself. Requests time out after 8 s, at most 3 enrichment fetches run at once, and only one instance of the app can run.
+- **Battery**: power state comes from `GetSystemPowerStatus`. Nothing polls while the window is minimized or unfocused (unless background alerts were chosen), or while Battery Saver is on; auto-refresh pauses itself. Requests time out after 8 s, at most 3 enrichment fetches run at once, and only one instance of the app can run.
 
 ## Architecture
 
 ```
 crates/newsro-core   pure Rust, no Tauri: networking, parsing, ranking, archives, SQLite, images
 src-tauri            the Tauri shell: commands, thumb/media protocols, power, WebView2 tuning
-ui                   index.html, styles.css, app.js, outlet logos, icons, hls.js (vendored)
+ui                   index.html, styles.css, app.js, views.js, personal.js (own sites, folders, alerts), outlet logos, icons, hls.js (vendored)
 ```
 
 - `newsro-core` uses reqwest (rustls with ring, gzip, brotli, HTTP/2), quick-xml, scraper, rusqlite (bundled SQLite), image and chrono-tz (all dates are Europe/Bucharest).
@@ -76,6 +79,8 @@ No Node.js is needed: the UI is static files in `ui/`.
 ## Tests
 
 `cargo test` runs the core suite: unit tests for text folding, Romanian date parsing, feed and sitemap parsing, clustering, search, the SQLite store and image caches, plus integration tests on real captures of all six outlets (feeds, homepages and articles in `crates/newsro-core/tests/fixtures`). The CI workflow runs them on Linux before building on Windows.
+
+Then `try-it` installs the finished `NewsRO-Setup.exe` on fresh Windows Server 2025 and Windows 11 machines: `tests/windows/launch.ps1` starts it like a person would (window, memory, second launch, minimize) and `tests/windows/smoke.mjs` uses every view against the live sites. The run's summary shows the results; screenshots are in the `Test-report-*` artifacts.
 
 ## Credits
 
