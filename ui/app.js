@@ -60,7 +60,8 @@ const state = {
   reader: null,
   read: new Set(),
   soft: new Set(),
-  filters: { hardNews: false, hideRead: false },
+  clickbait: new Set(),
+  filters: { hardNews: false, hideRead: false, clickbait: false },
   briefing: { period: null, day: null, data: null, loading: false },
   edition: { day: null, data: null, loading: false, error: null },
   storage: null,
@@ -276,10 +277,11 @@ function render() {
   queueMicrotask(hydrateVisible);
 }
 
-const passes = (a) => !(state.filters.hardNews && state.soft.has(a.id)) && !(state.filters.hideRead && state.read.has(a.id));
+const passes = (a) => !(state.filters.hardNews && state.soft.has(a.id)) && !(state.filters.clickbait && state.clickbait.has(a.id)) && !(state.filters.hideRead && state.read.has(a.id));
 const visibleStories = () => (state.feed?.stories ?? []).filter((s) => !s.lead.isNoise && passes(s.lead));
 /** Quick filters above Astăzi, Latest, categories and sources (there is no video filter). */
 const filterBar = () => `<div class="pills quick"><button class="pill ${state.filters.hardNews ? 'active' : ''}" data-filter="hardNews">Fără advertoriale / monden</button>
+  <button class="pill ${state.filters.clickbait ? 'active' : ''}" data-filter="clickbait">Fără clickbait</button>
   <button class="pill ${state.filters.hideRead ? 'active' : ''}" data-filter="hideRead">Ascunde citite</button></div>`;
 const updatedNote = () => (state.feed ? `<p class="notice updated">Actualizat la ${clockFmt.format(state.feed.generatedAt)}</p>` : '');
 
@@ -289,10 +291,11 @@ function renderToday() {
   if (!state.feed) { page.innerHTML = skeleton(); return; }
   const stories = visibleStories();
   if (!stories.length) { page.innerHTML = '<div class="empty"><strong>Nu există știri</strong>Verifică conexiunea și apasă Ctrl+R.</div>'; return; }
+  if (editorial.topic) { page.innerHTML = trendsHtml() + topicHtml(); return; }
   const used = new Set();
   const top = stories.slice(0, 7);
   top.forEach((s) => used.add(s));
-  let html = filterBar() + `<h2 class="section-title accent">Cele mai importante</h2>`;
+  let html = trendsHtml() + filterBar() + `<h2 class="section-title accent">Cele mai importante</h2>`;
   html += `<div class="top-grid">${card(top[0].lead, top[0], true)}<div class="side">${top.slice(1, 3).map((s) => card(s.lead, s)).join('')}</div></div>`;
   if (top.length > 3) html += `<div class="grid" style="margin-top:16px">${top.slice(3, 7).map((s) => card(s.lead, s)).join('')}</div>`;
   for (const [cat, label] of Object.entries(CATEGORIES)) {
@@ -698,7 +701,9 @@ function renderSearch() {
   const local = sortList(search.local.filter((a) => inSources(a) && matches(a, q, search.mode)), q).slice(0, 40);
   const localIds = new Set(local.map((a) => a.id));
   const remote = sortList(search.remote.filter((a) => inSources(a) && !localIds.has(a.id) && (search.mode === 'all' || matches(a, q, search.mode))), q);
-  let html = chips;
+  let html = searchLayout() + chips;
+  dossierButton(q, '#search-dossier');
+  if (search.timeline) { page.innerHTML = searchLayout() + '<div id="timeline"></div>'; showSearchTimeline(); return; }
   if (local.length) html += `<div class="search-section"><span>Din știrile salvate local</span><span>${local.length}</span></div>${rows(local.map((a) => row(a, null, q)).join(''))}`;
   html += `<div class="search-section"><span>Din arhivele publicațiilor</span><span>${search.loading ? 'se caută…' : remote.length}</span></div>`;
   if (remote.length) html += rows(remote.map((a) => row(a, null, q)).join(''));
@@ -827,14 +832,14 @@ function renderReader() {
       }
     }).join('');
   }
-  const others = story ? [story.lead, ...story.related].filter((a) => a.id !== article.id) : [];
-  others.forEach((a) => remember(a, story));
-  const cov = others.length ? `<section class="coverage-list"><h3>Acoperire: ${story.sourceCount} surse</h3>${others.map((a) => `<button class="coverage-item" data-id="${esc(a.id)}">${mark(a.source)}
-    <div><div class="t">${esc(a.title)}</div><div class="m">${esc(SOURCES[a.source]?.name)} · ${ago(a.publishedAt)}${a.author ? ` · ${esc(a.author)}` : ''}</div></div></button>`).join('')}</section>` : '';
+  const cov = story?.related.length ? '<section class="coverage-list" id="compare"></section>' : '';
   const minutes = content?.blocks ? Math.max(1, Math.round(content.blocks.reduce((n, b) => n + (b.text ? b.text.split(/\s+/).length : 0), 0) / 220)) : 0;
   $('#reader-body').innerHTML = `${media}<div class="reader-text"><h1 data-seg="t">${esc(title)}</h1>
     <div class="byline">${author ? `<span class="author link" data-author="${esc(author)}" title="Toate articolele autorului">${esc(author)}</span><span>·</span>` : ''}<span title="${esc(timesTooltip(article))}">${esc(dateText)}</span>${outletEdit(article) ? `<span>· Actualizat ${esc(stamp(outletEdit(article)))}</span>` : ''}${minutes ? `<span>· ${minutes} min</span>` : ''}</div>${updatedNote}
-    ${body}</div><div class="reader-links"><button class="btn" id="reader-open-inline">Deschide pe ${esc(SOURCES[article.source]?.name ?? 'site')} ↗</button></div>${cov}`;
+    ${body}</div><div class="reader-links"><button class="btn" id="reader-open-inline">Deschide pe ${esc(SOURCES[article.source]?.name ?? 'site')} ↗</button>
+    <button class="btn" id="reader-topic">Evoluția subiectului</button><button class="btn" id="reader-quotes" hidden></button></div>
+    <section class="coverage-list" id="reader-names"></section>${cov}`;
+  readerExtras();
 }
 
 async function playVideo() {
@@ -1107,6 +1112,7 @@ function bind() {
   bindFind();
   bindViewControls();
   bindPersonal();
+  bindEditorial();
 
   const input = $('#search-input');
   input.addEventListener('input', scheduleSearch);

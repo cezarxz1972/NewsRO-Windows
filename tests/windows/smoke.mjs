@@ -142,6 +142,33 @@ await check('Latest', async () => {
   return `${n} items`;
 });
 
+await check('Comparison, topics, timeline and dossier', async () => {
+  await view('today');
+  const topics = await page.locator('[data-topic]').count();
+  const id = await page.evaluate(() => state.feed.stories.find((s) => s.sourceCount > 2)?.lead.id);
+  need(id, 'no story from three outlets');
+  await page.evaluate((lead) => openComparison(lead), id);
+  await page.waitForFunction(() => document.querySelectorAll('#sheet .coverage-item').length > 2);
+  // The texts are read one by one, some outlets may not answer.
+  await page.waitForSelector('#sheet .coverage-item .m:last-child >> text=cuv.', { timeout: 60000 }).catch(() => {});
+  await shot('cine-a-dat-primul');
+  await page.click('#panel-close');
+  await page.evaluate((lead) => openTimeline(state.feed.stories.find((s) => s.lead.id === lead).lead), id);
+  await page.waitForSelector('#sheet .line-day');
+  await shot('cronologie');
+  await page.click('#panel-close');
+  const names = await page.evaluate(async () => {
+    const found = await Promise.all(state.feed.stories.slice(0, 30).map((s) => window.__TAURI__.core.invoke('article_dossiers', { article: s.lead })));
+    return found.flat().map((e) => e.norm);
+  });
+  need(names.length > 0, 'no name appears in two articles');
+  await page.evaluate((norm) => openDossier(norm), names[0]);
+  await page.waitForSelector('#sheet .bar');
+  await shot('dosar');
+  await page.click('#panel-close');
+  return `${topics} topics, ${names.length} names`;
+});
+
 await check('Briefing', async () => {
   await view('briefing');
   await page.click('[data-period="allDay"]');

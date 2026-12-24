@@ -33,6 +33,9 @@ The executables are not code-signed yet, so SmartScreen may ask for confirmation
 - **Search**: SQLite FTS5 (diacritic folding incl. ş/ţ, prefix, phrase, substring, multi-word AND), pages 1–3 per outlet, "Scanează profund arhiva (toate paginile)" up to page 15 with a live counter and "Oprește scanarea", per-source counts on the chips and Observator hygiene filtering.
 - **Reader**: `Ctrl+F` find bar (Exact toggle, `3 / 17`), `Ctrl+Shift+C` copy menu (citation, Markdown link, clean text, export), "Mod web curat" and "Deschide în browser" for videos, stall recovery.
 - **Stocare & Curățare automată** (Setări): live MB breakdown, 40/60/100 MB cap, Zilnic / La 3 zile / Săptămânal / Doar manual, "Curăță cache-ul acum", "Extinde indexul local". Saved articles, custom logos/sources, alert rules and settings are never deleted.
+- **Breaking acum / Subiectele zilei** (Astăzi): stories that at least four outlets published within 45 minutes, and the topics most outlets wrote about in the last 24 hours; a topic filters the page. Computed locally after each refresh.
+- **Cine a dat primul & ce unghi are** (under an article, or right-click > "Compară relatările"): the outlets in the order they published, with delay, length, quotes and a label (Clickbait / Documentat / Scurt), copied as Markdown. The other texts are read only while the list is on screen, two at a time.
+- **Citate**, **Evoluția subiectului** (and "Cronologie" in search), **„Dosar: [Nume]"** (quotes, coverage per outlet and every article about a person or institution, exported as Markdown) and the **Fără clickbait** filter: all from the local archive, no AI service.
 - **Own sites** ("Adaugă site…"): any site with an RSS/Atom feed, found from its address with its name and icon; shown in Astăzi, Latest, search and (WordPress) day archives. OPML import and export in Setări.
 - **Dosare**: saved filters (words, `"exact phrases"`, `SAU`, author, sources, categories) in the sidebar with an unread count, evaluated in the local index only. "Salvează ca dosar" makes one from a search.
 - **Alerte** (Setări, off by default): Windows notifications for watched words and sources, quiet hours, each story once, one summary above 3 at once. With a background check chosen (15/30/60 min) closing the window keeps NewsRO in the notification area; otherwise it exits as before.
@@ -55,7 +58,7 @@ Target: well under 100 MB total RAM in normal use.
 ```
 crates/newsro-core   pure Rust, no Tauri: networking, parsing, ranking, archives, SQLite, images
 src-tauri            the Tauri shell: commands, thumb/media protocols, power, WebView2 tuning
-ui                   index.html, styles.css, app.js, views.js, personal.js (own sites, folders, alerts), outlet logos, icons, hls.js (vendored)
+ui                   index.html, styles.css, app.js, views.js, personal.js (own sites, folders, alerts), editorial.js (topics, comparison, quotes, timeline, dossiers), outlet logos, icons, hls.js (vendored)
 ```
 
 - `newsro-core` uses reqwest (rustls with ring, gzip, brotli, HTTP/2), quick-xml, scraper, rusqlite (bundled SQLite), image and chrono-tz (all dates are Europe/Bucharest).

@@ -160,7 +160,8 @@ fn updating_the_app_reopens_recent_digi24_times_and_keeps_them_as_the_edit() {
         store.set_author(&edited.id, Some("Ana Pop"), recent).unwrap();
     }
     let conn = rusqlite::Connection::open(&file).unwrap();
-    conn.execute_batch("ALTER TABLE articles DROP COLUMN outlet_updated_at; PRAGMA user_version = 3;").unwrap();
+    conn.execute_batch("DROP TRIGGER articles_entities_ad; DROP TRIGGER articles_entities_au; DROP TABLE article_entities; DROP INDEX articles_entities_pending;
+         ALTER TABLE articles DROP COLUMN entities_v; ALTER TABLE articles DROP COLUMN outlet_updated_at; PRAGMA user_version = 3;").unwrap();
     drop(conn);
     let store = Store::open(&file).unwrap();
     let row = store.get(&edited.id).unwrap().unwrap();

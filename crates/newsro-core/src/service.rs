@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use futures::future::join_all;
+use futures::StreamExt;
 use serde::Serialize;
 use tokio::sync::Semaphore;
 
@@ -22,15 +23,17 @@ use crate::feed::{feed_articles, parse_feed, Feed};
 use crate::gate::asks_for_crawl_delay;
 use crate::hygiene::{self, Wanted};
 use crate::images::{self, DiskCache, MemoryCache};
-use crate::model::{Article, ExtractedArticle, Precision, RankedStory, Source};
+use crate::model::{Article, ExtractedArticle, ExtractionMethod, Precision, RankedStory, Source};
 use crate::net::Http;
 use crate::parse::{article_from_listing, article_spans, articles_from_items, edit_stamped, homepage_articles, homepage_images, ordered_slugs, search_listing_items, wordpress_articles};
 use crate::pictures::{is_refusal, Pictures};
+use crate::quality::{self, Comparison, Density};
 use crate::ranking::{rank, RankingConfig};
 use crate::rss::parse_rss;
 use crate::search::{self, latest_endpoint, merge_results, merge_wire, search_endpoints, Format, MatchMode, Sort};
 use crate::store::{Shelf, Store};
 use crate::text::{canonical, slug, truncate};
+use crate::trends::{self, BreakingSpike, TrendingTopic};
 use crate::video::observator;
 
 #[derive(Debug, Clone, Serialize)]
@@ -41,6 +44,10 @@ pub struct FeedResult {
     /// Failed outlets whose site asks for a check only a person can pass in a browser.
     pub needs_check: Vec<Source>,
     pub stories: Vec<RankedStory>,
+    /// "Breaking acum".
+    pub spikes: Vec<BreakingSpike>,
+    /// "Subiectele zilei".
+    pub topics: Vec<TrendingTopic>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -143,6 +150,8 @@ pub struct Engine {
     generation: AtomicU64,
     /// Bumped on every new query / view: cancels in-flight priority-1 hydration of the old one.
     hydration_epoch: AtomicU64,
+    /// Names are being read from the archive.
+    indexing: AtomicBool,
     /// Number of priority-1 hydrations running (the background sweep yields to them).
     priority_active: AtomicUsize,
     paused: AtomicBool,
@@ -193,6 +202,7 @@ impl Engine {
             decode: Arc::new(Semaphore::new(2)),
             generation: AtomicU64::new(0),
             hydration_epoch: AtomicU64::new(0),
+            indexing: AtomicBool::new(false),
             priority_active: AtomicUsize::new(0),
             paused: AtomicBool::new(false),
             sitemaps: tokio::sync::Mutex::new(Vec::new()),
@@ -370,7 +380,9 @@ impl Engine {
             }
         }
         *self.last_stories.lock().unwrap_or_else(|e| e.into_inner()) = stories.clone();
-        FeedResult { generated_at: now, failed, needs_check, stories }
+        let spikes = trends::breaking_spikes(&stories, now);
+        let topics = trends::topics(stories.iter().flat_map(RankedStory::all_articles), now);
+        FeedResult { generated_at: now, failed, needs_check, stories, spikes, topics }
     }
 
     // ---------- Briefing ----------
@@ -957,6 +969,46 @@ impl Engine {
     /// The extracted article currently kept in memory (what `Ctrl+F` searches).
     pub fn cached_article(&self, url: &str) -> Option<Arc<ExtractedArticle>> {
         self.articles.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|a| a.0 == url).map(|a| a.2.clone())
+    }
+
+    /// How an article is written, from its text read already (never the network).
+    fn known_density(&self, a: &Article) -> Option<Density> {
+        if let Some(content) = self.cached_article(&a.url) {
+            return (content.method != ExtractionMethod::FeedSummary).then(|| quality::density(&content));
+        }
+        let body = self.store.body(&a.id).ok().flatten()?;
+        Some(quality::stored_density(&body))
+    }
+
+    /// „Cine a dat primul & ce unghi are". With `load`, texts not read yet are fetched (at most
+    /// eight, two at a time); a page that fails simply has no numbers.
+    pub async fn compare_story(&self, articles: &[Article], load: bool) -> Comparison {
+        let mut densities: HashMap<String, Density> = articles.iter().filter_map(|a| Some((a.id.clone(), self.known_density(a)?))).collect();
+        if load {
+            let missing: Vec<Article> = articles.iter().filter(|a| !densities.contains_key(&a.id)).take(8).cloned().collect();
+            let read = futures::stream::iter(missing).map(|a| async move {
+                let content = self.article(&a.url, &a.title, &a.summary).await.ok()?.content;
+                (content.method != ExtractionMethod::FeedSummary).then(|| (a.id, quality::density(&content)))
+            });
+            densities.extend(read.buffer_unordered(2).filter_map(|d| async move { d }).collect::<Vec<_>>().await);
+        }
+        quality::compare(articles, &densities)
+    }
+
+    /// Reads the names in new and edited articles (the first time, in the whole archive): small
+    /// batches with a pause between them, only while the app is active. Ends when nothing is left.
+    pub async fn index_entities(self: Arc<Self>) {
+        if self.indexing.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        while !self.is_paused() {
+            let store = self.store.clone();
+            if !matches!(tokio::task::spawn_blocking(move || store.index_entities()).await, Ok(Ok(1..))) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+        self.indexing.store(false, Ordering::SeqCst);
     }
 
     /// `Ctrl+F` in the Reader: headline + every readable block of the open article. When only the

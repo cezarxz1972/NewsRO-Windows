@@ -86,6 +86,16 @@ pub fn collapse_whitespace(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// "1 articol", "14 articole", "20 de articole".
+pub fn counted(count: usize, one: &str, many: &str) -> String {
+    match count {
+        1 => format!("1 {one}"),
+        0 => format!("0 {many}"),
+        n if n % 100 == 0 || n % 100 >= 20 => format!("{n} de {many}"),
+        n => format!("{n} {many}"),
+    }
+}
+
 static TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<[^>]*>").unwrap());
 
 /// Strips tags, decodes entities (twice, for double-escaped feeds) and collapses whitespace.

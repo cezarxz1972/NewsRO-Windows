@@ -37,6 +37,7 @@ fn spawn_sweep(app: &AppHandle, engine: &Arc<Engine>) {
     if engine.is_paused() || !power::status().allows_background() {
         return;
     }
+    tauri::async_runtime::spawn(engine.clone().index_entities());
     let (app, engine) = (app.clone(), engine.clone());
     tauri::async_runtime::spawn(async move {
         engine

@@ -258,6 +258,11 @@ impl Article {
         self.precision != Some(Precision::Unknown)
     }
 
+    /// The hour of publication is known, not only the day.
+    pub fn has_exact_time(&self) -> bool {
+        self.precision.is_none_or(|p| p > Precision::Day)
+    }
+
     /// The outlet's own edit time, when it is a real edit of a story whose publication time is known.
     pub fn outlet_edit(&self) -> Option<i64> {
         self.outlet_updated_at.filter(|u| self.has_verified_date() && *u - self.published_at >= EDIT_THRESHOLD_MS)
@@ -398,3 +403,27 @@ impl ExtractedArticle {
         (self.word_count() / 220).max(1)
     }
 }
+/// An article for tests: its address comes from the headline.
+#[cfg(test)]
+pub(crate) fn sample(title: &str, source: Source, published_at: i64) -> Article {
+    let url = format!("https://{}.example/{}", source.id(), crate::text::fold(title).replace(' ', "-"));
+    Article {
+        id: url.clone(),
+        source,
+        title: title.into(),
+        summary: String::new(),
+        url,
+        image_url: None,
+        published_at,
+        category: Category::Actualitate,
+        is_noise: false,
+        author: None,
+        video: false,
+        precision: Some(Precision::Second),
+        previous_title: None,
+        previous_summary: None,
+        content_updated_at: None,
+        outlet_updated_at: None,
+    }
+}
+

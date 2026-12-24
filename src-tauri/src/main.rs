@@ -9,6 +9,7 @@
 
 mod alerts;
 mod commands;
+mod editorial;
 mod personal;
 mod power;
 mod protocols;
@@ -51,6 +52,13 @@ fn commands() -> Commands {
         commands::prefetch_thumbnails,
         sitecheck::open_site_check,
         commands::find_in_article,
+        editorial::clickbait_ids,
+        editorial::compare_story,
+        editorial::article_quotes,
+        editorial::get_timeline,
+        editorial::get_dossier,
+        editorial::find_dossier,
+        editorial::article_dossiers,
         commands::set_read,
         commands::soft_ids,
         commands::read_ids,

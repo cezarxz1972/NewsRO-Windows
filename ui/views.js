@@ -15,8 +15,9 @@ async function refreshSoft(articles) {
   if (!fresh.length) return;
   fresh.forEach((a) => softChecked.add(a.id));
   try {
-    const ids = await invoke('soft_ids', { articles: fresh });
-    ids.forEach((id) => state.soft.add(id));
+    const [soft, bait] = await Promise.all([invoke('soft_ids', { articles: fresh }), invoke('clickbait_ids', { articles: fresh })]);
+    soft.forEach((id) => state.soft.add(id));
+    bait.forEach((id) => state.clickbait.add(id));
   } catch { /* the filter simply shows everything */ }
 }
 
@@ -216,6 +217,9 @@ async function openContextMenu(id, x, y) {
     { id: read ? 'unread' : 'read', label: read ? 'Marchează ca necitit' : 'Marchează ca citit' },
     { id: 'save', label: saved ? 'Elimină din salvate' : 'Salvează' },
     '-',
+    ...((found.story?.sourceCount ?? 0) > 1 ? [{ id: 'compare', label: `Compară relatările: ${found.story.sourceCount} surse` }] : []),
+    { id: 'timeline', label: 'Evoluția subiectului' },
+    '-',
     { id: 'c-reference', label: 'Copiază citarea' },
     { id: 'c-link', label: 'Copiază linkul Markdown' },
     { id: 'browser', label: 'Deschide în browser' },
@@ -249,6 +253,8 @@ async function menuAction(action) {
     else if (action === 'read') markRead(a.id, true);
     else if (action === 'unread') markRead(a.id, false);
     else if (action === 'browser') openExternal(a.url);
+    else if (action === 'compare') openComparison(a.id);
+    else if (action === 'timeline') openTimeline(a);
     else if (action === 'save') {
       const saved = await invoke('library_toggle_saved', { article: a });
       state.savedCount += saved ? 1 : -1;

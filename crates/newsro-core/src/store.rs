@@ -40,7 +40,7 @@ pub const MAX_ARTICLES: i64 = 60_000;
 /// Unsaved article bodies: rolling cache of 7 days / 150 articles. Saved ones are permanent.
 pub const BODY_TTL_MS: i64 = 7 * 24 * 3600 * 1000;
 pub const BODY_MAX_UNSAVED: i64 = 150;
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 /// Per-article body text cap (characters) so one huge page never bloats the database.
 const BODY_MAX_CHARS: usize = 60_000;
 
@@ -248,6 +248,25 @@ impl Store {
             )?;
             // Their pages may be read again although the byline was already checked.
             tx.execute("UPDATE enriched_authors SET checked_at = 0 WHERE id IN (SELECT id FROM articles WHERE source = 'digi24' AND precision = 0)", [])?;
+        }
+        if from < 5 {
+            // Who and what each article names, for "Dosare": a few dozen bytes per mention.
+            tx.execute_batch(
+                "ALTER TABLE articles ADD COLUMN entities_v INTEGER;
+                 CREATE TABLE IF NOT EXISTS article_entities (
+                    article_id INTEGER NOT NULL, entity_norm TEXT NOT NULL, entity_display TEXT NOT NULL, entity_type TEXT NOT NULL,
+                    PRIMARY KEY (entity_norm, article_id)) WITHOUT ROWID;
+                 CREATE INDEX IF NOT EXISTS article_entities_article ON article_entities(article_id);
+                 CREATE INDEX IF NOT EXISTS articles_entities_pending ON articles(published_at) WHERE entities_v IS NULL;
+                 CREATE TRIGGER IF NOT EXISTS articles_entities_ad AFTER DELETE ON articles BEGIN
+                    DELETE FROM article_entities WHERE article_id = old.rowid;
+                 END;
+                 CREATE TRIGGER IF NOT EXISTS articles_entities_au AFTER UPDATE OF title, summary, body_text ON articles
+                    WHEN new.title != old.title OR new.summary != old.summary OR (new.body_text IS NOT NULL AND new.body_text IS NOT old.body_text)
+                 BEGIN
+                    UPDATE articles SET entities_v = NULL WHERE rowid = new.rowid;
+                 END;",
+            )?;
         }
         tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
         tx.commit()?;

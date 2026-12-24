@@ -175,11 +175,14 @@ pub struct QuickFilters {
     pub hard_news_only: bool,
     /// "Ascunde citite".
     pub hide_read: bool,
+    /// "Fără clickbait".
+    #[serde(default)]
+    pub hide_clickbait: bool,
 }
 
 impl QuickFilters {
     pub fn allows(&self, a: &Article, is_read: bool) -> bool {
-        !(self.hide_read && is_read) && !(self.hard_news_only && is_soft(a))
+        !(self.hide_read && is_read) && !(self.hard_news_only && is_soft(a)) && !(self.hide_clickbait && crate::quality::clickbait(&a.title).is_clickbait())
     }
 }
 
@@ -599,7 +602,7 @@ mod tests {
     fn quick_filters_never_include_video_only() {
         let hard = art("z", "Guvernul se întrunește", Source::Digi24, Category::Politica, 9, 0);
         let soft = art("y", "Horoscop azi pentru toate zodiile", Source::Digi24, Category::Divers, 9, 0);
-        let f = QuickFilters { hard_news_only: true, hide_read: true };
+        let f = QuickFilters { hard_news_only: true, hide_read: true, hide_clickbait: true };
         assert!(f.allows(&hard, false) && !f.allows(&soft, false) && !f.allows(&hard, true));
         assert!(QuickFilters::default().allows(&soft, true));
     }
