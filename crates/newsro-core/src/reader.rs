@@ -14,7 +14,6 @@ use serde_json::Value;
 use crate::archive::{self, SitemapEntry};
 use crate::author::best_author;
 use crate::dates::CalendarDay;
-use crate::gate::Lane;
 use crate::feed::{feed_articles, parse_feed};
 use crate::model::{Article, Source};
 use crate::net::{Http, NetError, MAX_TEXT};
@@ -67,7 +66,6 @@ pub trait Fetch: Send + Sync {
 pub struct Paced {
     pub http: Http,
     pub budget: Duration,
-    pub lane: Lane,
 }
 
 impl Paced {
@@ -79,21 +77,21 @@ impl Paced {
 impl Fetch for Paced {
     fn page<'a>(&'a self, url: &'a str) -> Answer<'a, Vec<u8>> {
         Box::pin(async move {
-            self.http.wait_paced(url, self.lane).await;
+            self.http.wait_paced(url).await;
             self.within(self.budget, self.http.get_bytes(url, false, &[], MAX_TEXT)).await
         })
     }
 
     fn prefix<'a>(&'a self, url: &'a str, max: usize) -> Answer<'a, Vec<u8>> {
         Box::pin(async move {
-            self.http.wait_paced(url, self.lane).await;
+            self.http.wait_paced(url).await;
             self.within(self.budget, self.http.get_prefix(url, max)).await
         })
     }
 
     fn if_changed<'a>(&'a self, url: &'a str, known: &'a Validators) -> Answer<'a, Option<(Vec<u8>, Validators)>> {
         Box::pin(async move {
-            self.http.wait_paced(url, self.lane).await;
+            self.http.wait_paced(url).await;
             self.within(Duration::from_secs(31), self.http.get_if_changed(url, known, MAX_SITEMAP)).await
         })
     }

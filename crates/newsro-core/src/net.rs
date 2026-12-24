@@ -7,7 +7,7 @@ use std::time::Duration;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, ACCEPT_LANGUAGE, CACHE_CONTROL, PRAGMA, REFERER};
 
 use crate::dates::now_ms;
-use crate::gate::{Lane, SiteGate};
+use crate::gate::SiteGate;
 use crate::sitemap_cache::Validators;
 
 pub const USER_AGENT: &str =
@@ -91,8 +91,8 @@ impl Http {
 
     /// Waits for the next free moment of a long reading of this site (see
     /// [`SiteGate::reserve_paced`]), on top of the pause its robots.txt asks for.
-    pub async fn wait_paced(&self, url: &str, lane: Lane) {
-        let wait = self.gate.reserve_paced(url, lane, now_ms());
+    pub async fn wait_paced(&self, url: &str) {
+        let wait = self.gate.reserve_paced(url, now_ms());
         if !wait.is_zero() {
             tokio::time::sleep(wait).await;
         }

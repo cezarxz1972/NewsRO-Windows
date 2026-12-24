@@ -21,7 +21,7 @@ use crate::custom::{self, CustomSource};
 use crate::external;
 use crate::extract::{extract_article, extract_page_meta, PageMeta};
 use crate::feed::{feed_articles, parse_feed, Feed};
-use crate::gate::{asks_for_crawl_delay, Lane};
+use crate::gate::asks_for_crawl_delay;
 use crate::health::{Channel, Route, Tracker};
 use crate::hygiene::{self, Wanted};
 use crate::images::{self, DiskCache, MemoryCache};
@@ -182,9 +182,8 @@ impl Engine {
     /// its `sitemaps`; without one nothing is kept on disk.
     pub fn new(store: Arc<Store>, cache_dir: Option<&Path>, config: EngineConfig) -> Engine {
         let http = Http::new(config.source_budget);
-        let paced = |lane| Arc::new(Paced { http: http.clone(), budget: config.source_budget, lane });
-        let (listings, stories) = (paced(Lane::Listings), paced(Lane::Stories));
-        Engine::with_fetch(store, cache_dir, config, http, listings, stories)
+        let paced = Arc::new(Paced { http: http.clone(), budget: config.source_budget });
+        Engine::with_fetch(store, cache_dir, config, http, paced.clone(), paced)
     }
 
     /// With other ways to read archives and results (tests answer them without a network).
