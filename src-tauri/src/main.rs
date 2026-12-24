@@ -12,6 +12,7 @@ mod commands;
 mod personal;
 mod power;
 mod protocols;
+mod sitecheck;
 mod webview;
 
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64};
@@ -34,7 +35,67 @@ pub struct AppState {
     pub last_alert_check: AtomicI64,
 }
 
+type Commands = Box<dyn Fn(tauri::ipc::Invoke) -> bool + Send + Sync>;
+
+fn commands() -> Commands {
+    Box::new(tauri::generate_handler![
+        commands::get_feed,
+        commands::get_latest,
+        commands::detect_date,
+        commands::search_local,
+        commands::search_archives,
+        commands::deep_scan_start,
+        commands::deep_scan_cancel,
+        commands::hydrate_visible,
+        commands::check_edits,
+        sitecheck::open_site_check,
+        commands::find_in_article,
+        commands::set_read,
+        commands::soft_ids,
+        commands::read_ids,
+        commands::get_briefing,
+        commands::citation,
+        commands::save_markdown,
+        commands::export_collection,
+        commands::storage_usage,
+        commands::set_storage_settings,
+        commands::clean_cache_now,
+        commands::extend_index_start,
+        commands::extend_index_cancel,
+        commands::set_video_active,
+        commands::date_archive,
+        commands::get_article,
+        commands::resolve_video,
+        commands::library_list,
+        commands::library_toggle_saved,
+        commands::library_is_saved,
+        commands::library_add_history,
+        commands::library_clear,
+        commands::get_setting,
+        commands::set_setting,
+        commands::power_status,
+        commands::app_info,
+        commands::open_external,
+        commands::set_active,
+        personal::list_sources,
+        personal::add_source,
+        personal::update_source,
+        personal::remove_source,
+        personal::import_opml,
+        personal::export_opml,
+        personal::list_folders,
+        personal::folder_articles,
+        personal::save_folder,
+        personal::delete_folder,
+        personal::mark_folder_read,
+        personal::get_alert_settings,
+        personal::set_alert_settings,
+        personal::test_alert,
+    ])
+}
+
 fn main() {
+    let commands = commands();
     tauri::Builder::default()
         // Launching NewsRO.exe again focuses the running window instead of a second WebView2.
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
@@ -81,6 +142,10 @@ fn main() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            // An outlet opened in its own window has no part in the app's life cycle.
+            if window.label() != "main" {
+                return;
+            }
             let app = window.app_handle();
             let Some(state) = app.try_state::<AppState>() else { return };
             match event {
@@ -104,64 +169,23 @@ fn main() {
                         set_active(app, &state, window.label(), false);
                         alerts::explain_tray_once(app);
                     } else {
+                        if let Some(site) = app.get_webview_window(sitecheck::LABEL) {
+                            let _ = site.destroy();
+                        }
                         maintenance_before_exit(app);
                     }
                 }
                 _ => {}
             }
         })
-        .invoke_handler(tauri::generate_handler![
-            commands::get_feed,
-            commands::get_latest,
-            commands::detect_date,
-            commands::search_local,
-            commands::search_archives,
-            commands::deep_scan_start,
-            commands::deep_scan_cancel,
-            commands::hydrate_visible,
-            commands::find_in_article,
-            commands::set_read,
-            commands::soft_ids,
-            commands::read_ids,
-            commands::get_briefing,
-            commands::citation,
-            commands::save_markdown,
-            commands::export_collection,
-            commands::storage_usage,
-            commands::set_storage_settings,
-            commands::clean_cache_now,
-            commands::extend_index_start,
-            commands::extend_index_cancel,
-            commands::set_video_active,
-            commands::date_archive,
-            commands::get_article,
-            commands::resolve_video,
-            commands::library_list,
-            commands::library_toggle_saved,
-            commands::library_is_saved,
-            commands::library_add_history,
-            commands::library_clear,
-            commands::get_setting,
-            commands::set_setting,
-            commands::power_status,
-            commands::app_info,
-            commands::open_external,
-            commands::set_active,
-            personal::list_sources,
-            personal::add_source,
-            personal::update_source,
-            personal::remove_source,
-            personal::import_opml,
-            personal::export_opml,
-            personal::list_folders,
-            personal::folder_articles,
-            personal::save_folder,
-            personal::delete_folder,
-            personal::mark_folder_read,
-            personal::get_alert_settings,
-            personal::set_alert_settings,
-            personal::test_alert,
-        ])
+        .invoke_handler(move |invoke| {
+            // Only NewsRO's own window may call the app: an outlet's page never can.
+            if invoke.message.webview_ref().label() != "main" {
+                invoke.resolver.reject("Nepermis.");
+                return true;
+            }
+            commands(invoke)
+        })
         .run(tauri::generate_context!())
         .expect("NewsRO failed to start");
 }

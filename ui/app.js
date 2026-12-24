@@ -44,6 +44,7 @@ const state = {
   lastView: 'today',
   feed: null,
   failed: new Set(),
+  needsCheck: new Set(), // failed outlets whose site wants a check passed in a browser
   lookup: new Map(), // id → { article, story }
   latest: null,
   latestSeen: new Set(),
@@ -96,6 +97,14 @@ function exactWhen(a) {
   const day = monthShort.format(a.publishedAt);
   return a.precision === 'day' ? day : `${day} · ${timeFmt.format(a.publishedAt)}`;
 }
+/** The outlet's hour of publication is known (not just the day, or nothing). */
+const hasTime = (a) => a.precision !== 'unknown' && a.precision !== 'day';
+/** "14:09" today, "23 dec., 14:09" earlier. */
+const stampDay = fmt({ day: 'numeric', month: 'short' });
+const stamp = (ms) => (isoDay(ms) === isoDay(Date.now()) ? timeFmt.format(ms) : `${stampDay.format(ms)}, ${timeFmt.format(ms)}`);
+/** When the outlet itself last edited the story (changes in the first five minutes are still publishing). */
+const outletEdit = (a) => (a.outletUpdatedAt && a.precision !== 'unknown' && a.outletUpdatedAt - a.publishedAt >= 300000 ? a.outletUpdatedAt : null);
+const timesTooltip = (a) => [hasTime(a) ? `Publicat: ${stamp(a.publishedAt)}` : '', outletEdit(a) ? `Actualizat de redacție: ${stamp(outletEdit(a))}` : ''].filter(Boolean).join(' · ');
 const exactView = () => state.view === 'search' || state.view === 'date';
 /** Never prints a fake "chiar acum": unverified dates say so, day-only dates stay dates. */
 function whenHtml(a) {
@@ -137,11 +146,21 @@ const authorSpan = (a, after = false) => {
   return after ? who + sep : sep + who;
 };
 /** ACTUALIZAT: the outlet edited the headline/summary on the same URL. */
-const updatedTooltip = (a) => `Titlu anterior: „${a.previousTitle ?? a.title}” (actualizat la ${timeFmt.format(a.contentUpdatedAt)})`;
-const updatedPill = (a) => (a.contentUpdatedAt ? `<span class="updated-pill" title="${esc(updatedTooltip(a))}">ACTUALIZAT</span>` : '');
+const changeText = (a) => `${a.previousTitle ? `Titlu anterior: „${a.previousTitle}”` : 'Rezumat modificat'} (actualizat la ${stamp(a.contentUpdatedAt)})`;
+const updatedTooltip = (a) => [timesTooltip(a), a.contentUpdatedAt ? changeText(a) : ''].filter(Boolean).join(' · ');
+const updatedPill = (a) => (a.contentUpdatedAt || outletEdit(a) ? `<span class="updated-pill" title="${esc(updatedTooltip(a))}">ACTUALIZAT</span>` : '');
 // Author first when known (cards), then the time, then coverage.
-const metaLine = (a, story) => `<div class="meta">${authorSpan(a, true)}${whenHtml(a)}${updatedPill(a)}${coverage(story)}</div>`;
+const metaLine = (a, story) => `<div class="meta">${authorSpan(a, true)}${whenHtml(a)}<span data-updated="${esc(a.id)}">${updatedPill(a)}</span>${coverage(story)}</div>`;
 const videoBadge = (a, label = true) => (a.video ? `<span class="video-badge">${PLAY}${label ? 'Video' : ''}</span>` : '');
+
+/** Second line of a Latest row: outlet, author, how long ago and the outlet's last edit. */
+const wireMeta = (a) => `${mark(a.source)}<span>${esc(SOURCES[a.source]?.name)}</span>${authorSpan(a)}
+  <span title="${esc(timesTooltip(a))}">· ${hasTime(a) ? `Publicat ${esc(ago(a.publishedAt))}` : '<span class="verifying">Se verifică ora publicării…</span>'}${outletEdit(a) ? ` · Actualizat ${esc(stamp(outletEdit(a)))}` : ''}</span>
+  ${a.video ? '<span>· ▶ Video</span>' : ''}${updatedPill(a)}${a.isNew ? '<span class="new-badge">NOU</span>' : ''}`;
+const wireTime = (a) => (hasTime(a) ? timeFmt.format(a.publishedAt) + (a.precision === 'second' ? `<small>:${secFmt.format(a.publishedAt).padStart(2, '0')}</small>` : '') : '<span class="verifying">…</span>');
+/** A story no outlet gave any time for waits at the end until its page is read. */
+const isUndated = (a) => a.precision === 'unknown' && !a.outletUpdatedAt;
+const sortWire = (items) => items.sort((a, b) => isUndated(a) - isUndated(b) || b.publishedAt - a.publishedAt || (a.id < b.id ? -1 : 1));
 
 function remember(a, story = null) {
   const known = state.lookup.get(a.id);
@@ -309,6 +328,10 @@ function renderCategory(cat) {
     <div style="height:16px"></div>${rows(list.slice(3).map((s) => row(s.lead, s)).join(''))}${updatedNote()}`;
 }
 
+/** The outlet wants a check that only a person can pass: they can open it and pass it there. */
+const checkNotice = (source) => `<p class="notice">${esc(SOURCES[source].name)} cere o verificare în browser, așa că NewsRO nu poate aduce știri și poze noi. Se afișează ce e salvat local.
+  <button class="btn" data-site-check="${esc(source)}">Deschide ${esc(SOURCES[source].name)}</button></p>`;
+
 function renderSource(source) {
   setTitle(SOURCES[source]?.name ?? source);
   $('#toolbar-actions').innerHTML = logo(source, 1.2);
@@ -318,7 +341,7 @@ function renderSource(source) {
     const a = [s.lead, ...s.related].find((x) => x.source === source && !x.isNoise);
     return a && passes(a) ? [{ a, s }] : [];
   }).sort((x, y) => y.a.publishedAt - x.a.publishedAt).slice(0, 80);
-  let html = filterBar() + (state.failed.has(source) ? `<p class="notice">${esc(SOURCES[source].name)} nu a putut fi actualizată acum; se afișează ultimele știri primite.</p>` : '');
+  let html = filterBar() + (state.needsCheck.has(source) ? checkNotice(source) : state.failed.has(source) ? `<p class="notice">${esc(SOURCES[source].name)} nu a putut fi actualizată acum; se afișează ultimele știri primite.</p>` : '');
   if (!list.length) { page.innerHTML = html + '<div class="empty"><strong>Nicio știre</strong>Sursa nu a răspuns.</div>'; return; }
   html += `<div class="grid" style="margin-top:8px">${list.slice(0, 6).map(({ a, s }) => card(a, s)).join('')}</div><div style="height:16px"></div>`;
   html += rows(list.slice(6).map(({ a, s }) => row(a, s)).join(''));
@@ -352,12 +375,15 @@ async function loadFeed(force = false) {
     const feed = await invoke('get_feed', { force });
     state.feed = feed;
     state.failed = new Set(feed.failed);
+    state.needsCheck = new Set(feed.needsCheck);
     await refreshSoft(feed.stories.flatMap((s) => [s.lead, ...s.related]));
     renderSidebar();
     if (state.view.startsWith('folder:')) { if (folderView.items.length <= 60) loadFolder(state.view.slice(7)); }
     else if (!['latest', 'search', 'saved', 'history', 'settings'].includes(state.view)) render();
     refreshFoldersSoon();
-    if (feed.failed.length && feed.failed.length < SOURCE_IDS.length) toast(`Nu s-au putut actualiza: ${feed.failed.map((s) => SOURCES[s]?.name).join(', ')}`);
+    // An outlet waiting for a browser check says so in its own list.
+    const silent = feed.failed.filter((s) => !state.needsCheck.has(s));
+    if (silent.length && feed.failed.length < SOURCE_IDS.length) toast(`Nu s-au putut actualiza: ${silent.map((s) => SOURCES[s]?.name).join(', ')}`);
     if (feed.failed.length === SOURCE_IDS.length) toast('Fără conexiune la surse. Încearcă din nou cu Ctrl+R.');
   } catch (e) {
     toast(`Eroare: ${e}`);
@@ -379,7 +405,10 @@ async function loadLatest() {
   try {
     const data = await invoke('get_latest');
     const firstLoad = state.latestSeen.size === 0;
-    data.items.forEach((a) => { a.isNew = !firstLoad && !state.latestSeen.has(a.id); });
+    // A story brought back on the page after a day is not news.
+    data.items.forEach((a) => { a.isNew = !firstLoad && !state.latestSeen.has(a.id) && !isUndated(a) && Date.now() - a.publishedAt < 86400000; });
+    for (const s of SOURCE_IDS) if (!data.failed.includes(s)) state.needsCheck.delete(s);
+    (data.needsCheck ?? []).forEach((s) => state.needsCheck.add(s));
     state.latest = data;
     await refreshSoft(data.items);
     refreshFoldersSoon();
@@ -420,26 +449,26 @@ function renderLatest() {
   const items = data.items.filter((a) => (state.latestFilter === 'all' || a.source === state.latestFilter) && passes(a));
   let html = filterBar() + `<div class="pills"><button class="pill ${state.latestFilter === 'all' ? 'active' : ''}" data-lfilter="all">Toate sursele</button>${SOURCE_IDS.map((s) =>
     `<button class="pill ${state.latestFilter === s ? 'active' : ''}" data-lfilter="${s}">${mark(s)}${esc(SOURCES[s].name)}</button>`).join('')}</div>`;
+  if (state.needsCheck.has(state.latestFilter)) html += checkNotice(state.latestFilter);
   if (!items.length) { page.innerHTML = html + '<div class="empty"><strong>Nimic nou</strong>Apasă Ctrl+R pentru a verifica din nou.</div>'; return; }
   const today = isoDay(Date.now());
   let lastDay = today;
   html += '<div class="wire">';
   for (const a of items.slice(0, state.latestShown)) {
     remember(a);
-    const day = isoDay(a.publishedAt);
+    const day = isUndated(a) ? 'undated' : isoDay(a.publishedAt);
     if (day !== lastDay) {
-      html += `</div><div class="wire-day">${esc(cap(weekdayFmt.format(a.publishedAt)))}</div><div class="wire">`;
+      html += `</div><div class="wire-day">${esc(isUndated(a) ? 'Se verifică data' : cap(weekdayFmt.format(a.publishedAt)))}</div><div class="wire">`;
       lastDay = day;
     }
-    const seconds = a.precision === 'unknown' ? '' : a.precision === 'second' ? `<small>:${secFmt.format(a.publishedAt).padStart(2, '0')}</small>` : '';
     const pic = a.imageUrl ? `<div class="wire-thumb"><img src="${thumb(a.imageUrl, 240)}" alt="" loading="lazy" decoding="async"></div>` : '';
-    html += `<button class="wire-item ${pic ? '' : 'no-thumb'} ${state.read.has(a.id) ? 'read' : ''}" data-id="${esc(a.id)}"><div class="wire-time" data-when="${esc(a.id)}">${a.precision === 'unknown' ? '<span class="verifying">…</span>' : timeFmt.format(a.publishedAt) + seconds}</div>
-      <div><p class="wire-title">${esc(a.title)}</p><div class="wire-meta">${mark(a.source)}<span>${esc(SOURCES[a.source]?.name)}</span>${authorSpan(a)}
-      ${a.video ? '<span>· ▶ Video</span>' : ''}${updatedPill(a)}${a.isNew ? '<span class="new-badge">NOU</span>' : ''}</div></div>${pic}</button>`;
+    html += `<button class="wire-item ${pic ? '' : 'no-thumb'} ${state.read.has(a.id) ? 'read' : ''}" data-id="${esc(a.id)}"><div class="wire-time" data-when="${esc(a.id)}">${wireTime(a)}</div>
+      <div><p class="wire-title">${esc(a.title)}</p><div class="wire-meta" data-wire-meta="${esc(a.id)}">${wireMeta(a)}</div></div>${pic}</button>`;
   }
   html += '</div>';
   if (items.length > state.latestShown) html += `<button class="more-btn" id="latest-more">Mai multe (${items.length - state.latestShown})</button>`;
   page.innerHTML = html.replace('<div class="wire"></div>', '');
+  checkEditsSoon();
 }
 
 // ---------- Auto-refresh (Latest only, off by default, never in the background) ----------
@@ -714,10 +743,11 @@ function renderReader() {
   const failed = content?.error || (content?.method === 'feedSummary' && !(content.blocks?.length > 1));
   const title = content?.title || article.title;
   const author = content?.author || article.author;
-  const published = content?.publishedAt || article.publishedAt;
+  // The article's own time is the settled one: a page dated again keeps its first publication.
+  const published = hasTime(article) ? article.publishedAt : content?.publishedAt || article.publishedAt;
   const dateKnown = article.precision !== 'unknown' || !!content?.publishedAt;
-  const dateText = !dateKnown ? 'Se verifică data…' : article.precision === 'day' && !content?.publishedAt ? cap(weekdayFmt.format(published)) : cap(longFmt.format(published));
-  const updatedNote = article.contentUpdatedAt ? `<div class="updated-note"><span class="updated-pill">ACTUALIZAT</span> Titlu anterior: „${esc(article.previousTitle ?? '')}” (actualizat la ${timeFmt.format(article.contentUpdatedAt)})</div>` : '';
+  const dateText = !dateKnown ? (loading ? 'Se verifică data…' : 'Ora publicării nu este afișată de sursă') : article.precision === 'day' && !content?.publishedAt ? cap(weekdayFmt.format(published)) : cap(longFmt.format(published));
+  const updatedNote = article.contentUpdatedAt ? `<div class="updated-note"><span class="updated-pill">ACTUALIZAT</span> ${esc(changeText(article))}</div>` : '';
   const lead = content?.leadImage || article.imageUrl;
   let media = '';
   if (content?.video) {
@@ -730,9 +760,11 @@ function renderReader() {
   }
   let body;
   if (loading) {
-    body = (article.summary ? `<p class="lead">${esc(article.summary)}</p>` : '') + '<div class="skeleton sk-line"></div>'.repeat(3) + '<div class="skeleton sk-line" style="width:70%"></div>';
+    body = (article.summary ? `<p class="lead" data-seg="l">${esc(article.summary)}</p>` : '') + '<div class="skeleton sk-line"></div>'.repeat(3) + '<div class="skeleton sk-line" style="width:70%"></div>';
   } else if (failed) {
-    body = (article.summary ? `<p class="lead">${esc(article.summary)}</p>` : '') +
+    const own = content.blocks?.[0]?.text;
+    const text = own ?? article.summary;
+    body = (text ? `<p class="lead" data-seg="${own ? 'b0' : 'l'}">${esc(text)}</p>` : '') +
       `<p class="notice">${content.error ? esc(content.error) : 'Acest articol are doar un rezumat.'}</p>`;
   } else {
     let first = true;
@@ -753,7 +785,7 @@ function renderReader() {
     <div><div class="t">${esc(a.title)}</div><div class="m">${esc(SOURCES[a.source]?.name)} · ${ago(a.publishedAt)}${a.author ? ` · ${esc(a.author)}` : ''}</div></div></button>`).join('')}</section>` : '';
   const minutes = content?.blocks ? Math.max(1, Math.round(content.blocks.reduce((n, b) => n + (b.text ? b.text.split(/\s+/).length : 0), 0) / 220)) : 0;
   $('#reader-body').innerHTML = `${media}<div class="reader-text"><h1 data-seg="t">${esc(title)}</h1>
-    <div class="byline">${author ? `<span class="author link" data-author="${esc(author)}" title="Toate articolele autorului">${esc(author)}</span><span>·</span>` : ''}<span>${esc(dateText)}</span>${minutes ? `<span>· ${minutes} min</span>` : ''}</div>${updatedNote}
+    <div class="byline">${author ? `<span class="author link" data-author="${esc(author)}" title="Toate articolele autorului">${esc(author)}</span><span>·</span>` : ''}<span title="${esc(timesTooltip(article))}">${esc(dateText)}</span>${outletEdit(article) ? `<span>· Actualizat ${esc(stamp(outletEdit(article)))}</span>` : ''}${minutes ? `<span>· ${minutes} min</span>` : ''}</div>${updatedNote}
     ${body}</div><div class="reader-links"><button class="btn" id="reader-open-inline">Deschide pe ${esc(SOURCES[article.source]?.name ?? 'site')} ↗</button></div>${cov}`;
 }
 
@@ -1052,6 +1084,13 @@ function bind() {
   });
 
   document.addEventListener('visibilitychange', () => { setIdle(); updateAutoRefresh(); });
+  $('#scroller').addEventListener('scroll', checkEditsSoon, { passive: true });
+  // Back on a network (maybe another one): ask the outlets that did not answer again.
+  window.addEventListener('online', () => {
+    if (!state.active || !(state.failed.size || state.latest?.failed.length)) return;
+    loadFeed(true);
+    if (state.latest) loadLatest();
+  });
 }
 
 function loadLatestIfStale() {
@@ -1096,6 +1135,7 @@ async function start() {
   state.power = power;
 
   listen('hydrated', (e) => applyHydrated(e.payload));
+  listen('site-imported', (e) => onSiteImported(e.payload));
   listen('scan-progress', (e) => onScanProgress(e.payload));
   listen('extend-progress', (e) => onExtendProgress(e.payload));
   listen('app-active', (e) => {

@@ -59,7 +59,7 @@ function hydrationTargets() {
 function hydrateVisible(reset = false) {
   if (!state.active || document.visibilityState !== 'visible') return;
   if (reset === true) resetHydration();
-  const fresh = hydrationTargets().filter((a) => !hydrateSent.has(a.id) && (!a.author || a.precision === 'unknown'));
+  const fresh = hydrationTargets().filter((a) => !hydrateSent.has(a.id) && (!a.author || !hasTime(a)));
   if (!fresh.length) return;
   fresh.forEach((a) => hydrateSent.add(a.id));
   let wanted = null;
@@ -92,10 +92,16 @@ function applyHydrated({ article, evicted }) {
     $$(`#page ${sel}`).forEach((el) => el.remove());
     return;
   }
+  const row = state.latest?.items.find((x) => x.id === id);
+  const before = row && `${row.publishedAt}|${isUndated(row)}`;
   patchLists(id, (a) => Object.assign(a, {
     author: article.author ?? a.author,
     publishedAt: article.publishedAt,
     precision: article.precision ?? a.precision,
+    outletUpdatedAt: article.outletUpdatedAt ?? a.outletUpdatedAt,
+    contentUpdatedAt: article.contentUpdatedAt ?? a.contentUpdatedAt,
+    previousTitle: article.previousTitle ?? a.previousTitle,
+    previousSummary: article.previousSummary ?? a.previousSummary,
     title: article.title || a.title,
     summary: article.summary || a.summary,
     imageUrl: article.imageUrl ?? a.imageUrl,
@@ -113,12 +119,52 @@ function applyHydrated({ article, evicted }) {
   }
   $$(`[data-when="${aid}"]`).forEach((el) => {
     if (el.classList.contains('wire-time')) {
-      el.innerHTML = a.precision === 'unknown' ? '<span class="verifying">…</span>' : timeFmt.format(a.publishedAt);
+      el.innerHTML = wireTime(a);
     } else {
       el.innerHTML = a.precision === 'unknown' ? '<span class="verifying">Se verifică data…</span>' : exactView() ? esc(exactWhen(a)) : a.precision === 'day' ? esc(monthShort.format(a.publishedAt)) : esc(ago(a.publishedAt));
     }
   });
+  $$(`[data-wire-meta="${aid}"]`).forEach((el) => { el.innerHTML = wireMeta(row ?? a); });
+  $$(`[data-updated="${aid}"]`).forEach((el) => { el.innerHTML = updatedPill(row ?? a); });
+  // A corrected time moves the row to its place.
+  if (row && before !== `${row.publishedAt}|${isUndated(row)}`) replaceLatestSoon();
   $$(`#page ${sel} .title, #page ${sel} .wire-title`).forEach((el) => { if (a.title && el.textContent !== a.title && !el.querySelector('mark')) el.textContent = a.title; });
+}
+
+function replaceLatestSoon() {
+  clearTimeout(replaceLatestSoon.timer);
+  replaceLatestSoon.timer = setTimeout(() => {
+    if (!state.latest) return;
+    sortWire(state.latest.items);
+    if (state.view === 'latest') renderLatest();
+  }, 400);
+}
+
+// ---------- Edits of the Latest rows on screen ----------
+
+const EDITS_ON_PAGE = new Set(['protv', 'observator', 'kanald']);
+
+/** These outlets print their edit time only on the article page; Rust reads each at most once in 15 minutes. */
+function checkEditsSoon() {
+  if (state.view !== 'latest') return;
+  clearTimeout(checkEditsSoon.timer);
+  checkEditsSoon.timer = setTimeout(() => {
+    if (state.view !== 'latest' || !state.active || document.visibilityState !== 'visible') return;
+    const articles = $$('#page .wire-item').filter((el) => {
+      const box = el.getBoundingClientRect();
+      return box.bottom > 0 && box.top < innerHeight;
+    }).map((el) => state.lookup.get(el.dataset.id)?.article)
+      .filter((a) => a && EDITS_ON_PAGE.has(a.source) && hasTime(a) && Date.now() - a.publishedAt < 86400000);
+    if (articles.length) invoke('check_edits', { articles }).catch(() => {});
+  }, 600);
+}
+
+// ---------- An outlet that asks for a check in a browser ----------
+
+function onSiteImported({ source, count }) {
+  toast(`${SOURCES[source]?.name ?? ''}: am preluat ${count} ${count === 1 ? 'știre' : count % 100 > 0 && count % 100 < 20 ? 'știri' : 'de știri'} din pagina deschisă.`);
+  loadFeed(false);
+  if (state.latest) loadLatest();
 }
 
 // Kept for the Reader (it learns the byline from the opened page).
@@ -266,7 +312,7 @@ async function runFind() {
   find.index = -1;
   if (!r || !q) { $('#find-count').textContent = ''; return; }
   let matches = [];
-  try { matches = await invoke('find_in_article', { url: r.article.url, query: q, exact: $('#find-exact').checked }); } catch { /* none */ }
+  try { matches = await invoke('find_in_article', { url: r.article.url, query: q, exact: $('#find-exact').checked, title: r.article.title, summary: r.article.summary }); } catch { /* none */ }
   if (state.reader !== r || $('#find-input').value !== q) return;
   find.matches = matches;
   // Wrap matches segment by segment; UTF-16 offsets from Rust equal JS string indices.
@@ -494,6 +540,7 @@ function bindViewControls() {
   document.addEventListener('click', async (e) => {
     const t = e.target.closest('button, [data-period], [data-edition-shift]');
     if (!t) return;
+    if (t.dataset.siteCheck) { invoke('open_site_check', { source: t.dataset.siteCheck }).catch((err) => toast(String(err))); return; }
     if (t.dataset.period) { state.briefing.period = t.dataset.period; state.briefing.data = null; render(); return; }
     if (t.dataset.editionShift) { setEdition(shiftDay(isoDate(Date.now()), -Number(t.dataset.editionShift))); return; }
     switch (t.id) {

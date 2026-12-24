@@ -111,7 +111,7 @@ pub fn is_gzip(data: &[u8]) -> bool {
 
 // ---------- Endpoints ----------
 
-const WP_FIELDS: &str = "date,date_gmt,link,title,excerpt,jetpack_featured_media_url,parsely,yoast_head_json";
+const WP_FIELDS: &str = "date,date_gmt,modified_gmt,link,title,excerpt,jetpack_featured_media_url,parsely,yoast_head_json";
 
 /// Padded by 3 hours on both sides (WordPress interprets bounds in site time); results are then
 /// filtered to the exact Bucharest day.

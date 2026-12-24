@@ -216,6 +216,30 @@ await check('Agerpres articles have their full text', async () => {
   return `words per article: ${got}`;
 }, { required: false });
 
+let outletPage = null;
+await check('Outlet window opens and cannot call the app', async () => {
+  await page.evaluate(() => { window.imported = null; window.__TAURI__.event.listen('site-imported', (e) => { window.imported = e.payload; }); });
+  await invoke('open_site_check', { source: 'agerpres' });
+  for (let i = 0; i < 60 && !outletPage; i++) {
+    outletPage = browser.contexts().flatMap((c) => c.pages()).find((p) => p.url().includes('agerpres.ro'));
+    if (!outletPage) await sleep(250);
+  }
+  need(outletPage, 'no Agerpres window');
+  const answer = await outletPage.evaluate(async () => {
+    try { return `answered: ${JSON.stringify(await window.__TAURI_INTERNALS__.invoke('get_setting', { key: 'latestSeen' }))}`; } catch (e) { return `refused: ${e}`; }
+  });
+  need(answer.startsWith('refused'), answer);
+  return answer;
+});
+
+await check('Headlines are read from the opened homepage', async () => {
+  const seen = await page.waitForFunction(() => window.imported, null, { timeout: 30000 }).then((h) => h.jsonValue());
+  await outletPage.screenshot({ path: join(out, 'fereastra-agerpres.png') }).catch(() => {});
+  need(seen.count > 5, `only ${seen.count}`);
+  return `${seen.count} stories`;
+}, { required: false });
+await outletPage?.close().catch(() => {});
+
 await check('Own site is added from its address', async () => {
   const tried = [];
   // Romanian sites may refuse machines abroad; the last one answers anywhere.

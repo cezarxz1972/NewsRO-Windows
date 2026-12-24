@@ -5,6 +5,7 @@ use std::sync::LazyLock;
 
 use ego_tree::NodeId;
 use scraper::{ElementRef, Html, Node, Selector};
+use regex::Regex;
 use serde_json::Value;
 
 use crate::author::best_author;
@@ -210,7 +211,12 @@ pub fn detect_video(doc: &Html, base: &str, ld: &[Value]) -> Option<ArticleVideo
         }
     }
     let wrapper = sel(".ivmWrapper[data-guid]")?;
-    let guid = doc.select(&wrapper).next()?.value().attr("data-guid")?;
+    // Observator shows "Videoclipul zilei" on every page in the same markup: never the story's video.
+    let of_the_day = |e: &ElementRef| {
+        e.value().attr("id") == Some("videoofday-vid")
+            || std::iter::once(*e).chain(e.ancestors().filter_map(ElementRef::wrap)).any(|n| n.value().classes().any(|c| c == "videoofday"))
+    };
+    let guid = doc.select(&wrapper).find(|e| !of_the_day(e))?.value().attr("data-guid")?;
     observator::embed_page_url(guid).map(|url| ArticleVideo { kind: VideoKind::Embed, url, embed_url: None, poster_url: None, title: None })
 }
 
@@ -219,6 +225,7 @@ struct Structured {
     headline: Option<String>,
     body: Option<String>,
     date: Option<String>,
+    modified: Option<String>,
     author: Option<String>,
     image: Option<String>,
 }
@@ -244,6 +251,7 @@ fn structured(ld: &[Value]) -> Structured {
         s.headline = s.headline.or_else(|| str_of("headline"));
         s.body = s.body.or_else(|| str_of("articleBody"));
         s.date = s.date.or_else(|| str_of("datePublished"));
+        s.modified = s.modified.or_else(|| str_of("dateModified"));
         s.author = s.author.or_else(|| a.get("author").and_then(name_from));
         s.image = s.image.or_else(|| a.get("image").and_then(url_from));
         if s.body.is_some() {
@@ -435,24 +443,51 @@ pub fn find_author(doc: &Html, structured_author: Option<&str>, source: Option<S
 pub struct PageMeta {
     pub author: Option<String>,
     pub published: Option<(i64, crate::model::Precision)>,
+    /// When the outlet says it last edited the story.
+    pub modified: Option<i64>,
     pub title: Option<String>,
     pub summary: Option<String>,
     pub image: Option<String>,
 }
 
+/// "Data: 24-12-2026 14:32", "Date: …", "Dátum: …": the only place Agerpres prints the hour.
+fn printed_label(html: &str) -> Option<(i64, crate::model::Precision)> {
+    static LABEL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r">\s*(?:Data|Date|Dátum):\s*(\d[\d\-. :]{9,18}\d)\s*<").unwrap());
+    parse_romanian_date(&LABEL.captures(html)?[1])
+}
+
+/// Digi24's /video/ pages print their time only as the clip's `uploadDate`.
+fn upload_date(ld: &[Value]) -> Option<(i64, crate::model::Precision)> {
+    let mut objects = Vec::new();
+    ld.iter().for_each(|v| video_objects(v, &mut objects));
+    objects.iter().find_map(|o| o.get("uploadDate").and_then(Value::as_str).and_then(parse_romanian_date))
+}
+
 pub fn extract_page_meta(html: &str, url: &str) -> PageMeta {
     let doc = Html::parse_document(html);
-    let sd = structured(&json_ld(&doc));
+    let ld = json_ld(&doc);
+    let sd = structured(&ld);
     let author = find_author(&doc, sd.author.as_deref(), Source::of_url(url));
     let time_tag = || sel("time[datetime]").and_then(|s| doc.select(&s).next().and_then(|t| t.value().attr("datetime").map(str::to_string)));
-    let published = [sd.date.clone(), meta(&doc, "article:published_time"), meta(&doc, "og:article:published_time"), meta(&doc, "datePublished"), time_tag()]
+    let published = [sd.date.clone(), meta(&doc, "article:published_time"), meta(&doc, "og:article:published_time"), meta(&doc, "datePublished")]
         .into_iter()
         .flatten()
-        .find_map(|d| parse_romanian_date(&d));
+        .find_map(|d| parse_romanian_date(&d))
+        .or_else(|| printed_label(html))
+        .or_else(|| upload_date(&ld))
+        // Last: on some pages the first <time> belongs to another story.
+        .or_else(|| time_tag().and_then(|d| parse_romanian_date(&d)));
+    let modified = [meta(&doc, "article:modified_time"), meta(&doc, "og:updated_time"), sd.modified.clone()]
+        .into_iter()
+        .flatten()
+        .filter_map(|d| parse_romanian_date(&d))
+        .filter(|d| d.1 > crate::model::Precision::Day)
+        .map(|d| d.0)
+        .next();
     let title = meta(&doc, "og:title").map(|t| clean_title(&t)).or(sd.headline.clone()).map(|t| decode_entities(&t).trim().to_string()).filter(|t| !t.is_empty());
     let summary = meta(&doc, "og:description").or_else(|| meta(&doc, "description")).map(|t| plain_text(&t)).filter(|t| !t.is_empty());
     let image = meta(&doc, "og:image").or(sd.image.clone()).and_then(|i| resolve(&i, url)).filter(|i| !crate::hygiene::is_promo_image(i));
-    PageMeta { author, published, title, summary, image }
+    PageMeta { author, published, modified, title, summary, image }
 }
 
 /// Lightweight author-only pass for background enrichment (no body extraction).

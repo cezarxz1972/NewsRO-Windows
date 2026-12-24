@@ -14,7 +14,7 @@ use std::sync::Mutex;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 use serde::Serialize;
 
-use crate::dates::now_ms;
+use crate::dates::{now_ms, CalendarDay};
 use crate::model::{Article, Category, Precision, Source};
 use crate::revisions::{is_meaningful_summary_change, is_meaningful_title_change};
 use crate::search::MatchMode;
@@ -40,7 +40,7 @@ pub const MAX_ARTICLES: i64 = 60_000;
 /// Unsaved article bodies: rolling cache of 7 days / 150 articles. Saved ones are permanent.
 pub const BODY_TTL_MS: i64 = 7 * 24 * 3600 * 1000;
 pub const BODY_MAX_UNSAVED: i64 = 150;
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 /// Per-article body text cap (characters) so one huge page never bloats the database.
 const BODY_MAX_CHARS: usize = 60_000;
 
@@ -70,6 +70,8 @@ impl Shelf {
 pub struct Hydrated {
     pub author: Option<String>,
     pub published: Option<(i64, Precision)>,
+    /// The outlet's own last edit time.
+    pub modified: Option<i64>,
     pub title: Option<String>,
     pub summary: Option<String>,
     pub image: Option<String>,
@@ -134,7 +136,7 @@ impl ParsedQuery {
 }
 
 pub(crate) const ARTICLE_COLUMNS: &str = "a.id, a.source, a.title, a.summary, a.url, a.image_url, a.published_at, a.category, a.is_noise, a.author, a.video, \
-     a.precision, a.previous_title, a.previous_summary, a.content_updated_at";
+     a.precision, a.previous_title, a.previous_summary, a.content_updated_at, a.outlet_updated_at";
 
 fn precision_to_i(p: Option<Precision>) -> Option<i64> {
     p.map(|p| p as i64)
@@ -234,6 +236,19 @@ impl Store {
                  CREATE TABLE IF NOT EXISTS sent_alerts (id TEXT PRIMARY KEY, sent_at INTEGER NOT NULL);",
             )?;
         }
+        if from < 4 {
+            tx.execute_batch("ALTER TABLE articles ADD COLUMN outlet_updated_at INTEGER;")?;
+            // Digi24's feed gives the time of the last edit, and it was stored as the publication
+            // time. Stories of the last week become unknown again, with that time kept as the edit,
+            // so the next refresh or their page gives the real one. Older ones stay as they are.
+            tx.execute(
+                "UPDATE articles SET outlet_updated_at = published_at, precision = 0
+                 WHERE source = 'digi24' AND published_at >= ?1 AND COALESCE(precision, 3) > 1",
+                params![now_ms() - 7 * 24 * 3_600_000],
+            )?;
+            // Their pages may be read again although the byline was already checked.
+            tx.execute("UPDATE enriched_authors SET checked_at = 0 WHERE id IN (SELECT id FROM articles WHERE source = 'digi24' AND precision = 0)", [])?;
+        }
         tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
         tx.commit()?;
         Ok(())
@@ -290,8 +305,8 @@ impl Store {
     /// Inserts or refreshes articles.
     ///
     /// * A known author is never replaced by a missing one.
-    /// * A date never gets less certain: an `Unknown`-precision timestamp does not overwrite a
-    ///   verified one, and a more precise one wins over a less precise one.
+    /// * A date never gets less certain, and an outlet dating a story again keeps its first time as
+    ///   the publication, the new one as the edit (see [`Article::settle_date`]).
     /// * A meaningful headline/summary change on the same canonical URL is recorded as
     ///   `previous_title` / `previous_summary` + `content_updated_at` (whitespace, quotes, entities
     ///   and sitemap slug titles are ignored). The incoming slice is updated in place so the UI
@@ -303,7 +318,7 @@ impl Store {
         for a in articles.iter_mut() {
             let existing = tx
                 .query_row(
-                    "SELECT rowid, title, summary, previous_title, previous_summary, content_updated_at, precision, published_at, author FROM articles WHERE id = ?1",
+                    "SELECT rowid, title, summary, previous_title, previous_summary, content_updated_at, precision, published_at, author, outlet_updated_at FROM articles WHERE id = ?1",
                     params![a.id],
                     |r| {
                         Ok((
@@ -316,6 +331,7 @@ impl Store {
                             r.get::<_, Option<i64>>(6)?,
                             r.get::<_, i64>(7)?,
                             r.get::<_, Option<String>>(8)?,
+                            r.get::<_, Option<i64>>(9)?,
                         ))
                     },
                 )
@@ -323,7 +339,7 @@ impl Store {
             let mut title = a.title.clone();
             let mut summary = a.summary.clone();
             let (mut prev_title, mut prev_summary, mut updated_at) = (a.previous_title.clone(), a.previous_summary.clone(), a.content_updated_at);
-            if let Some((_, old_title, old_summary, p_title, p_summary, p_at, old_prec, old_published, old_author)) = &existing {
+            if let Some((_, old_title, old_summary, p_title, p_summary, p_at, old_prec, old_published, old_author, old_update)) = &existing {
                 prev_title = p_title.clone().or(prev_title);
                 prev_summary = p_summary.clone().or(prev_summary);
                 updated_at = p_at.or(updated_at);
@@ -345,15 +361,7 @@ impl Store {
                 if a.summary.is_empty() {
                     summary = old_summary.clone();
                 }
-                // Dates never get less certain.
-                let old_p = precision_from_i(*old_prec).unwrap_or(Precision::Second);
-                let new_p = a.precision.unwrap_or(Precision::Second);
-                if new_p < old_p {
-                    a.published_at = *old_published;
-                    a.precision = precision_from_i(*old_prec);
-                } else if new_p == old_p {
-                    a.published_at = a.published_at.min(*old_published);
-                }
+                a.settle_date(*old_published, precision_from_i(*old_prec), *old_update);
                 if a.author.is_none() {
                     a.author = old_author.clone();
                 }
@@ -365,15 +373,15 @@ impl Store {
             a.summary = summary.clone();
             tx.execute(
                 "INSERT INTO articles (id, source, title, summary, url, image_url, published_at, category, is_noise, author, video, precision,
-                    previous_title, previous_summary, content_updated_at)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
+                    previous_title, previous_summary, content_updated_at, outlet_updated_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)
                  ON CONFLICT(id) DO UPDATE SET title=excluded.title, summary=excluded.summary,
                     image_url=COALESCE(excluded.image_url, articles.image_url),
                     author=COALESCE(excluded.author, articles.author),
                     published_at=excluded.published_at, precision=excluded.precision,
                     category=excluded.category, is_noise=excluded.is_noise,
                     previous_title=excluded.previous_title, previous_summary=excluded.previous_summary,
-                    content_updated_at=excluded.content_updated_at",
+                    content_updated_at=excluded.content_updated_at, outlet_updated_at=excluded.outlet_updated_at",
                 params![
                     a.id,
                     a.source.id(),
@@ -389,7 +397,8 @@ impl Store {
                     precision_to_i(a.precision),
                     prev_title,
                     prev_summary,
-                    updated_at
+                    updated_at,
+                    a.outlet_updated_at
                 ],
             )?;
             let rowid: i64 = tx.query_row("SELECT rowid FROM articles WHERE id = ?1", params![a.id], |r| r.get(0))?;
@@ -439,6 +448,7 @@ impl Store {
             previous_title: row.get(12)?,
             previous_summary: row.get(13)?,
             content_updated_at: row.get(14)?,
+            outlet_updated_at: row.get(15)?,
         })
     }
 
@@ -447,21 +457,19 @@ impl Store {
         Ok(conn.query_row(&format!("SELECT {ARTICLE_COLUMNS} FROM articles a WHERE a.id = ?1"), params![id], Self::row_to_article).optional()?)
     }
 
-    /// Fills revision info and verified dates for freshly parsed articles from the archive.
+    /// Fills authors, revision info and settled dates from the archive, writing nothing.
     pub fn apply_known(&self, articles: &mut [Article]) -> Result<()> {
         let conn = self.conn();
-        let mut stmt = conn.prepare_cached("SELECT author, previous_title, previous_summary, content_updated_at FROM articles WHERE id = ?1")?;
+        let mut stmt = conn.prepare_cached(&format!("SELECT {ARTICLE_COLUMNS} FROM articles a WHERE a.id = ?1"))?;
         for a in articles.iter_mut() {
-            if let Some((author, pt, ps, cu)) = stmt
-                .query_row(params![a.id], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, Option<i64>>(3)?)))
-                .optional()?
-            {
+            if let Some(known) = stmt.query_row(params![a.id], Self::row_to_article).optional()? {
+                a.settle_date(known.published_at, known.precision, known.outlet_updated_at);
                 if a.author.is_none() {
-                    a.author = author;
+                    a.author = known.author;
                 }
-                a.previous_title = a.previous_title.take().or(pt);
-                a.previous_summary = a.previous_summary.take().or(ps);
-                a.content_updated_at = a.content_updated_at.or(cu);
+                a.previous_title = a.previous_title.take().or(known.previous_title);
+                a.previous_summary = a.previous_summary.take().or(known.previous_summary);
+                a.content_updated_at = a.content_updated_at.or(known.content_updated_at);
             }
         }
         Ok(())
@@ -593,13 +601,21 @@ impl Store {
             } else {
                 tx.execute("UPDATE articles SET author_checked_at = ?2 WHERE id = ?1", params![id, now])?;
             }
+            // A page's own date verifies an unknown one; a known date only takes the page's time on
+            // the same day or an earlier one (an "updated" stamp never moves a story to a later day).
+            let known = tx.query_row(&format!("SELECT {ARTICLE_COLUMNS} FROM articles a WHERE a.id = ?1"), params![id], Self::row_to_article)?;
+            let mut dated = known.clone();
             if let Some((ms, precision)) = page.published {
-                // Verified dates beat unknown / less precise ones; same-or-better precision refines.
-                tx.execute(
-                    "UPDATE articles SET published_at = ?2, precision = ?3 WHERE id = ?1 AND COALESCE(precision, 3) <= ?3",
-                    params![id, ms, precision as i64],
-                )?;
+                if !known.has_verified_date() || CalendarDay::containing(ms) <= CalendarDay::containing(known.published_at) {
+                    (dated.published_at, dated.precision) = (ms, Some(precision));
+                    dated.settle_date(known.published_at, known.precision, known.outlet_updated_at);
+                }
             }
+            dated.add_outlet_update(page.modified.filter(|m| *m <= now + 60_000));
+            tx.execute(
+                "UPDATE articles SET published_at = ?2, precision = ?3, outlet_updated_at = ?4 WHERE id = ?1",
+                params![id, dated.published_at, precision_to_i(dated.precision), dated.outlet_updated_at],
+            )?;
             if let Some(real) = page.title.as_deref().filter(|t| t.chars().count() > 8) {
                 if title == title_from_slug(&url) {
                     tx.execute("UPDATE articles SET title = ?2 WHERE id = ?1", params![id, real])?;
@@ -630,31 +646,37 @@ impl Store {
         Ok(())
     }
 
-    /// Ids of `articles` that still need hydration: no author checked yet, or no verified date.
+    /// Ids of `articles` whose page is worth reading: no author checked yet, or no exact date. A
+    /// page is read once for its byline and, when its date is still open, at most once an hour.
     pub fn needs_hydration(&self, articles: &[Article]) -> Vec<String> {
+        const RETRY_MS: i64 = 3_600_000;
         let conn = self.conn();
-        let mut stmt = match conn.prepare_cached("SELECT 1 FROM enriched_authors WHERE id = ?1") {
+        let mut stmt = match conn.prepare_cached("SELECT checked_at FROM enriched_authors WHERE id = ?1") {
             Ok(s) => s,
             Err(_) => return Vec::new(),
         };
+        let now = now_ms();
         articles
             .iter()
             .filter(|a| {
-                let author_unchecked = a.author.is_none();
-                // Fetched at most once per URL: a checked row (even with no author) is a negative cache.
-                let unchecked = stmt.query_row(params![a.id], |_| Ok(())).optional().ok().flatten().is_none();
-                unchecked && (author_unchecked || !a.has_verified_date() || a.precision == Some(Precision::Day))
+                let checked = stmt.query_row(params![a.id], |r| r.get::<_, i64>(0)).optional().ok().flatten();
+                match (checked, a.precision.unwrap_or(Precision::Second)) {
+                    (None, p) => a.author.is_none() || p <= Precision::Day,
+                    (Some(at), p) if p <= Precision::Day => now - at >= RETRY_MS,
+                    _ => false,
+                }
             })
             .map(|a| a.id.clone())
             .collect()
     }
 
     /// Articles in the archive still waiting for a byline check (background sweep), newest first.
-    pub fn unchecked_articles(&self, limit: usize) -> Result<Vec<Article>> {
+    pub fn unchecked_articles(&self, limit: usize, skip: &[Source]) -> Result<Vec<Article>> {
+        let skipped = skip.iter().map(|s| format!("'{}'", s.id())).collect::<Vec<_>>().join(",");
         let conn = self.conn();
         let mut stmt = conn.prepare(&format!(
             "SELECT {ARTICLE_COLUMNS} FROM articles a WHERE a.author IS NULL AND a.author_checked_at IS NULL AND a.is_noise = 0
-             AND a.id NOT IN (SELECT id FROM enriched_authors) ORDER BY a.published_at DESC LIMIT ?1"
+             AND a.source NOT IN ({skipped}) AND a.id NOT IN (SELECT id FROM enriched_authors) ORDER BY a.published_at DESC LIMIT ?1"
         ))?;
         let rows = stmt.query_map(params![limit as i64], Self::row_to_article)?;
         Ok(rows.flatten().collect())
@@ -872,10 +894,15 @@ impl Store {
 
     /// Shelf entries with the time they were saved / read.
     pub fn list_with_time(&self, shelf: Shelf) -> Result<Vec<(Article, i64)>> {
-        let conn = self.conn();
-        let mut stmt = conn.prepare_cached("SELECT json, at FROM library WHERE shelf = ?1 ORDER BY at DESC")?;
-        let rows = stmt.query_map(params![shelf.key()], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
-        Ok(rows.flatten().filter_map(|(j, at)| serde_json::from_str(&j).ok().map(|a| (a, at))).collect())
+        let (mut articles, times): (Vec<Article>, Vec<i64>) = {
+            let conn = self.conn();
+            let mut stmt = conn.prepare_cached("SELECT json, at FROM library WHERE shelf = ?1 ORDER BY at DESC")?;
+            let rows = stmt.query_map(params![shelf.key()], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+            rows.flatten().filter_map(|(j, at)| serde_json::from_str::<Article>(&j).ok().map(|a| (a, at))).unzip()
+        };
+        // Times corrected and edits found since the story was saved.
+        self.apply_known(&mut articles)?;
+        Ok(articles.into_iter().zip(times).collect())
     }
 
     pub fn contains(&self, shelf: Shelf, id: &str) -> Result<bool> {
@@ -932,7 +959,7 @@ mod tests {
             precision: None,
             previous_title: None,
             previous_summary: None,
-            content_updated_at: None,
+            content_updated_at: None, outlet_updated_at: None,
         }
     }
 
@@ -1063,6 +1090,7 @@ mod tests {
             title: Some("Titlul real al știrii".into()),
             summary: Some("Rezumat real".into()),
             image: Some("https://x.ro/i.jpg".into()),
+            ..Default::default()
         };
         let row = store.record_page("b", &page, 9).unwrap().unwrap();
         assert_eq!((row.title.as_str(), row.published_at, row.image_url.as_deref()), ("Titlul real al știrii", 1234, Some("https://x.ro/i.jpg")));

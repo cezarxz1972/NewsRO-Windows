@@ -12,6 +12,7 @@ pub mod cleanup;
 pub mod custom;
 pub mod feed;
 pub mod finder;
+pub mod gate;
 pub mod folders;
 pub mod maintenance;
 pub mod author;

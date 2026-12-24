@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
+use std::net::{IpAddr, UdpSocket};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -14,15 +15,16 @@ use serde::Serialize;
 use tokio::sync::Semaphore;
 
 use crate::archive::{self, ArchiveStatus, SitemapEntry};
-use crate::dates::{feed_date_has_seconds, now_ms, parse_date_query, CalendarDay, DateQuery};
+use crate::dates::{now_ms, parse_date_query, CalendarDay, DateQuery};
 use crate::custom::{self, CustomSource};
 use crate::extract::{extract_article, extract_page_meta};
 use crate::feed::{feed_articles, parse_feed, Feed};
+use crate::gate::asks_for_crawl_delay;
 use crate::hygiene::{self, Wanted};
 use crate::images::{self, DiskCache, MemoryCache};
 use crate::model::{Article, ExtractedArticle, Precision, RankedStory, Source};
 use crate::net::Http;
-use crate::parse::{article_from_listing, article_spans, articles_from_items, homepage_articles, homepage_images, ordered_slugs, search_listing_items, wordpress_articles};
+use crate::parse::{article_from_listing, article_spans, articles_from_items, edit_stamped, homepage_articles, homepage_images, ordered_slugs, search_listing_items, wordpress_articles};
 use crate::ranking::{rank, RankingConfig};
 use crate::rss::parse_rss;
 use crate::search::{self, latest_endpoint, merge_results, merge_wire, search_endpoints, Format, MatchMode, Sort};
@@ -35,6 +37,8 @@ use crate::video::observator;
 pub struct FeedResult {
     pub generated_at: i64,
     pub failed: Vec<Source>,
+    /// Failed outlets whose site asks for a check only a person can pass in a browser.
+    pub needs_check: Vec<Source>,
     pub stories: Vec<RankedStory>,
 }
 
@@ -43,6 +47,7 @@ pub struct FeedResult {
 pub struct LatestResult {
     pub generated_at: i64,
     pub failed: Vec<Source>,
+    pub needs_check: Vec<Source>,
     pub items: Vec<Article>,
 }
 
@@ -140,7 +145,12 @@ pub struct Engine {
     sitemaps: tokio::sync::Mutex<SitemapCache>,
     observator_files: tokio::sync::Mutex<Vec<(u32, String)>>,
     observator_starts: Mutex<HashMap<String, i64>>,
-    articles: Mutex<Vec<(String, Arc<ExtractedArticle>)>>,
+    /// The last opened articles, the current one last.
+    articles: Mutex<Vec<(String, Instant, Arc<ExtractedArticle>)>>,
+    /// When each page was last read, for [`Engine::check_edits`].
+    last_read: Mutex<HashMap<String, i64>>,
+    /// The PC's address on the network it is on, to notice when it joins another one.
+    network: Mutex<Option<IpAddr>>,
     /// The ranked stories of the last feed load (the briefing for today is built from them).
     last_stories: Mutex<Vec<RankedStory>>,
     memory: MemoryCache,
@@ -150,6 +160,20 @@ pub struct Engine {
 async fn within<T>(budget: Duration, work: impl Future<Output = T>) -> Option<T> {
     tokio::time::timeout(budget, work).await.ok()
 }
+
+/// The address Windows would send from. Connecting a UDP socket only looks the route up: nothing
+/// is sent (192.0.2.1 is reserved for documentation).
+fn local_address() -> Option<IpAddr> {
+    let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("192.0.2.1:9").ok()?;
+    socket.local_addr().ok().map(|a| a.ip()).filter(|ip| !ip.is_unspecified())
+}
+
+/// An opened article is read again from the outlet after this long.
+const ARTICLE_FRESH: Duration = Duration::from_secs(10 * 60);
+/// How long a page's edit time is trusted, and how old a story may be to still be checked.
+const EDIT_CHECK_MS: i64 = 15 * 60_000;
+const EDIT_CHECK_AGE_MS: i64 = 24 * 3_600_000;
 
 impl Engine {
     pub fn new(store: Arc<Store>, cache_dir: Option<&Path>, config: EngineConfig) -> Engine {
@@ -169,14 +193,18 @@ impl Engine {
             observator_files: tokio::sync::Mutex::new(Vec::new()),
             observator_starts: Mutex::new(HashMap::new()),
             articles: Mutex::new(Vec::new()),
+            last_read: Mutex::new(HashMap::new()),
+            network: Mutex::new(local_address()),
             last_stories: Mutex::new(Vec::new()),
             memory: MemoryCache::new(images::MEMORY_BUDGET),
             disk: cache_dir.and_then(|d| DiskCache::new(d, images::DISK_BUDGET).ok()),
         }
     }
 
-    /// One bounded fetch: waits for one of the 4 permits, then applies the per-request timeout.
+    /// One bounded fetch: waits for its turn on polite sites and for one of the 4 permits, then
+    /// applies the per-request timeout.
     async fn net_text(&self, url: &str, force: bool) -> Option<String> {
+        self.http.wait_turn(url).await;
         let _permit = self.net.acquire().await.ok()?;
         within(self.budget, self.http.try_text(url, force)).await.flatten()
     }
@@ -184,6 +212,35 @@ impl Engine {
     async fn net_bytes(&self, url: &str, force: bool, headers: &[(&str, &str)], max: usize) -> Option<Vec<u8>> {
         let _permit = self.net.acquire().await.ok()?;
         within(self.budget * 2, self.http.get_bytes(url, force, headers, max)).await?.ok()
+    }
+
+    /// Outlets of `failed` that wait for the person to pass a check in a browser.
+    fn needing_check(&self, failed: &[Source]) -> Vec<Source> {
+        failed.iter().copied().filter(|s| self.http.gate().is_blocked(s.home())).collect()
+    }
+
+    /// Sites judge the connection: after joining another network every site may be asked again.
+    /// Returns whether that lifted a pause.
+    pub fn notice_network(&self) -> bool {
+        let Some(current) = local_address() else { return false };
+        let mut known = self.network.lock().unwrap_or_else(|e| e.into_inner());
+        let moved = known.is_some_and(|k| k != current);
+        *known = Some(current);
+        moved && self.http.gate().network_changed()
+    }
+
+    /// What the archive holds from outlets that did not answer, so their stories stay on screen.
+    fn saved_stories(&self, failed: &[Source], now: i64, hours: i64) -> Vec<Article> {
+        if failed.is_empty() {
+            return Vec::new();
+        }
+        self.store.between(now - hours * 3_600_000, now + 1, failed).unwrap_or_default()
+    }
+
+    /// The publication times of an outlet whose feed only gives the last edit.
+    async fn publication_times(&self, source: Source, force: bool) -> Option<HashMap<String, i64>> {
+        let xml = self.net_text(edit_stamped::sitemap(source)?, force).await.unwrap_or_default();
+        Some(edit_stamped::publication_times(&xml))
     }
 
     pub fn store(&self) -> &Arc<Store> {
@@ -201,7 +258,10 @@ impl Engine {
         self.paused.store(true, Ordering::SeqCst);
         self.generation.fetch_add(1, Ordering::SeqCst);
         self.memory.clear();
-        self.articles.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        // The article open in the Reader stays, so Ctrl+F still works in it afterwards.
+        let mut articles = self.articles.lock().unwrap_or_else(|e| e.into_inner());
+        let old = articles.len().saturating_sub(1);
+        articles.drain(..old);
     }
 
     pub fn resume(&self) {
@@ -252,6 +312,7 @@ impl Engine {
     }
 
     pub async fn load_feed(&self, force: bool) -> FeedResult {
+        self.notice_network();
         let now = now_ms();
         let per_source = join_all(Source::active().into_iter().map(|source| async move {
             if let Source::Custom(_) = source {
@@ -264,8 +325,12 @@ impl Engine {
                 }
             };
             let home = async { self.net_text(source.home(), force).await };
-            let (rss, home) = tokio::join!(rss, home);
-            (source, Self::build_source(source, rss.as_deref(), home.as_deref(), now))
+            let (rss, home, times) = tokio::join!(rss, home, self.publication_times(source, force));
+            let (mut list, slugs) = Self::build_source(source, rss.as_deref(), home.as_deref(), now);
+            if let Some(times) = times {
+                edit_stamped::corrected(&mut list, &times, now);
+            }
+            (source, (list, slugs))
         }))
         .await;
         let mut failed = Vec::new();
@@ -283,6 +348,8 @@ impl Engine {
         let _ = self.store.apply_authors(&mut articles);
         // Persists + detects "ACTUALIZAT" revisions + keeps verified dates; the slice is updated in place.
         let _ = self.store.upsert_articles_at(&mut articles, now);
+        articles.extend(self.saved_stories(&failed, now, 36));
+        let needs_check = self.needing_check(&failed);
         let mut stories = rank(&articles, &slugs, now, &RankingConfig::default());
         for st in &mut stories {
             st.lead.summary = truncate(&st.lead.summary, 320);
@@ -291,7 +358,7 @@ impl Engine {
             }
         }
         *self.last_stories.lock().unwrap_or_else(|e| e.into_inner()) = stories.clone();
-        FeedResult { generated_at: now, failed, stories }
+        FeedResult { generated_at: now, failed, needs_check, stories }
     }
 
     // ---------- Briefing ----------
@@ -345,30 +412,17 @@ impl Engine {
     // ---------- Latest ----------
 
     pub fn latest_from_rss(source: Source, xml: &str, now: i64) -> Vec<Article> {
-        let Ok(items) = parse_rss(xml) else { return Vec::new() };
-        let precision: HashMap<String, Precision> = items
-            .iter()
-            .map(|i| {
-                let link = if i.link.is_empty() { &i.guid } else { &i.link };
-                (canonical(link), if feed_date_has_seconds(&i.pub_date) { Precision::Second } else { Precision::Minute })
-            })
-            .collect();
-        articles_from_items(&items, source, now)
-            .into_iter()
-            .map(|mut a| {
-                a.precision = Some(*precision.get(&a.id).unwrap_or(&Precision::Minute));
-                a
-            })
-            .collect()
+        parse_rss(xml).map(|items| articles_from_items(&items, source, now)).unwrap_or_default()
     }
 
-    pub fn latest_from_listing(source: Source, text: &str, format: Format, now: i64) -> Vec<Article> {
+    /// `undated`: keep stories the page gives no date for (when the outlet's feed did not answer).
+    pub fn latest_from_listing(source: Source, text: &str, format: Format, undated: bool, now: i64) -> Vec<Article> {
         match format {
             Format::Json => wordpress_articles(text, source, now),
             Format::Html => crate::parse::listing_items(text, source)
                 .into_iter()
                 // Skip undated items and "dates" in the future (usually a date quoted in a headline).
-                .filter(|i| i.published.is_some_and(|p| p.0 <= now + 3_600_000))
+                .filter(|i| i.published.map_or(undated, |p| p.0 <= now + 3_600_000))
                 .map(|i| article_from_listing(&i, source, now))
                 .collect(),
         }
@@ -376,9 +430,10 @@ impl Engine {
 
     /// True force-refresh: RSS + "latest" listings of all outlets concurrently, no caches.
     pub async fn load_latest(&self) -> LatestResult {
+        self.notice_network();
         let now = now_ms();
         let results = join_all(Source::active().into_iter().map(|source| async move {
-            let Some(endpoint) = latest_endpoint(source) else { return (source, self.custom_articles(source, true, now).await) };
+            let Some(endpoint) = latest_endpoint(source) else { return (source, self.custom_articles(source, true, now).await, Vec::new()) };
             let rss = async {
                 match source.rss() {
                     Some(u) => self.net_text(u, true).await,
@@ -386,23 +441,48 @@ impl Engine {
                 }
             };
             let listing = async { self.net_text(&endpoint.url, true).await };
-            let (rss, listing) = tokio::join!(rss, listing);
-            let mut out = Vec::new();
-            if let Some(x) = rss {
-                out.extend(Self::latest_from_rss(source, &x, now));
+            let (rss, listing, times) = tokio::join!(rss, listing, self.publication_times(source, true));
+            let mut feed = rss.map(|x| Self::latest_from_rss(source, &x, now)).unwrap_or_default();
+            if let Some(times) = times {
+                edit_stamped::corrected(&mut feed, &times, now);
             }
-            if let Some(l) = listing {
-                out.extend(Self::latest_from_listing(source, &l, endpoint.format, now));
+            let page = listing.map(|l| Self::latest_from_listing(source, &l, endpoint.format, feed.is_empty(), now)).unwrap_or_default();
+            // A REST API gives the outlet's own times, exactly like a feed.
+            if endpoint.format == Format::Json {
+                feed.extend(page);
+                return (source, feed, Vec::new());
             }
-            (source, out)
+            (source, feed, page)
         }))
         .await;
-        let failed = results.iter().filter(|r| r.1.is_empty()).map(|r| r.0).collect();
-        let mut items = merge_wire(results.into_iter().flat_map(|r| r.1).collect(), now);
-        items.truncate(250);
+        let failed: Vec<Source> = results.iter().filter(|r| r.1.is_empty() && r.2.is_empty()).map(|r| r.0).collect();
+        let (mut feeds, mut pages) = (Vec::new(), Vec::new());
+        for (_, feed, page) in results {
+            feeds.extend(feed);
+            pages.extend(page);
+        }
+        feeds.extend(self.saved_stories(&failed, now, 24));
+        let mut items = merge_wire(feeds, pages, now);
         let _ = self.store.apply_authors(&mut items);
         let _ = self.store.upsert_articles_at(&mut items, now);
-        LatestResult { generated_at: now, failed, items }
+        // The archive may know better times: every row takes its place again.
+        search::sort_wire(&mut items);
+        let dated = items.iter().take_while(|a| !search::is_undated(a)).count();
+        items.drain(dated.min(250)..dated);
+        items.truncate(280);
+        LatestResult { generated_at: now, needs_check: self.needing_check(&failed), failed, items }
+    }
+
+    /// Stories read from an outlet's homepage that the person opened (and passed the check on).
+    /// Returns how many; they reach the lists through the archive.
+    pub fn import_homepage(&self, source: Source, html: &str) -> usize {
+        let now = now_ms();
+        let mut found = homepage_articles(html, source, now);
+        let _ = self.store.apply_authors(&mut found);
+        match self.store.upsert_articles_at(&mut found, now) {
+            Ok(_) => found.len(),
+            Err(_) => 0,
+        }
     }
 
     // ---------- Search ----------
@@ -817,13 +897,28 @@ impl Engine {
         if !web || (Source::of_url(url).is_none() && self.store.get(&canonical(url)).ok().flatten().is_none()) {
             return Err("Adresă nepermisă.".into());
         }
-        if let Some(hit) = self.articles.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|a| a.0 == url) {
-            return Ok(OpenedArticle { content: hit.1.clone(), updated: None });
+        let hit = {
+            let mut open = self.articles.lock().unwrap_or_else(|e| e.into_inner());
+            open.iter().position(|a| a.0 == url).map(|i| {
+                let hit = open.remove(i);
+                open.push(hit.clone());
+                (hit.1, hit.2)
+            })
+        };
+        if let Some((_, content)) = hit.as_ref().filter(|h| h.0.elapsed() < ARTICLE_FRESH) {
+            return Ok(OpenedArticle { content: content.clone(), updated: None });
         }
-        let html = within(self.budget + Duration::from_secs(1), self.http.get_text(url, false))
+        self.http.wait_turn(url).await;
+        let answer = within(self.budget + Duration::from_secs(1), self.http.get_text(url, false))
             .await
-            .ok_or_else(|| "Articolul nu a putut fi încărcat (timp depășit).".to_string())?
-            .map_err(|e| format!("Articolul nu a putut fi încărcat: {e}"))?;
+            .ok_or_else(|| "Articolul nu a putut fi încărcat (timp depășit).".to_string())
+            .and_then(|r| r.map_err(|e| format!("Articolul nu a putut fi încărcat: {e}")));
+        let html = match (answer, hit) {
+            (Ok(html), _) => html,
+            // The outlet does not answer now: the copy read earlier is still good.
+            (Err(_), Some((_, content))) => return Ok(OpenedArticle { content, updated: None }),
+            (Err(e), None) => return Err(e),
+        };
         let (u, t, s) = (url.to_string(), fallback_title.to_string(), fallback_summary.to_string());
         let (extracted, meta) = tokio::task::spawn_blocking(move || (extract_article(&html, &u, &t, &s), extract_page_meta(&html, &u)))
             .await
@@ -831,7 +926,7 @@ impl Engine {
         let id = canonical(url);
         let author = extracted.author.clone().or(meta.author.clone());
         let published = meta.published.or_else(|| extracted.published_at.map(|p| (p, Precision::Minute)));
-        let page = crate::store::Hydrated { author, published, title: meta.title.clone(), summary: meta.summary.clone(), image: meta.image.clone() };
+        let page = crate::store::Hydrated { author, published, modified: meta.modified, title: meta.title.clone(), summary: meta.summary.clone(), image: meta.image.clone() };
         let updated = self.store.record_page(&id, &page, now_ms()).ok().flatten();
         if extracted.word_count() > 30 {
             let text = extracted.blocks.iter().filter_map(|b| b.text()).collect::<Vec<_>>().join("\n");
@@ -839,7 +934,8 @@ impl Engine {
         }
         let content = Arc::new(extracted);
         let mut cache = self.articles.lock().unwrap_or_else(|e| e.into_inner());
-        cache.push((url.to_string(), content.clone()));
+        cache.retain(|a| a.0 != url);
+        cache.push((url.to_string(), Instant::now(), content.clone()));
         if cache.len() > 12 {
             cache.remove(0);
         }
@@ -848,12 +944,15 @@ impl Engine {
 
     /// The extracted article currently kept in memory (what `Ctrl+F` searches).
     pub fn cached_article(&self, url: &str) -> Option<Arc<ExtractedArticle>> {
-        self.articles.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|a| a.0 == url).map(|a| a.1.clone())
+        self.articles.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|a| a.0 == url).map(|a| a.2.clone())
     }
 
-    /// `Ctrl+F` in the Reader: headline + every readable block of the open article.
-    pub fn find_in_article(&self, url: &str, query: &str, exact: bool) -> Vec<crate::finder::Match> {
-        let Some(article) = self.cached_article(url) else { return Vec::new() };
+    /// `Ctrl+F` in the Reader: headline + every readable block of the open article. When only the
+    /// feed's headline and summary are on screen, those are searched.
+    pub fn find_in_article(&self, url: &str, query: &str, exact: bool, title: &str, summary: &str) -> Vec<crate::finder::Match> {
+        let Some(article) = self.cached_article(url) else {
+            return crate::finder::find(query, &crate::finder::segments(title, Some(summary), &[]), exact);
+        };
         crate::finder::find(query, &crate::finder::article_segments(&article, None), exact)
     }
 
@@ -884,11 +983,10 @@ impl Engine {
                 return Some(self.memory.insert(key, bytes));
             }
         }
-        let referer = Source::of_url(url).map(|s| format!("{}/", s.home())).unwrap_or_default();
-        let headers: Vec<(&str, &str)> = if referer.is_empty() { vec![] } else { vec![("Referer", referer.as_str())] };
+        let referer = Source::of_url(url).map(|s| format!("{}/", s.home()));
         let original = {
             let _permit = self.image_net.acquire().await.ok()?;
-            within(self.budget, self.http.get_bytes(url, false, &headers, images::MAX_SOURCE_BYTES)).await?.ok()?
+            within(self.budget, self.http.get_image(url, referer.as_deref(), images::MAX_SOURCE_BYTES)).await?.ok()?
         };
         let _permit = self.decode.acquire().await.ok()?;
         let small = tokio::task::spawn_blocking(move || images::downsample(&original, max_edge)).await.ok()?.ok()?;
@@ -914,6 +1012,7 @@ impl Engine {
     /// successful fetch with no byline is a negative cache entry (each URL fetched at most once).
     async fn hydrate_one(&self, a: &Article, with_text: bool) -> Option<(Article, Option<String>)> {
         let html = within(Duration::from_secs(6), self.http.get_text(&a.url, false)).await.and_then(Result::ok)?;
+        self.last_read.lock().unwrap_or_else(|e| e.into_inner()).insert(a.id.clone(), now_ms());
         let url = a.url.clone();
         let (meta, text) = tokio::task::spawn_blocking(move || {
             let meta = extract_page_meta(&html, &url);
@@ -926,7 +1025,7 @@ impl Engine {
         .await
         .ok()?;
         let author = meta.author.as_deref().and_then(crate::author::normalize_author);
-        let page = crate::store::Hydrated { author, published: meta.published, title: meta.title.clone(), summary: meta.summary.clone(), image: meta.image.clone() };
+        let page = crate::store::Hydrated { author, published: meta.published, modified: meta.modified, title: meta.title.clone(), summary: meta.summary.clone(), image: meta.image.clone() };
         let updated = self.store.record_page(&a.id, &page, now_ms()).ok().flatten();
         if let Some(t) = text.as_deref().filter(|t| t.split_whitespace().count() > 30) {
             let _ = self.store.store_body(&a.id, t, now_ms());
@@ -953,6 +1052,25 @@ impl Engine {
         self.priority_active.fetch_add(1, Ordering::SeqCst);
         let with_text = matches!(wanted, Some(Wanted::Topic(_)));
         let mut tasks = Vec::new();
+        // Sites that ask for a pause between pages are read one page at a time, beside the rest.
+        let (polite, todo): (Vec<Article>, Vec<Article>) = todo.into_iter().partition(|a| asks_for_crawl_delay(&a.url));
+        if !polite.is_empty() {
+            let (engine, on_update, wanted) = (self.clone(), on_update.clone(), wanted.clone());
+            tasks.push(tokio::spawn(async move {
+                for a in polite {
+                    if engine.hydration_cancelled(epoch, generation) || engine.http.gate().is_blocked(&a.url) {
+                        return;
+                    }
+                    engine.http.wait_turn(&a.url).await;
+                    let Some((article, text)) = engine.hydrate_one(&a, with_text).await else { continue };
+                    if engine.hydration_cancelled(epoch, generation) {
+                        return;
+                    }
+                    let evicted = wanted.as_ref().is_some_and(|w| !hygiene::is_relevant(&article, true, w, text.as_deref()));
+                    on_update(HydrationUpdate { article, evicted });
+                }
+            }));
+        }
         for a in todo {
             if self.hydration_cancelled(epoch, generation) {
                 break;
@@ -978,6 +1096,43 @@ impl Engine {
         self.priority_active.fetch_sub(1, Ordering::SeqCst);
     }
 
+    /// Latest rows on screen: when did the outlet last edit them? Read from the article page for the
+    /// outlets whose feed does not say, each page at most once in 15 minutes.
+    pub async fn check_edits<F>(self: Arc<Self>, articles: Vec<Article>, on_update: F)
+    where
+        F: Fn(HydrationUpdate),
+    {
+        let generation = self.generation();
+        for a in self.due_edit_checks(articles, now_ms()) {
+            let Ok(_permit) = self.hydrate_net.acquire().await else { return };
+            if self.hydration_cancelled(0, generation) {
+                return;
+            }
+            let Some((article, _)) = self.hydrate_one(&a, false).await else { continue };
+            if article != a {
+                on_update(HydrationUpdate { article, evicted: false });
+            }
+        }
+    }
+
+    /// The articles whose page may be read for an edit now; they count as read from here on.
+    fn due_edit_checks(&self, articles: Vec<Article>, now: i64) -> Vec<Article> {
+        let mut last = self.last_read.lock().unwrap_or_else(|e| e.into_inner());
+        last.retain(|_, at| now - *at < EDIT_CHECK_AGE_MS);
+        articles
+            .into_iter()
+            .filter(|a| {
+                let due = matches!(a.source, Source::Protv | Source::Observator | Source::Kanald)
+                    && now - a.published_at < EDIT_CHECK_AGE_MS
+                    && last.get(&a.id).is_none_or(|at| now - at >= EDIT_CHECK_MS);
+                if due {
+                    last.insert(a.id.clone(), now);
+                }
+                due
+            })
+            .collect()
+    }
+
     /// PRIORITY 2: background sweep over everything stored (all six outlets, every category, no
     /// 20–30 item blind spot) that still has no byline check. Yields to priority-1 work and stops
     /// immediately when the app is hidden, minimized or in Battery Saver (pause / generation bump).
@@ -988,7 +1143,8 @@ impl Engine {
         let generation = self.generation();
         let mut done = 0;
         while done < max {
-            let batch = self.store.unchecked_articles(24).unwrap_or_default();
+            let skip: Vec<Source> = Source::active().into_iter().filter(|s| asks_for_crawl_delay(s.home()) || self.http.gate().is_blocked(s.home())).collect();
+            let batch = self.store.unchecked_articles(24, &skip).unwrap_or_default();
             if batch.is_empty() {
                 break;
             }
@@ -1159,6 +1315,7 @@ mod tests {
     #[tokio::test]
     async fn reader_refuses_urls_no_source_listed() {
         let engine = Engine::new(Arc::new(Store::in_memory().unwrap()), None, EngineConfig::default());
+        assert_eq!(engine.find_in_article("https://x.ro/a", "buget", false, "Bugetul pe 2027", "Despre buget").len(), 2, "feed text only");
         assert_eq!(engine.article("https://example.com/a", "", "").await.err().as_deref(), Some("Adresă nepermisă."));
         assert_eq!(engine.article("file:///c:/a", "", "").await.err().as_deref(), Some("Adresă nepermisă."));
         assert!(engine.thumbnail("file:///c:/a.jpg", 640).await.is_none());

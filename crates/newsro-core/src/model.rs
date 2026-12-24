@@ -244,7 +244,13 @@ pub struct Article {
     /// When a meaningful edit of the headline or summary was detected locally.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_updated_at: Option<i64>,
+    /// When the outlet itself says it last edited the story (feed, REST API or article page).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outlet_updated_at: Option<i64>,
 }
+
+/// Outlets save a story several times while publishing it: only a later change is an edit.
+pub const EDIT_THRESHOLD_MS: i64 = 5 * 60_000;
 
 impl Article {
     /// A real publication date is known. Legacy rows (`precision == None`) count as verified.
@@ -252,9 +258,43 @@ impl Article {
         self.precision != Some(Precision::Unknown)
     }
 
-    /// The outlet edited the headline or summary after we first saw it.
+    /// The outlet's own edit time, when it is a real edit of a story whose publication time is known.
+    pub fn outlet_edit(&self) -> Option<i64> {
+        self.outlet_updated_at.filter(|u| self.has_verified_date() && *u - self.published_at >= EDIT_THRESHOLD_MS)
+    }
+
+    /// Last known revision: the outlet's edit time, else when NewsRO noticed the change.
+    pub fn last_revised_at(&self) -> Option<i64> {
+        self.outlet_edit().or(self.content_updated_at)
+    }
+
+    /// Records an edit time given by the outlet; the latest one is kept.
+    pub fn add_outlet_update(&mut self, at: Option<i64>) {
+        self.outlet_updated_at = self.outlet_updated_at.max(at);
+    }
+
+    /// Two copies of one story: the first time an outlet gave is the publication, a later one its
+    /// last edit. `old` is what was known before (`self` carries the fresh copy).
+    pub fn settle_date(&mut self, old_published: i64, old_precision: Option<Precision>, old_update: Option<i64>) {
+        self.add_outlet_update(old_update);
+        let old = old_precision.unwrap_or(Precision::Second);
+        let new = self.precision.unwrap_or(Precision::Second);
+        if new < old {
+            // A date never gets less certain.
+            self.published_at = old_published;
+            self.precision = old_precision;
+        } else if new == old {
+            // Under a minute apart it is the same time, printed with and without seconds.
+            if old > Precision::Day && self.published_at - old_published >= 60_000 {
+                self.add_outlet_update(Some(self.published_at));
+            }
+            self.published_at = self.published_at.min(old_published);
+        }
+    }
+
+    /// The outlet edited the story after publishing it.
     pub fn is_updated(&self) -> bool {
-        self.content_updated_at.is_some()
+        self.last_revised_at().is_some()
     }
 }
 

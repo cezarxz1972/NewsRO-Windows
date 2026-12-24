@@ -93,6 +93,23 @@ pub fn hydrate_visible(app: AppHandle, state: State<'_, AppState>, articles: Vec
     });
 }
 
+/// Latest rows on screen: their pages are asked when the outlet last edited them (at most once in
+/// 15 minutes each, never while hidden or on Battery Saver).
+#[tauri::command]
+pub fn check_edits(app: AppHandle, state: State<'_, AppState>, articles: Vec<Article>) {
+    let engine = state.engine.clone();
+    if engine.is_paused() || !power::status().allows_background() {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        engine
+            .check_edits(articles, move |u| {
+                let _ = app.emit("hydrated", u);
+            })
+            .await;
+    });
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DetectedDate {
@@ -171,8 +188,8 @@ pub async fn get_article(app: AppHandle, state: State<'_, AppState>, url: String
 }
 
 #[tauri::command]
-pub fn find_in_article(state: State<'_, AppState>, url: String, query: String, exact: Option<bool>) -> Vec<Match> {
-    state.engine.find_in_article(&url, &query, exact.unwrap_or(false))
+pub fn find_in_article(state: State<'_, AppState>, url: String, query: String, exact: Option<bool>, title: Option<String>, summary: Option<String>) -> Vec<Match> {
+    state.engine.find_in_article(&url, &query, exact.unwrap_or(false), title.as_deref().unwrap_or(""), summary.as_deref().unwrap_or(""))
 }
 
 /// Ids of "monden / advertorial" articles, for the "Fără advertoriale / monden" quick filter.

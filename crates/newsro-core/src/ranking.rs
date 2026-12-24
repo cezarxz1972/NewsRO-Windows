@@ -293,7 +293,7 @@ mod tests {
             author: None,
             video: false,
             precision: None,
-            previous_title: None, previous_summary: None, content_updated_at: None,
+            previous_title: None, previous_summary: None, content_updated_at: None, outlet_updated_at: None,
         }
     }
 

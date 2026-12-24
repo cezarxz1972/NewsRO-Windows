@@ -517,7 +517,7 @@ mod tests {
             precision: Some(crate::model::Precision::Minute),
             previous_title: None,
             previous_summary: None,
-            content_updated_at: None,
+            content_updated_at: None, outlet_updated_at: None,
         }
     }
 

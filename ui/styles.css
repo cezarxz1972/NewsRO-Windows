@@ -367,5 +367,6 @@ body.idle .live-dot { box-shadow: none; opacity: 0.5; }
 .sheet-actions { display: flex; justify-content: flex-end; gap: 8px; }
 .btn.danger { margin-right: auto; color: var(--accent); }
 .nav-item.active .mark.mono { background: #fff; }
-.meta .author:empty { display: none; }
+.meta .author:empty, .wire-meta .author:empty { display: none; }
+.notice .btn { color: var(--text); margin-left: 6px; }
 .card-flat.form .notice { margin: 0; padding: 0; }

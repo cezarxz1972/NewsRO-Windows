@@ -6,8 +6,9 @@ use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use serde::{Deserialize, Serialize};
 
 use crate::author::is_desk;
+use crate::dates::CalendarDay;
 use crate::model::{Article, Precision, Source};
-use crate::text::{fold, normalize};
+use crate::text::{fold, normalize, slug};
 
 // ---------- Latest wire ----------
 
@@ -23,7 +24,7 @@ pub struct Endpoint {
     pub format: Format,
 }
 
-const WP_FIELDS: &str = "date,date_gmt,link,title,excerpt,jetpack_featured_media_url,parsely,yoast_head_json";
+const WP_FIELDS: &str = "date,date_gmt,modified_gmt,link,title,excerpt,jetpack_featured_media_url,parsely,yoast_head_json";
 
 /// WordPress REST posts of any site (HotNews and the user's WordPress sites).
 pub fn wordpress_posts(home: &str, query: &str) -> Endpoint {
@@ -40,39 +41,74 @@ pub fn latest_endpoint(source: Source) -> Option<Endpoint> {
     })
 }
 
-/// Merges candidates by canonical URL (the most precise timestamp wins, a named author and an
-/// image fill in from the other copy), drops noise, sorts strictly newest-first to the second.
-pub fn merge_wire(candidates: Vec<Article>, now: i64) -> Vec<Article> {
-    let mut best: HashMap<String, Article> = HashMap::new();
-    for c in candidates {
-        let p = c.precision.unwrap_or(Precision::Minute);
-        match best.remove(&c.id) {
-            None => {
-                best.insert(c.id.clone(), c);
-            }
-            Some(e) => {
-                let ep = e.precision.unwrap_or(Precision::Minute);
-                let (mut winner, other) = if p > ep { (c, e) } else { (e, c) };
-                if winner.author.as_deref().is_none_or(is_desk) && other.author.is_some() {
-                    winner.author = other.author;
-                }
-                if winner.image_url.is_none() {
-                    winner.image_url = other.image_url;
-                }
-                best.insert(winner.id.clone(), winner);
-            }
+/// One story, one row: the canonical URL, except that a long, specific slug identifies it across
+/// section paths (Știrile ProTV lists `/stiri/actualitate/<slug>.html` in RSS and
+/// `/stiri/social/<slug>.html` on its page).
+fn dedupe_key(a: &Article) -> String {
+    let s = slug(&a.url);
+    if s.len() >= 24 && s.contains('-') {
+        format!("{}|{s}", a.source.id())
+    } else {
+        a.id.clone()
+    }
+}
+
+/// A row nobody gave any time for. It waits at the end until its page is read: placed by the
+/// moment it was found, a two-day-old story would open the list.
+pub fn is_undated(a: &Article) -> bool {
+    !a.has_verified_date() && a.outlet_updated_at.is_none()
+}
+
+/// Newest first by publication time; stories without any date last.
+pub fn sort_wire(items: &mut [Article]) {
+    items.sort_by(|a, b| is_undated(a).cmp(&is_undated(b)).then_with(|| b.published_at.cmp(&a.published_at)).then_with(|| a.id.cmp(&b.id)));
+}
+
+/// Merges the copies of every story from `feeds` and from outlets' `pages`, drops noise and sorts
+/// strictly newest-first to the second. The most trustworthy time wins (a feed's over a card's,
+/// then the more exact one); of two equally good ones the earlier is the publication and the later
+/// an edit. A named author and an image fill in from the other copy.
+pub fn merge_wire(feeds: Vec<Article>, pages: Vec<Article>, now: i64) -> Vec<Article> {
+    let trust = |a: &Article, from_page: bool| match a.precision.unwrap_or(Precision::Minute) {
+        p if p <= Precision::Day => -1,
+        p => p as i32 + if from_page { 0 } else { 10 },
+    };
+    let mut best: HashMap<String, (Article, i32)> = HashMap::new();
+    for (c, from_page) in feeds.into_iter().map(|a| (a, false)).chain(pages.into_iter().map(|a| (a, true))) {
+        let (key, ct) = (dedupe_key(&c), trust(&c, from_page));
+        let Some((e, et)) = best.remove(&key) else {
+            best.insert(key, (c, ct));
+            continue;
+        };
+        let takes_new = if ct == et { ct >= 0 && c.published_at < e.published_at } else { ct > et };
+        let ((mut winner, trust), (other, other_trust)) = if takes_new { ((c, ct), (e, et)) } else { ((e, et), (c, ct)) };
+        winner.add_outlet_update(other.outlet_updated_at);
+        if other_trust == trust && trust >= 0 {
+            winner.add_outlet_update(Some(other.published_at));
         }
+        if winner.author.as_deref().is_none_or(is_desk) && other.author.is_some() {
+            winner.author = other.author;
+        }
+        if winner.image_url.is_none() {
+            winner.image_url = other.image_url;
+        }
+        best.insert(key, (winner, trust));
     }
     let mut out: Vec<Article> = best
         .into_values()
+        .map(|(a, _)| a)
         .filter(|a| !a.is_noise)
         .map(|mut a| {
+            if a.precision == Some(Precision::Day) && a.published_at >= now {
+                // Only the day is known (stored as noon): it must not open the list in the morning.
+                a.published_at = CalendarDay::containing(now).start();
+            }
             a.published_at = a.published_at.min(now);
             a.precision.get_or_insert(Precision::Minute);
             a
         })
         .collect();
-    out.sort_by(|a, b| b.published_at.cmp(&a.published_at).then_with(|| a.id.cmp(&b.id)));
+    sort_wire(&mut out);
     out
 }
 
@@ -252,7 +288,7 @@ mod tests {
             author: author.map(str::to_string),
             video: false,
             precision,
-            previous_title: None, previous_summary: None, content_updated_at: None,
+            previous_title: None, previous_summary: None, content_updated_at: None, outlet_updated_at: None,
         }
     }
 
@@ -264,13 +300,13 @@ mod tests {
         let other = a("y", "Alta", None, 5_000, None);
         let mut ad = a("z", "Reclamă", None, 9_000, None);
         ad.is_noise = true;
-        let merged = merge_wire(vec![rss, listing, other, ad], 4_000);
+        let merged = merge_wire(vec![rss, other, ad], vec![listing], 4_000);
         assert_eq!(merged.len(), 2);
         assert_eq!(merged[0].id, "y");
         assert_eq!(merged[0].published_at, 4_000, "future clamped to now");
-        assert_eq!(merged[1].published_at, 1_042);
+        assert_eq!(merged[1].published_at, 1_000, "the feed's time beats a card's");
         assert_eq!(merged[1].author.as_deref(), Some("Ana Pop"));
-        assert_eq!(merged[1].precision, Some(Precision::Second));
+        assert_eq!(merged[1].precision, Some(Precision::Minute));
     }
 
     #[test]
