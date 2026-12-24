@@ -26,7 +26,7 @@ fn articles(source: Source) -> Vec<Article> {
         Source::Observator => "feed_obs.xml",
         Source::Kanald => "feed_kanald.xml",
         Source::Hotnews => "feed_hotnews.xml",
-        Source::Custom(_) => unreachable!(),
+        Source::Custom(_) | Source::Web(_) => unreachable!(),
         Source::Agerpres => return homepage_articles(&fixture("home_agerpres.html"), source, CAPTURE),
     };
     articles_from_items(&parse_rss(&fixture(file)).unwrap(), source, CAPTURE)
@@ -40,7 +40,7 @@ fn home(source: Source) -> String {
         Source::Agerpres => "home_agerpres.html",
         Source::Kanald => "home_kanald.html",
         Source::Hotnews => "home_hotnews.html",
-        Source::Custom(_) => unreachable!(),
+        Source::Custom(_) | Source::Web(_) => unreachable!(),
     })
 }
 

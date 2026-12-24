@@ -11,14 +11,17 @@ const scheme = (name) => (IS_WINDOWS ? `http://${name}.localhost/` : `${name}://
 /** Downsampled thumbnail served by Rust (never the multi-megabyte original). */
 const thumb = (url, w = 640) => (url ? `${scheme('thumb')}?u=${encodeURIComponent(url)}&w=${w}` : '');
 
-const SOURCES = {
+const SOURCES = new Proxy({
   digi24: { name: 'Digi24', logo: 'digi24.png', mark: 'digi24.png', square: true, h: 22, fit: 'bleed', color: '#2B3FC4' },
   protv: { name: 'Știrile ProTV', logo: 'protv.png', mark: 'protv.png', square: true, h: 22, fit: 'bleed', color: '#C8102E' },
   observator: { name: 'Observator', logo: 'observator.png', mark: 'observator-mark.png', markBg: '#E2231A', h: 13, plate: true, fit: 'pad', color: '#E2231A' },
   agerpres: { name: 'Agerpres', logo: 'agerpres.png', dark: 'agerpres-dark.png', mark: 'agerpres-mark.png', h: 19, fit: 'pad', color: '#1F3A8A' },
   kanald: { name: 'Kanal D', logo: 'kanald.png', mark: 'kanald.png', square: true, h: 22, plate: true, fit: 'bleed', color: '#5A5A5A' },
   hotnews: { name: 'HotNews', logo: 'hotnews.png', mark: 'hotnews-mark.png', h: 14, plate: true, fit: 'pad', color: '#2145AC' },
-};
+}, {
+  // A page opened by its link belongs to its own site: "web:nytimes.com".
+  get: (all, id) => all[id] ?? (typeof id === 'string' && id.startsWith('web:') ? { name: id.slice(4), custom: true } : undefined),
+});
 const SOURCE_IDS = Object.keys(SOURCES);
 
 const ICON = {
@@ -44,6 +47,7 @@ const state = {
   lastView: 'today',
   feed: null,
   failed: new Set(),
+  needsCheck: new Set(), // failed outlets whose site wants a check passed in a browser
   lookup: new Map(), // id → { article, story }
   latest: null,
   latestSeen: new Set(),
@@ -59,7 +63,8 @@ const state = {
   reader: null,
   read: new Set(),
   soft: new Set(),
-  filters: { hardNews: false, hideRead: false },
+  clickbait: new Set(),
+  filters: { hardNews: false, hideRead: false, clickbait: false },
   briefing: { period: null, day: null, data: null, loading: false },
   edition: { day: null, data: null, loading: false, error: null },
   storage: null,
@@ -96,6 +101,14 @@ function exactWhen(a) {
   const day = monthShort.format(a.publishedAt);
   return a.precision === 'day' ? day : `${day} · ${timeFmt.format(a.publishedAt)}`;
 }
+/** The outlet's hour of publication is known (not just the day, or nothing). */
+const hasTime = (a) => a.precision !== 'unknown' && a.precision !== 'day';
+/** "14:09" today, "23 dec., 14:09" earlier. */
+const stampDay = fmt({ day: 'numeric', month: 'short' });
+const stamp = (ms) => (isoDay(ms) === isoDay(Date.now()) ? timeFmt.format(ms) : `${stampDay.format(ms)}, ${timeFmt.format(ms)}`);
+/** When the outlet itself last edited the story (changes in the first five minutes are still publishing). */
+const outletEdit = (a) => (a.outletUpdatedAt && a.precision !== 'unknown' && a.outletUpdatedAt - a.publishedAt >= 300000 ? a.outletUpdatedAt : null);
+const timesTooltip = (a) => [hasTime(a) ? `Publicat: ${stamp(a.publishedAt)}` : '', outletEdit(a) ? `Actualizat de redacție: ${stamp(outletEdit(a))}` : ''].filter(Boolean).join(' · ');
 const exactView = () => state.view === 'search' || state.view === 'date';
 /** Never prints a fake "chiar acum": unverified dates say so, day-only dates stay dates. */
 function whenHtml(a) {
@@ -137,11 +150,21 @@ const authorSpan = (a, after = false) => {
   return after ? who + sep : sep + who;
 };
 /** ACTUALIZAT: the outlet edited the headline/summary on the same URL. */
-const updatedTooltip = (a) => `Titlu anterior: „${a.previousTitle ?? a.title}” (actualizat la ${timeFmt.format(a.contentUpdatedAt)})`;
-const updatedPill = (a) => (a.contentUpdatedAt ? `<span class="updated-pill" title="${esc(updatedTooltip(a))}">ACTUALIZAT</span>` : '');
+const changeText = (a) => `${a.previousTitle ? `Titlu anterior: „${a.previousTitle}”` : 'Rezumat modificat'} (actualizat la ${stamp(a.contentUpdatedAt)})`;
+const updatedTooltip = (a) => [timesTooltip(a), a.contentUpdatedAt ? changeText(a) : ''].filter(Boolean).join(' · ');
+const updatedPill = (a) => (a.contentUpdatedAt || outletEdit(a) ? `<span class="updated-pill" title="${esc(updatedTooltip(a))}">ACTUALIZAT</span>` : '');
 // Author first when known (cards), then the time, then coverage.
-const metaLine = (a, story) => `<div class="meta">${authorSpan(a, true)}${whenHtml(a)}${updatedPill(a)}${coverage(story)}</div>`;
+const metaLine = (a, story) => `<div class="meta">${authorSpan(a, true)}${whenHtml(a)}<span data-updated="${esc(a.id)}">${updatedPill(a)}</span>${coverage(story)}</div>`;
 const videoBadge = (a, label = true) => (a.video ? `<span class="video-badge">${PLAY}${label ? 'Video' : ''}</span>` : '');
+
+/** Second line of a Latest row: outlet, author, how long ago and the outlet's last edit. */
+const wireMeta = (a) => `${mark(a.source)}<span>${esc(SOURCES[a.source]?.name)}</span>${authorSpan(a)}
+  <span title="${esc(timesTooltip(a))}">· ${hasTime(a) ? `Publicat ${esc(ago(a.publishedAt))}` : '<span class="verifying">Se verifică ora publicării…</span>'}${outletEdit(a) ? ` · Actualizat ${esc(stamp(outletEdit(a)))}` : ''}</span>
+  ${a.video ? '<span>· ▶ Video</span>' : ''}${updatedPill(a)}${a.isNew ? '<span class="new-badge">NOU</span>' : ''}`;
+const wireTime = (a) => (hasTime(a) ? timeFmt.format(a.publishedAt) + (a.precision === 'second' ? `<small>:${secFmt.format(a.publishedAt).padStart(2, '0')}</small>` : '') : '<span class="verifying">…</span>');
+/** A story no outlet gave any time for waits at the end until its page is read. */
+const isUndated = (a) => a.precision === 'unknown' && !a.outletUpdatedAt;
+const sortWire = (items) => items.sort((a, b) => isUndated(a) - isUndated(b) || b.publishedAt - a.publishedAt || (a.id < b.id ? -1 : 1));
 
 function remember(a, story = null) {
   const known = state.lookup.get(a.id);
@@ -254,13 +277,15 @@ function render() {
   else if (v === 'briefing') renderBriefing();
   else if (v === 'date') renderEdition();
   else if (v === 'settings') renderSettings();
+  drawPicking();
   queueMicrotask(hydrateVisible);
 }
 
-const passes = (a) => !(state.filters.hardNews && state.soft.has(a.id)) && !(state.filters.hideRead && state.read.has(a.id));
+const passes = (a) => !(state.filters.hardNews && state.soft.has(a.id)) && !(state.filters.clickbait && state.clickbait.has(a.id)) && !(state.filters.hideRead && state.read.has(a.id));
 const visibleStories = () => (state.feed?.stories ?? []).filter((s) => !s.lead.isNoise && passes(s.lead));
 /** Quick filters above Astăzi, Latest, categories and sources (there is no video filter). */
 const filterBar = () => `<div class="pills quick"><button class="pill ${state.filters.hardNews ? 'active' : ''}" data-filter="hardNews">Fără advertoriale / monden</button>
+  <button class="pill ${state.filters.clickbait ? 'active' : ''}" data-filter="clickbait">Fără clickbait</button>
   <button class="pill ${state.filters.hideRead ? 'active' : ''}" data-filter="hideRead">Ascunde citite</button></div>`;
 const updatedNote = () => (state.feed ? `<p class="notice updated">Actualizat la ${clockFmt.format(state.feed.generatedAt)}</p>` : '');
 
@@ -270,10 +295,11 @@ function renderToday() {
   if (!state.feed) { page.innerHTML = skeleton(); return; }
   const stories = visibleStories();
   if (!stories.length) { page.innerHTML = '<div class="empty"><strong>Nu există știri</strong>Verifică conexiunea și apasă Ctrl+R.</div>'; return; }
+  if (editorial.topic) { page.innerHTML = trendsHtml() + topicHtml(); return; }
   const used = new Set();
   const top = stories.slice(0, 7);
   top.forEach((s) => used.add(s));
-  let html = filterBar() + `<h2 class="section-title accent">Cele mai importante</h2>`;
+  let html = trendsHtml() + filterBar() + `<h2 class="section-title accent">Cele mai importante</h2>`;
   html += `<div class="top-grid">${card(top[0].lead, top[0], true)}<div class="side">${top.slice(1, 3).map((s) => card(s.lead, s)).join('')}</div></div>`;
   if (top.length > 3) html += `<div class="grid" style="margin-top:16px">${top.slice(3, 7).map((s) => card(s.lead, s)).join('')}</div>`;
   for (const [cat, label] of Object.entries(CATEGORIES)) {
@@ -309,6 +335,10 @@ function renderCategory(cat) {
     <div style="height:16px"></div>${rows(list.slice(3).map((s) => row(s.lead, s)).join(''))}${updatedNote()}`;
 }
 
+/** The outlet wants a check that only a person can pass: they can open it and pass it there. */
+const checkNotice = (source) => `<p class="notice">${esc(SOURCES[source].name)} cere o verificare în browser, așa că NewsRO nu poate aduce știri și poze noi. Se afișează ce e salvat local.
+  <button class="btn" data-site-check="${esc(source)}">Deschide ${esc(SOURCES[source].name)}</button></p>`;
+
 function renderSource(source) {
   setTitle(SOURCES[source]?.name ?? source);
   $('#toolbar-actions').innerHTML = logo(source, 1.2);
@@ -318,7 +348,7 @@ function renderSource(source) {
     const a = [s.lead, ...s.related].find((x) => x.source === source && !x.isNoise);
     return a && passes(a) ? [{ a, s }] : [];
   }).sort((x, y) => y.a.publishedAt - x.a.publishedAt).slice(0, 80);
-  let html = filterBar() + (state.failed.has(source) ? `<p class="notice">${esc(SOURCES[source].name)} nu a putut fi actualizată acum; se afișează ultimele știri primite.</p>` : '');
+  let html = filterBar() + (state.needsCheck.has(source) ? checkNotice(source) : state.failed.has(source) ? `<p class="notice">${esc(SOURCES[source].name)} nu a putut fi actualizată acum; se afișează ultimele știri primite.</p>` : '');
   if (!list.length) { page.innerHTML = html + '<div class="empty"><strong>Nicio știre</strong>Sursa nu a răspuns.</div>'; return; }
   html += `<div class="grid" style="margin-top:8px">${list.slice(0, 6).map(({ a, s }) => card(a, s)).join('')}</div><div style="height:16px"></div>`;
   html += rows(list.slice(6).map(({ a, s }) => row(a, s)).join(''));
@@ -339,6 +369,7 @@ async function renderLibrary(shelf) {
   }
   if (shelf === 'history') $('#toolbar-actions').innerHTML = '<button class="btn" id="clear-history">Șterge istoricul</button>';
   page.innerHTML = `<div style="height:8px"></div>${rows(list.map((a) => row(a, state.lookup.get(a.id)?.story)).join(''))}`;
+  drawPicking();
 }
 
 // ---------- Feed ----------
@@ -352,12 +383,15 @@ async function loadFeed(force = false) {
     const feed = await invoke('get_feed', { force });
     state.feed = feed;
     state.failed = new Set(feed.failed);
+    state.needsCheck = new Set(feed.needsCheck);
     await refreshSoft(feed.stories.flatMap((s) => [s.lead, ...s.related]));
     renderSidebar();
     if (state.view.startsWith('folder:')) { if (folderView.items.length <= 60) loadFolder(state.view.slice(7)); }
     else if (!['latest', 'search', 'saved', 'history', 'settings'].includes(state.view)) render();
     refreshFoldersSoon();
-    if (feed.failed.length && feed.failed.length < SOURCE_IDS.length) toast(`Nu s-au putut actualiza: ${feed.failed.map((s) => SOURCES[s]?.name).join(', ')}`);
+    // An outlet waiting for a browser check says so in its own list.
+    const silent = feed.failed.filter((s) => !state.needsCheck.has(s));
+    if (silent.length && feed.failed.length < SOURCE_IDS.length) toast(`Nu s-au putut actualiza: ${silent.map((s) => SOURCES[s]?.name).join(', ')}`);
     if (feed.failed.length === SOURCE_IDS.length) toast('Fără conexiune la surse. Încearcă din nou cu Ctrl+R.');
   } catch (e) {
     toast(`Eroare: ${e}`);
@@ -379,7 +413,10 @@ async function loadLatest() {
   try {
     const data = await invoke('get_latest');
     const firstLoad = state.latestSeen.size === 0;
-    data.items.forEach((a) => { a.isNew = !firstLoad && !state.latestSeen.has(a.id); });
+    // A story brought back on the page after a day is not news.
+    data.items.forEach((a) => { a.isNew = !firstLoad && !state.latestSeen.has(a.id) && !isUndated(a) && Date.now() - a.publishedAt < 86400000; });
+    for (const s of SOURCE_IDS) if (!data.failed.includes(s)) state.needsCheck.delete(s);
+    (data.needsCheck ?? []).forEach((s) => state.needsCheck.add(s));
     state.latest = data;
     await refreshSoft(data.items);
     refreshFoldersSoon();
@@ -420,26 +457,74 @@ function renderLatest() {
   const items = data.items.filter((a) => (state.latestFilter === 'all' || a.source === state.latestFilter) && passes(a));
   let html = filterBar() + `<div class="pills"><button class="pill ${state.latestFilter === 'all' ? 'active' : ''}" data-lfilter="all">Toate sursele</button>${SOURCE_IDS.map((s) =>
     `<button class="pill ${state.latestFilter === s ? 'active' : ''}" data-lfilter="${s}">${mark(s)}${esc(SOURCES[s].name)}</button>`).join('')}</div>`;
+  if (state.needsCheck.has(state.latestFilter)) html += checkNotice(state.latestFilter);
   if (!items.length) { page.innerHTML = html + '<div class="empty"><strong>Nimic nou</strong>Apasă Ctrl+R pentru a verifica din nou.</div>'; return; }
   const today = isoDay(Date.now());
   let lastDay = today;
   html += '<div class="wire">';
   for (const a of items.slice(0, state.latestShown)) {
     remember(a);
-    const day = isoDay(a.publishedAt);
+    const day = isUndated(a) ? 'undated' : isoDay(a.publishedAt);
     if (day !== lastDay) {
-      html += `</div><div class="wire-day">${esc(cap(weekdayFmt.format(a.publishedAt)))}</div><div class="wire">`;
+      html += `</div><div class="wire-day">${esc(isUndated(a) ? 'Se verifică data' : cap(weekdayFmt.format(a.publishedAt)))}</div><div class="wire">`;
       lastDay = day;
     }
-    const seconds = a.precision === 'unknown' ? '' : a.precision === 'second' ? `<small>:${secFmt.format(a.publishedAt).padStart(2, '0')}</small>` : '';
     const pic = a.imageUrl ? `<div class="wire-thumb"><img src="${thumb(a.imageUrl, 240)}" alt="" loading="lazy" decoding="async"></div>` : '';
-    html += `<button class="wire-item ${pic ? '' : 'no-thumb'} ${state.read.has(a.id) ? 'read' : ''}" data-id="${esc(a.id)}"><div class="wire-time" data-when="${esc(a.id)}">${a.precision === 'unknown' ? '<span class="verifying">…</span>' : timeFmt.format(a.publishedAt) + seconds}</div>
-      <div><p class="wire-title">${esc(a.title)}</p><div class="wire-meta">${mark(a.source)}<span>${esc(SOURCES[a.source]?.name)}</span>${authorSpan(a)}
-      ${a.video ? '<span>· ▶ Video</span>' : ''}${updatedPill(a)}${a.isNew ? '<span class="new-badge">NOU</span>' : ''}</div></div>${pic}</button>`;
+    html += `<button class="wire-item ${pic ? '' : 'no-thumb'} ${state.read.has(a.id) ? 'read' : ''}" data-id="${esc(a.id)}"><div class="wire-time" data-when="${esc(a.id)}">${wireTime(a)}</div>
+      <div><p class="wire-title">${esc(a.title)}</p><div class="wire-meta" data-wire-meta="${esc(a.id)}">${wireMeta(a)}</div></div>${pic}</button>`;
   }
   html += '</div>';
   if (items.length > state.latestShown) html += `<button class="more-btn" id="latest-more">Mai multe (${items.length - state.latestShown})</button>`;
   page.innerHTML = html.replace('<div class="wire"></div>', '');
+  checkEditsSoon();
+}
+
+// ---------- Smooth scrolling ----------
+
+const scrollWork = { timer: null, waiting: [] };
+
+function scrolled() {
+  clearTimeout(scrollWork.timer);
+  scrollWork.timer = setTimeout(() => {
+    scrollWork.timer = null;
+    for (const work of scrollWork.waiting.splice(0)) work();
+  }, 200);
+}
+
+/** Bylines, dates and edits found in the background change the page only while it stands still. */
+function atRest(work) {
+  if (scrollWork.timer) scrollWork.waiting.push(work); else work();
+}
+
+/** Rows below the screen get their pictures on disk before they arrive (this decodes nothing in the page). */
+function watchPictures() {
+  let near = [];
+  let asked = '';
+  const watched = new WeakSet();
+  const ahead = new IntersectionObserver((entries) => {
+    const left = new Set(entries.filter((e) => !e.isIntersecting).map((e) => e.target));
+    near = near.filter((el) => el.isConnected && !left.has(el)).concat(entries.filter((e) => e.isIntersecting).map((e) => e.target));
+    const pictures = [];
+    for (const el of near) {
+      const img = el.querySelector('img[loading="lazy"]');
+      if (!img || img.complete) continue;
+      const q = new URL(img.src).searchParams;
+      if (q.get('u')) pictures.push([q.get('u'), Number(q.get('w'))]);
+    }
+    const next = JSON.stringify(pictures);
+    if (!pictures.length || next === asked) return;
+    asked = next;
+    invoke('prefetch_thumbnails', { pictures: pictures.slice(0, 40) }).catch(() => {});
+  }, { root: $('#scroller'), rootMargin: '0px 0px 1200px 0px' });
+  let planned = false;
+  new MutationObserver(() => {
+    if (planned) return;
+    planned = true;
+    requestAnimationFrame(() => {
+      planned = false;
+      for (const el of $$('#page [data-id]')) if (!watched.has(el)) { watched.add(el); ahead.observe(el); }
+    });
+  }).observe($('#page'), { childList: true, subtree: true });
 }
 
 // ---------- Auto-refresh (Latest only, off by default, never in the background) ----------
@@ -621,7 +706,9 @@ function renderSearch() {
   const local = sortList(search.local.filter((a) => inSources(a) && matches(a, q, search.mode)), q).slice(0, 40);
   const localIds = new Set(local.map((a) => a.id));
   const remote = sortList(search.remote.filter((a) => inSources(a) && !localIds.has(a.id) && (search.mode === 'all' || matches(a, q, search.mode))), q);
-  let html = chips;
+  let html = searchLayout() + chips;
+  dossierButton(q, '#search-dossier');
+  if (search.timeline) { page.innerHTML = searchLayout() + '<div id="timeline"></div>'; showSearchTimeline(); return; }
   if (local.length) html += `<div class="search-section"><span>Din știrile salvate local</span><span>${local.length}</span></div>${rows(local.map((a) => row(a, null, q)).join(''))}`;
   html += `<div class="search-section"><span>Din arhivele publicațiilor</span><span>${search.loading ? 'se caută…' : remote.length}</span></div>`;
   if (remote.length) html += rows(remote.map((a) => row(a, null, q)).join(''));
@@ -691,12 +778,12 @@ async function openArticle(id) {
     const opened = await invoke('get_article', { url: article.url, title: article.title, summary: article.summary });
     if (state.reader?.article.id !== article.id) return;
     const content = opened.content;
-    state.reader.content = content;
+    Object.assign(state.reader, { content, offline: opened.offline });
     if (opened.updated) Object.assign(article, opened.updated);
     if (content.author && !article.author) applyAuthor(article.id, content.author);
   } catch (e) {
     if (state.reader?.article.id !== article.id) return;
-    state.reader.content = { error: String(e) };
+    Object.assign(state.reader, { content: { error: String(e) }, wayback: { lost: true } });
   }
   renderReader();
 }
@@ -714,10 +801,11 @@ function renderReader() {
   const failed = content?.error || (content?.method === 'feedSummary' && !(content.blocks?.length > 1));
   const title = content?.title || article.title;
   const author = content?.author || article.author;
-  const published = content?.publishedAt || article.publishedAt;
+  // The article's own time is the settled one: a page dated again keeps its first publication.
+  const published = hasTime(article) ? article.publishedAt : content?.publishedAt || article.publishedAt;
   const dateKnown = article.precision !== 'unknown' || !!content?.publishedAt;
-  const dateText = !dateKnown ? 'Se verifică data…' : article.precision === 'day' && !content?.publishedAt ? cap(weekdayFmt.format(published)) : cap(longFmt.format(published));
-  const updatedNote = article.contentUpdatedAt ? `<div class="updated-note"><span class="updated-pill">ACTUALIZAT</span> Titlu anterior: „${esc(article.previousTitle ?? '')}” (actualizat la ${timeFmt.format(article.contentUpdatedAt)})</div>` : '';
+  const dateText = !dateKnown ? (loading ? 'Se verifică data…' : 'Ora publicării nu este afișată de sursă') : article.precision === 'day' && !content?.publishedAt ? cap(weekdayFmt.format(published)) : cap(longFmt.format(published));
+  const updatedNote = `<div class="updated-note" id="reader-updated" ${article.contentUpdatedAt ? '' : 'hidden'}>${article.contentUpdatedAt ? `<span class="updated-pill">ACTUALIZAT</span> ${esc(changeText(article))}` : ''}</div>`;
   const lead = content?.leadImage || article.imageUrl;
   let media = '';
   if (content?.video) {
@@ -730,9 +818,11 @@ function renderReader() {
   }
   let body;
   if (loading) {
-    body = (article.summary ? `<p class="lead">${esc(article.summary)}</p>` : '') + '<div class="skeleton sk-line"></div>'.repeat(3) + '<div class="skeleton sk-line" style="width:70%"></div>';
+    body = (article.summary ? `<p class="lead" data-seg="l">${esc(article.summary)}</p>` : '') + '<div class="skeleton sk-line"></div>'.repeat(3) + '<div class="skeleton sk-line" style="width:70%"></div>';
   } else if (failed) {
-    body = (article.summary ? `<p class="lead">${esc(article.summary)}</p>` : '') +
+    const own = content.blocks?.[0]?.text;
+    const text = own ?? article.summary;
+    body = (text ? `<p class="lead" data-seg="${own ? 'b0' : 'l'}">${esc(text)}</p>` : '') +
       `<p class="notice">${content.error ? esc(content.error) : 'Acest articol are doar un rezumat.'}</p>`;
   } else {
     let first = true;
@@ -747,14 +837,14 @@ function renderReader() {
       }
     }).join('');
   }
-  const others = story ? [story.lead, ...story.related].filter((a) => a.id !== article.id) : [];
-  others.forEach((a) => remember(a, story));
-  const cov = others.length ? `<section class="coverage-list"><h3>Acoperire: ${story.sourceCount} surse</h3>${others.map((a) => `<button class="coverage-item" data-id="${esc(a.id)}">${mark(a.source)}
-    <div><div class="t">${esc(a.title)}</div><div class="m">${esc(SOURCES[a.source]?.name)} · ${ago(a.publishedAt)}${a.author ? ` · ${esc(a.author)}` : ''}</div></div></button>`).join('')}</section>` : '';
+  const cov = story?.related.length ? '<section class="coverage-list" id="compare"></section>' : '';
   const minutes = content?.blocks ? Math.max(1, Math.round(content.blocks.reduce((n, b) => n + (b.text ? b.text.split(/\s+/).length : 0), 0) / 220)) : 0;
   $('#reader-body').innerHTML = `${media}<div class="reader-text"><h1 data-seg="t">${esc(title)}</h1>
-    <div class="byline">${author ? `<span class="author link" data-author="${esc(author)}" title="Toate articolele autorului">${esc(author)}</span><span>·</span>` : ''}<span>${esc(dateText)}</span>${minutes ? `<span>· ${minutes} min</span>` : ''}</div>${updatedNote}
-    ${body}</div><div class="reader-links"><button class="btn" id="reader-open-inline">Deschide pe ${esc(SOURCES[article.source]?.name ?? 'site')} ↗</button></div>${cov}`;
+    <div class="byline">${author ? `<span class="author link" data-author="${esc(author)}" title="Toate articolele autorului">${esc(author)}</span><span>·</span>` : ''}<span title="${esc(timesTooltip(article))}">${esc(dateText)}</span>${outletEdit(article) ? `<span>· Actualizat ${esc(stamp(outletEdit(article)))}</span>` : ''}${minutes ? `<span>· ${minutes} min</span>` : ''}</div>${copyBanner(r)}${updatedNote}
+    ${body}<div id="wayback">${waybackHtml()}</div></div><div class="reader-links"><button class="btn" id="reader-open-inline">Deschide pe ${esc(SOURCES[article.source]?.name ?? 'site')} ↗</button>
+    <button class="btn" id="reader-topic">Evoluția subiectului</button><button class="btn" id="reader-quotes" hidden></button></div>
+    <section class="coverage-list" id="reader-names"></section>${cov}`;
+  readerExtras();
 }
 
 async function playVideo() {
@@ -974,7 +1064,7 @@ function bind() {
       case 'play-btn': playVideo(); break;
       case 'video-clean': cleanWebMode(); break;
       case 'video-browser': case 'reader-open': case 'reader-open-inline':
-        if (state.reader) invoke('open_external', { url: state.reader.article.url }).catch((err) => toast(String(err)));
+        if (state.reader) invoke('open_external', { url: state.reader.archived?.url ?? state.reader.article.url }).catch((err) => toast(String(err)));
         break;
       case 'reader-find': openFind(); break;
       case 'reader-copy': openCopyMenu(); break;
@@ -1027,6 +1117,8 @@ function bind() {
   bindFind();
   bindViewControls();
   bindPersonal();
+  bindEditorial();
+  bindExtras();
 
   const input = $('#search-input');
   input.addEventListener('input', scheduleSearch);
@@ -1035,6 +1127,7 @@ function bind() {
   document.addEventListener('keydown', (e) => {
     const ctrl = e.ctrlKey || e.metaKey;
     if (e.key === 'F5' || (ctrl && e.key.toLowerCase() === 'r')) { e.preventDefault(); forceRefresh(); return; }
+    if (ctrl && e.shiftKey && e.key.toLowerCase() === 'o') { e.preventDefault(); if (!$('#sheet').open) openLinkSheet(); return; }
     if (ctrl && e.shiftKey && e.key.toLowerCase() === 'c' && state.reader) { e.preventDefault(); openCopyMenu(); return; }
     if (ctrl && e.key.toLowerCase() === 'f' && state.reader) { e.preventDefault(); openFind(); return; }
     if (ctrl && (e.key.toLowerCase() === 'k' || e.key.toLowerCase() === 'f')) { e.preventDefault(); input.focus(); input.select(); return; }
@@ -1045,6 +1138,7 @@ function bind() {
       if (!$('#menu').hidden) { hideMenu(); return; }
       if (!$('#find-bar').hidden) { closeFind(); return; }
       if (!$('#reader').hidden) closeReader();
+      else if (picking.on) $('#pick-done').click();
       else if (document.activeElement === input && input.value) { input.value = ''; runSearch(); }
       else if (state.view === 'search') { input.value = ''; runSearch(); }
     }
@@ -1052,6 +1146,13 @@ function bind() {
   });
 
   document.addEventListener('visibilitychange', () => { setIdle(); updateAutoRefresh(); });
+  $('#scroller').addEventListener('scroll', () => { scrolled(); checkEditsSoon(); }, { passive: true });
+  // Back on a network (maybe another one): ask the outlets that did not answer again.
+  window.addEventListener('online', () => {
+    if (!state.active || !(state.failed.size || state.latest?.failed.length)) return;
+    loadFeed(true);
+    if (state.latest) loadLatest();
+  });
 }
 
 function loadLatestIfStale() {
@@ -1095,7 +1196,9 @@ async function start() {
   state.savedCount = saved.length;
   state.power = power;
 
-  listen('hydrated', (e) => applyHydrated(e.payload));
+  listen('hydrated', (e) => atRest(() => applyHydrated(e.payload)));
+  watchPictures();
+  listen('site-imported', (e) => onSiteImported(e.payload));
   listen('scan-progress', (e) => onScanProgress(e.payload));
   listen('extend-progress', (e) => onExtendProgress(e.payload));
   listen('app-active', (e) => {

@@ -188,8 +188,9 @@ fn close_channel(c: &mut Channel, name: &str, parent: &str, value: String) {
 fn finish(e: Entry) -> RssItem {
     let mut item = e.item;
     if item.pub_date.is_empty() {
-        item.pub_date = if e.published.is_empty() { e.updated } else { e.published };
+        item.pub_date = if e.published.is_empty() { e.updated.clone() } else { e.published };
     }
+    item.updated = e.updated;
     item.category = primary_category(&e.categories).unwrap_or_default();
     if item.image_url.is_none() {
         item.image_url = first_editorial_image(&item.content_encoded).or_else(|| first_editorial_image(&item.description));

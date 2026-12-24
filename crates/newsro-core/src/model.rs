@@ -18,6 +18,8 @@ pub enum Source {
     /// A user-added site; the interned id keeps `Source` a small `Copy` value. Its name, feed and
     /// homepage live in the [`custom`] registry.
     Custom(&'static str),
+    /// Any other site, for a page opened by its link; the interned id is `web:` plus its domain.
+    Web(&'static str),
 }
 
 impl Serialize for Source {
@@ -52,13 +54,16 @@ impl Source {
             Source::Agerpres => "agerpres",
             Source::Kanald => "kanald",
             Source::Hotnews => "hotnews",
-            Source::Custom(id) => id,
+            Source::Custom(id) | Source::Web(id) => id,
         }
     }
 
     /// Any well-formed custom id is accepted, so rows of a removed site still load.
     pub fn from_id(id: &str) -> Option<Source> {
-        Source::ALL.into_iter().find(|s| s.id() == id).or_else(|| custom::is_custom_id(id).then(|| Source::Custom(custom::intern(id))))
+        let known = Source::ALL.into_iter().find(|s| s.id() == id);
+        known
+            .or_else(|| custom::is_custom_id(id).then(|| Source::Custom(custom::intern(id))))
+            .or_else(|| crate::external::is_web_id(id).then(|| Source::Web(custom::intern(id))))
     }
 
     /// What the feed, Latest, search and day archives read: the built-in outlets, then every
@@ -85,6 +90,7 @@ impl Source {
             Source::Kanald => "Kanal D",
             Source::Hotnews => "HotNews",
             Source::Custom(id) => custom::definition(id).map(|c| custom::intern(&c.name)).unwrap_or_else(|| custom::intern(&custom::fallback_name(id))),
+            Source::Web(id) => crate::external::domain_of(id),
         }
     }
 
@@ -98,6 +104,7 @@ impl Source {
             Source::Kanald => Some("https://www.kanald.ro/feed"),
             Source::Hotnews => Some("https://hotnews.ro/feed"),
             Source::Custom(id) => custom::definition(id).map(|c| custom::intern(&c.feed_url)),
+            Source::Web(_) => None,
         }
     }
 
@@ -110,6 +117,7 @@ impl Source {
             Source::Kanald => "https://www.kanald.ro",
             Source::Hotnews => "https://hotnews.ro",
             Source::Custom(id) => custom::definition(id).map(|c| custom::intern(c.site_url.trim_end_matches('/'))).unwrap_or("https://removed.invalid"),
+            Source::Web(id) => custom::intern(&format!("https://{}", crate::external::domain_of(id))),
         }
     }
 
@@ -121,7 +129,7 @@ impl Source {
             Source::Agerpres => "agerpres.ro",
             Source::Kanald => "kanald.ro",
             Source::Hotnews => "hotnews.ro",
-            Source::Custom(_) => self.home().split("://").nth(1).unwrap_or("").trim_start_matches("www."),
+            Source::Custom(_) | Source::Web(_) => self.home().split("://").nth(1).unwrap_or("").trim_start_matches("www."),
         }
     }
 
@@ -244,7 +252,13 @@ pub struct Article {
     /// When a meaningful edit of the headline or summary was detected locally.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_updated_at: Option<i64>,
+    /// When the outlet itself says it last edited the story (feed, REST API or article page).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outlet_updated_at: Option<i64>,
 }
+
+/// Outlets save a story several times while publishing it: only a later change is an edit.
+pub const EDIT_THRESHOLD_MS: i64 = 5 * 60_000;
 
 impl Article {
     /// A real publication date is known. Legacy rows (`precision == None`) count as verified.
@@ -252,9 +266,48 @@ impl Article {
         self.precision != Some(Precision::Unknown)
     }
 
-    /// The outlet edited the headline or summary after we first saw it.
+    /// The hour of publication is known, not only the day.
+    pub fn has_exact_time(&self) -> bool {
+        self.precision.is_none_or(|p| p > Precision::Day)
+    }
+
+    /// The outlet's own edit time, when it is a real edit of a story whose publication time is known.
+    pub fn outlet_edit(&self) -> Option<i64> {
+        self.outlet_updated_at.filter(|u| self.has_verified_date() && *u - self.published_at >= EDIT_THRESHOLD_MS)
+    }
+
+    /// Last known revision: the outlet's edit time, else when NewsRO noticed the change.
+    pub fn last_revised_at(&self) -> Option<i64> {
+        self.outlet_edit().or(self.content_updated_at)
+    }
+
+    /// Records an edit time given by the outlet; the latest one is kept.
+    pub fn add_outlet_update(&mut self, at: Option<i64>) {
+        self.outlet_updated_at = self.outlet_updated_at.max(at);
+    }
+
+    /// Two copies of one story: the first time an outlet gave is the publication, a later one its
+    /// last edit. `old` is what was known before (`self` carries the fresh copy).
+    pub fn settle_date(&mut self, old_published: i64, old_precision: Option<Precision>, old_update: Option<i64>) {
+        self.add_outlet_update(old_update);
+        let old = old_precision.unwrap_or(Precision::Second);
+        let new = self.precision.unwrap_or(Precision::Second);
+        if new < old {
+            // A date never gets less certain.
+            self.published_at = old_published;
+            self.precision = old_precision;
+        } else if new == old {
+            // Under a minute apart it is the same time, printed with and without seconds.
+            if old > Precision::Day && self.published_at - old_published >= 60_000 {
+                self.add_outlet_update(Some(self.published_at));
+            }
+            self.published_at = self.published_at.min(old_published);
+        }
+    }
+
+    /// The outlet edited the story after publishing it.
     pub fn is_updated(&self) -> bool {
-        self.content_updated_at.is_some()
+        self.last_revised_at().is_some()
     }
 }
 
@@ -358,3 +411,27 @@ impl ExtractedArticle {
         (self.word_count() / 220).max(1)
     }
 }
+/// An article for tests: its address comes from the headline.
+#[cfg(test)]
+pub(crate) fn sample(title: &str, source: Source, published_at: i64) -> Article {
+    let url = format!("https://{}.example/{}", source.id(), crate::text::fold(title).replace(' ', "-"));
+    Article {
+        id: url.clone(),
+        source,
+        title: title.into(),
+        summary: String::new(),
+        url,
+        image_url: None,
+        published_at,
+        category: Category::Actualitate,
+        is_noise: false,
+        author: None,
+        video: false,
+        precision: Some(Precision::Second),
+        previous_title: None,
+        previous_summary: None,
+        content_updated_at: None,
+        outlet_updated_at: None,
+    }
+}
+

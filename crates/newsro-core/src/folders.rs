@@ -144,12 +144,17 @@ impl Store {
             f.id = format!("{now}-{}", f.sort_order);
             f.created_at = now;
         }
+        Self::write_folder(&conn, &f)?;
+        Ok(f)
+    }
+
+    pub(crate) fn write_folder(conn: &rusqlite::Connection, f: &Folder) -> Result<()> {
         conn.execute(
             "INSERT INTO smart_folders (id, name, query, author, sources, categories, created_at, sort_order) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
              ON CONFLICT(id) DO UPDATE SET name=excluded.name, query=excluded.query, author=excluded.author, sources=excluded.sources, categories=excluded.categories",
             params![f.id, f.name, f.query, f.author, serde_json::to_string(&f.sources)?, serde_json::to_string(&f.categories)?, f.created_at, f.sort_order],
         )?;
-        Ok(f)
+        Ok(())
     }
 
     pub fn delete_folder(&self, id: &str) -> Result<()> {

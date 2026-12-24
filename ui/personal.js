@@ -231,6 +231,7 @@ function sheetStatus(text, isError = false) {
 /** `submit` / `remove` keep the sheet open by throwing the sentence to show. */
 function openSheet(html, action, submit, remove = null) {
   const sheet = $('#sheet');
+  sheet.classList.remove('wide');
   sheet.innerHTML = `<form>${html}<p class="notice" id="sheet-status" role="status"></p><div class="sheet-actions">${remove ? '<button type="button" class="btn danger" id="sheet-remove">Șterge dosarul</button>' : ''}
     <button type="button" class="btn" id="sheet-cancel">Renunță</button><button class="btn primary">${action}</button></div></form>`;
   const run = async (job) => {

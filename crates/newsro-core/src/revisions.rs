@@ -4,6 +4,11 @@
 
 use std::collections::HashSet;
 
+use rusqlite::{params, OptionalExtension};
+use serde::Serialize;
+
+use crate::diff::{self, Paragraph, Segment};
+use crate::store::{Result, Store};
 use crate::text::{normalize, plain_text};
 
 /// Comparison key: entities decoded, diacritics and case folded, then only letters and digits kept.
@@ -54,6 +59,57 @@ pub fn tooltip(previous_title: &str, updated_at: i64) -> String {
     format!("Titlu anterior: „{}” (actualizat la {})", previous_title, t.format("%H:%M"))
 }
 
+/// "ACTUALIZAT": what the newsroom changed after publishing, as far as this computer saw it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Changes {
+    pub title: Option<Vec<Segment>>,
+    pub summary: Option<Vec<Segment>>,
+    /// When the headline or the summary was seen changed.
+    pub headline_at: Option<i64>,
+    pub body: Option<BodyChanges>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BodyChanges {
+    pub at: i64,
+    /// "+2 paragrafe · 14 cuvinte modificate"; None when the current text is not kept any more.
+    pub summary: Option<String>,
+    /// The comparison, or only the earlier text.
+    pub paragraphs: Vec<Paragraph>,
+}
+
+impl Store {
+    /// None when no edit of this article was ever seen.
+    pub fn changes(&self, id: &str) -> Result<Option<Changes>> {
+        type Row = (String, String, Option<String>, Option<String>, Option<i64>, Option<String>, Option<String>, Option<i64>);
+        let row: Option<Row> = self
+            .conn()
+            .query_row(
+                "SELECT title, summary, previous_title, previous_summary, content_updated_at, body_text, previous_body, body_updated_at FROM articles WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
+            )
+            .optional()?;
+        let Some((title, summary, old_title, old_summary, headline_at, body, old_body, body_at)) = row else { return Ok(None) };
+        let compare = |old: Option<String>, new: &str| old.filter(|o| key(o) != key(new)).map(|o| diff::words(&plain_text(&o), &plain_text(new)));
+        let changes = Changes {
+            title: compare(old_title, &title),
+            summary: compare(old_summary, &summary),
+            headline_at,
+            body: old_body.zip(body_at).map(|(old, at)| match body {
+                Some(new) => {
+                    let d = diff::texts(&old, &new);
+                    BodyChanges { at, summary: Some(d.stats.summary()), paragraphs: d.paragraphs }
+                }
+                None => BodyChanges { at, summary: None, paragraphs: diff::texts(&old, &old).paragraphs },
+            }),
+        };
+        Ok((changes.title.is_some() || changes.summary.is_some() || changes.body.is_some()).then_some(changes))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -78,5 +134,24 @@ mod tests {
     fn tooltip_uses_bucharest_time() {
         let ms = crate::dates::bucharest_time(2026, 12, 15, 14, 5, 0).unwrap();
         assert_eq!(tooltip("Vechi", ms), "Titlu anterior: „Vechi” (actualizat la 14:05)");
+    }
+
+    #[test]
+    fn an_edited_text_is_kept_and_compared() {
+        use crate::model::{sample, Source};
+        let store = Store::in_memory().unwrap();
+        let mut a = sample("Explozie la Brașov, trei răniți", Source::Digi24, 1);
+        store.upsert_articles(std::slice::from_mut(&mut a)).unwrap();
+        store.store_body(&a.id, "Primul paragraf.\nSunt trei răniți.", 10).unwrap();
+        store.store_body(&a.id, "Primul  paragraf\nSunt trei răniți.", 20).unwrap();
+        assert_eq!(store.changes(&a.id).unwrap(), None, "spacing is not an edit");
+        store.store_body(&a.id, "Primul paragraf.\nSunt șapte răniți.\nAutoritățile fac o anchetă.", 30).unwrap();
+        let c = store.changes(&a.id).unwrap().unwrap();
+        let body = c.body.unwrap();
+        assert_eq!((body.at, body.summary.as_deref()), (30, Some("+1 paragraf · 1 paragraf modificat · 6 cuvinte modificate")));
+        assert!(c.title.is_none() && c.summary.is_none());
+        // Dropped with the rolling cache, kept for saved articles.
+        store.prune_bodies(30 + crate::store::BODY_TTL_MS + 1).unwrap();
+        assert_eq!(store.changes(&a.id).unwrap(), None);
     }
 }

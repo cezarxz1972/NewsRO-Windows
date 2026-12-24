@@ -111,7 +111,7 @@ pub fn is_gzip(data: &[u8]) -> bool {
 
 // ---------- Endpoints ----------
 
-const WP_FIELDS: &str = "date,date_gmt,link,title,excerpt,jetpack_featured_media_url,parsely,yoast_head_json";
+const WP_FIELDS: &str = "date,date_gmt,modified_gmt,link,title,excerpt,jetpack_featured_media_url,parsely,yoast_head_json";
 
 /// Padded by 3 hours on both sides (WordPress interprets bounds in site time); results are then
 /// filtered to the exact Bucharest day.
@@ -291,7 +291,7 @@ pub fn is_article_url(url: &str, source: Source) -> bool {
         Source::Observator => path.ends_with(".html"),
         Source::Digi24 | Source::Kanald => NUM_TAIL.is_match(path),
         Source::Protv => path.split('/').filter(|p| !p.is_empty()).count() >= 2 && !path.starts_with("/video/") && !path.starts_with("/stiri-despre/"),
-        Source::Agerpres | Source::Hotnews | Source::Custom(_) => true,
+        Source::Agerpres | Source::Hotnews | Source::Custom(_) | Source::Web(_) => true,
     }
 }
 

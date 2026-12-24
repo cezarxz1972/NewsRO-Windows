@@ -17,6 +17,8 @@ pub struct RssItem {
     pub category: String,
     pub author: String,
     pub image_url: Option<String>,
+    /// Atom `<updated>`: when the entry was last edited.
+    pub updated: String,
 }
 
 #[derive(Debug, thiserror::Error)]

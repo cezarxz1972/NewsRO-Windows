@@ -1,9 +1,13 @@
 //! One shared HTTP client (rustls, gzip/brotli, HTTP/2) with strict timeouts and size caps so the
 //! CPU and radio go back to idle quickly.
 
+use std::sync::Arc;
 use std::time::Duration;
 
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, ACCEPT_LANGUAGE, CACHE_CONTROL, PRAGMA};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, ACCEPT_LANGUAGE, CACHE_CONTROL, PRAGMA, REFERER};
+
+use crate::dates::now_ms;
+use crate::gate::SiteGate;
 
 pub const USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0";
@@ -17,6 +21,9 @@ pub enum NetError {
     Status(u16),
     #[error("răspuns prea mare")]
     TooLarge,
+    /// The site shows a check meant for a person: NewsRO stops asking for a while.
+    #[error("site-ul cere o verificare în browser")]
+    BrowserCheck,
     #[error(transparent)]
     Request(#[from] reqwest::Error),
 }
@@ -25,6 +32,11 @@ pub enum NetError {
 pub struct Http {
     client: reqwest::Client,
     timeout: Duration,
+    gate: Arc<SiteGate>,
+}
+
+fn is_browser_check(headers: &HeaderMap) -> bool {
+    headers.get("cf-mitigated").and_then(|v| v.to_str().ok()).is_some_and(|v| v.eq_ignore_ascii_case("challenge"))
 }
 
 pub struct RawResponse {
@@ -54,11 +66,27 @@ impl Http {
             .redirect(reqwest::redirect::Policy::limited(6))
             .build()
             .expect("HTTP client");
-        Http { client, timeout }
+        Http { client, timeout, gate: Arc::default() }
     }
 
     pub fn timeout(&self) -> Duration {
         self.timeout
+    }
+
+    /// Which sites are paused because they asked for a browser check.
+    pub fn gate(&self) -> &SiteGate {
+        &self.gate
+    }
+
+    /// Waits for the pause a site's robots.txt asks for. Callers with a time budget wait here
+    /// first, so a queue of polite requests never eats into the time a page has to answer.
+    pub async fn wait_turn(&self, url: &str) {
+        if !self.gate.is_blocked(url) {
+            let wait = self.gate.reserve_slot(url, now_ms());
+            if !wait.is_zero() {
+                tokio::time::sleep(wait).await;
+            }
+        }
     }
 
     async fn read_capped(mut response: reqwest::Response, max: usize) -> Result<Vec<u8>, NetError> {
@@ -75,8 +103,11 @@ impl Http {
         Ok(body)
     }
 
-    /// GET bytes. `force` bypasses every intermediary cache (no conditional headers are ever sent).
+    /// GET a page. `force` bypasses every intermediary cache (no conditional headers are ever sent).
     pub async fn get_bytes(&self, url: &str, force: bool, extra: &[(&str, &str)], max: usize) -> Result<Vec<u8>, NetError> {
+        if !self.gate.admits(url, force, now_ms()) {
+            return Err(NetError::BrowserCheck);
+        }
         let mut request = self.client.get(url);
         if force {
             request = request.header(CACHE_CONTROL, "no-cache, no-store, max-age=0").header(PRAGMA, "no-cache");
@@ -87,9 +118,36 @@ impl Http {
             }
         }
         let response = request.send().await?;
+        if is_browser_check(response.headers()) {
+            self.gate.record_browser_check(url, now_ms());
+            return Err(NetError::BrowserCheck);
+        }
         let status = response.status();
+        if status.as_u16() < 400 {
+            self.gate.record_answer(url);
+        }
         if !status.is_success() {
             return Err(NetError::Status(status.as_u16()));
+        }
+        Self::read_capped(response, max).await
+    }
+
+    /// GET a picture. Pictures never test whether a paused site works again: they wait for its
+    /// pages, and a check on one of them says nothing about the pages.
+    pub async fn get_image(&self, url: &str, referer: Option<&str>, max: usize) -> Result<Vec<u8>, NetError> {
+        if self.gate.is_blocked(url) {
+            return Err(NetError::BrowserCheck);
+        }
+        let mut request = self.client.get(url);
+        if let Some(value) = referer.and_then(|r| HeaderValue::from_str(r).ok()) {
+            request = request.header(REFERER, value);
+        }
+        let response = request.send().await?;
+        if is_browser_check(response.headers()) {
+            return Err(NetError::BrowserCheck);
+        }
+        if !response.status().is_success() {
+            return Err(NetError::Status(response.status().as_u16()));
         }
         Self::read_capped(response, max).await
     }

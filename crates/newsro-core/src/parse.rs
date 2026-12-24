@@ -8,7 +8,7 @@ use serde_json::Value;
 use url::Url;
 
 use crate::author::{best_author, normalize_author};
-use crate::dates::{bucharest_time, feed_date_has_seconds, parse_feed_date, parse_romanian_date};
+use crate::dates::{bucharest_time, feed_date_has_seconds, parse_feed_date, now_ms, parse_romanian_date, CalendarDay};
 use crate::model::{Article, Category, Precision, Source};
 use crate::rss::RssItem;
 use crate::text::{canonical, normalize, plain_text, resolve_url, slug};
@@ -164,7 +164,7 @@ pub fn make_article(input: ArticleInput) -> Article {
         published_at: input.published_at,
         author: input.author,
         precision: None,
-        previous_title: None, previous_summary: None, content_updated_at: None,
+        previous_title: None, previous_summary: None, content_updated_at: None, outlet_updated_at: None,
     }
 }
 
@@ -190,6 +190,8 @@ pub fn articles_from_items(items: &[RssItem], source: Source, now: i64) -> Vec<A
         let published = parsed.unwrap_or(now).min(now);
         let precision = match parsed {
             Some(_) if feed_date_has_seconds(&item.pub_date) => Precision::Second,
+            // "2026-12-24": a day, not midnight or noon.
+            Some(_) if !item.pub_date.contains(':') => Precision::Day,
             Some(_) => Precision::Minute,
             // Never pretend `now` is a real publish time.
             None => Precision::Unknown,
@@ -205,9 +207,48 @@ pub fn articles_from_items(items: &[RssItem], source: Source, now: i64) -> Vec<A
             author: normalize_author(&item.author),
         });
         article.precision = Some(precision);
+        article.add_outlet_update(parse_feed_date(&item.updated).map(|u| u.min(now)));
         out.push(article);
     }
     out
+}
+
+/// Feeds whose `<pubDate>` is the time of the last edit, not of the publication. Digi24 stamps a
+/// story again with every edit (78 of 208 on Dec 24 2026, some of them many hours later); its news
+/// sitemap keeps the real publication time.
+pub mod edit_stamped {
+    use super::*;
+
+    /// Where the outlet lists real publication times, for the feeds that need it.
+    pub fn sitemap(source: Source) -> Option<&'static str> {
+        (source == Source::Digi24).then_some("https://www.digi24.ro/rss_files/google_news.xml")
+    }
+
+    /// Canonical URL → publication time.
+    pub fn publication_times(xml: &str) -> HashMap<String, i64> {
+        let mut out: HashMap<String, i64> = HashMap::new();
+        for e in crate::archive::sitemap_entries(xml.as_bytes()) {
+            let Some(date) = e.date else { continue };
+            out.entry(canonical(&e.url)).and_modify(|d| *d = date.min(*d)).or_insert(date);
+        }
+        out
+    }
+
+    /// Feed items with the edit time where it belongs and the publication time from the sitemap.
+    /// A story the sitemap does not list has an unknown date: its page is read, and until then the
+    /// edit time only places it in the list and is never shown as a publication time.
+    pub fn corrected(articles: &mut [Article], published: &HashMap<String, i64>, now: i64) {
+        for a in articles.iter_mut().filter(|a| a.has_verified_date()) {
+            a.add_outlet_update(Some(a.published_at));
+            match published.get(&a.id) {
+                Some(date) => {
+                    a.published_at = (*date).min(now);
+                    a.precision = Some(Precision::Second);
+                }
+                None => a.precision = Some(Precision::Unknown),
+            }
+        }
+    }
 }
 
 // ---------- Homepages ----------
@@ -380,6 +421,23 @@ pub fn url_date(url: &str) -> Option<i64> {
     bucharest_time(m[1].parse().ok()?, m[2].parse().ok()?, m[3].parse().ok()?, 12, 0, 0)
 }
 
+/// Where one card of a page ends and the next begins. Some cards print their date before the
+/// headline and some print none at all: without this a card took the date of its neighbour
+/// (Digi24's undated card the one above it, Agerpres' the one below).
+static CARD: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"<(?:article|li)\b|<div\b[^>]*\bclass="(?:card|col-12|main-article|[^" ]*news-item)[" ]"#).unwrap());
+
+/// The text from an article's link up to the next card.
+fn own_card(text: &str) -> &str {
+    CARD.find(text).map_or(text, |m| &text[..m.start()])
+}
+
+/// Up to `reach` bytes before a link, from where its own card opens.
+fn before_link(html: &str, link: usize, reach: usize) -> &str {
+    let text = cut(html, link.saturating_sub(reach), link);
+    CARD.find_iter(text).last().map_or(text, |m| &text[m.start()..])
+}
+
 /// Articles built from a homepage (Agerpres has no usable RSS).
 pub fn homepage_articles(html: &str, source: Source, now: i64) -> Vec<Article> {
     let spans = article_spans(html, source);
@@ -396,7 +454,7 @@ pub fn homepage_articles(html: &str, source: Source, now: i64) -> Vec<Article> {
         let ranges = if owning.is_empty() { a.ranges.clone() } else { owning };
         let texts: Vec<&str> = ranges.iter().map(|&(s, e)| cut(html, s, e)).collect();
         let section = Url::parse(&a.url).ok().and_then(|u| u.path_segments().and_then(|mut p| p.next().map(str::to_string))).unwrap_or_default();
-        let stamped = texts.iter().find_map(|t| stamp_date(t));
+        let stamped = ranges.iter().find_map(|&(s, e)| stamp_date(own_card(cut(html, s, e))).or_else(|| stamp_date(before_link(html, s, 400))));
         let dated = stamped.map(|ms| (ms, Precision::Minute)).or_else(|| url_date(&a.url).map(|ms| (ms, Precision::Day)));
         let published = dated.map(|d| d.0).unwrap_or(now).min(now);
         let mut article = make_article(ArticleInput {
@@ -428,7 +486,30 @@ static BYLINE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?is)<(?:span|div|p|a)\b[^>]*class="[^"]*(?:author|autor|byline)[^"]*"[^>]*>(.*?)</(?:span|div|p|a)>"#).unwrap()
 });
 
-fn listing_date(text: &str) -> Option<(i64, Precision)> {
+static HEADING: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)<h[1-6]\b.*?</h[1-6]>").unwrap());
+static TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<[^>]*>").unwrap());
+static CLOCK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r">\s*(\d{2}):(\d{2})\s*-\s*<a\s+$").unwrap());
+
+/// "15:15 - <a href=…/2026/12/24/…>" (Agerpres lists): the hour printed right before the link, on
+/// the day its URL names.
+fn clock_before(html: &str, link: usize, url: &str) -> Option<(i64, Precision)> {
+    let m = CLOCK.captures(cut(html, link.saturating_sub(40), link))?;
+    let d = URL_DATE.captures(url)?;
+    let ms = bucharest_time(d[1].parse().ok()?, d[2].parse().ok()?, d[3].parse().ok()?, m[1].parse().ok()?, m[2].parse().ok()?, 0)?;
+    Some((ms, Precision::Minute))
+}
+
+/// The short texts between tags, without headings and the headline itself. "Cresc pensiile de la
+/// 1 ianuarie 2027" names a date in a headline or teaser; it is not when the story appeared.
+fn labels(text: &str, title: &str) -> String {
+    TAG.split(&HEADING.replace_all(cut(text, 0, 6000), " "))
+        .map(plain_text)
+        .filter(|t| !t.is_empty() && t.chars().count() <= 60 && t != title)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn listing_date(text: &str, title: &str) -> Option<(i64, Precision)> {
     if let Some(m) = TIME_TAG.captures(text) {
         if let Some(p) = parse_romanian_date(&m[1]) {
             return Some(p);
@@ -439,7 +520,7 @@ fn listing_date(text: &str) -> Option<(i64, Precision)> {
             return Some(p);
         }
     }
-    let visible = plain_text(cut(text, 0, 6000));
+    let visible = labels(text, title);
     if let Some(m) = VISIBLE_NUMERIC.find(&visible) {
         return parse_romanian_date(m.as_str());
     }
@@ -481,11 +562,17 @@ pub fn listing_items(html: &str, source: Source) -> Vec<ListingItem> {
         }
         let ranges: Vec<_> = a.ranges.iter().take(2).copied().collect();
         let own: Vec<&str> = ranges.iter().map(|&(s, e)| cut(html, s, e)).collect();
-        let wide: Vec<&str> = ranges.iter().map(|&(s, e)| cut(html, s.saturating_sub(400), e.min(s + 2500))).collect();
+        let printed = |t: &str| listing_date(t, title).filter(|d| CalendarDay::containing(d.0) <= CalendarDay::containing(now_ms()));
+        // Many cards print the date above the headline: look a little before the link too.
+        let wide = |&(s, e): &(usize, usize)| {
+            let start = s - before_link(html, s, 400).len();
+            printed(cut(html, start, s + own_card(cut(html, s, e)).len().min(2500)))
+        };
         let published = own
             .iter()
-            .find_map(|t| listing_date(t))
-            .or_else(|| wide.iter().find_map(|t| listing_date(t)))
+            .find_map(|t| printed(own_card(t)))
+            .or_else(|| ranges.iter().find_map(wide))
+            .or_else(|| a.ranges.iter().find_map(|&(s, _)| clock_before(html, s, &a.url)))
             .or_else(|| url_date(&a.url).map(|ms| (ms, Precision::Day)));
         out.push(ListingItem {
             url: a.url.clone(),
@@ -564,6 +651,8 @@ pub fn wordpress_articles(json: &str, source: Source, now: i64) -> Vec<Article> 
                 author,
             });
             a.precision = Some(if verified { Precision::Second } else { Precision::Unknown });
+            let modified = post.get("modified_gmt").and_then(Value::as_str).and_then(|d| parse_romanian_date(&format!("{d}Z")));
+            a.add_outlet_update(modified.map(|m| m.0.min(now)));
             Some(a)
         })
         .collect()

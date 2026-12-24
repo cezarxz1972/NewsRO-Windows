@@ -37,6 +37,7 @@ fn spawn_sweep(app: &AppHandle, engine: &Arc<Engine>) {
     if engine.is_paused() || !power::status().allows_background() {
         return;
     }
+    tauri::async_runtime::spawn(engine.clone().index_entities());
     let (app, engine) = (app.clone(), engine.clone());
     tauri::async_runtime::spawn(async move {
         engine
@@ -87,6 +88,30 @@ pub fn hydrate_visible(app: AppHandle, state: State<'_, AppState>, articles: Vec
     tauri::async_runtime::spawn(async move {
         engine
             .hydrate(articles, wanted, epoch, move |u| {
+                let _ = app.emit("hydrated", u);
+            })
+            .await;
+    });
+}
+
+/// Pictures of the rows just below the screen, as (address, width): they go to the disk cache only.
+#[tauri::command]
+pub fn prefetch_thumbnails(state: State<'_, AppState>, pictures: Vec<(String, u32)>) {
+    let engine = state.engine.clone();
+    tauri::async_runtime::spawn(async move { engine.prefetch_thumbnails(&pictures).await });
+}
+
+/// Latest rows on screen: their pages are asked when the outlet last edited them (at most once in
+/// 15 minutes each, never while hidden or on Battery Saver).
+#[tauri::command]
+pub fn check_edits(app: AppHandle, state: State<'_, AppState>, articles: Vec<Article>) {
+    let engine = state.engine.clone();
+    if engine.is_paused() || !power::status().allows_background() {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        engine
+            .check_edits(articles, move |u| {
                 let _ = app.emit("hydrated", u);
             })
             .await;
@@ -158,6 +183,7 @@ pub struct OpenedPayload {
     pub content: ExtractedArticle,
     pub updated: Option<Article>,
     pub saved: bool,
+    pub offline: bool,
 }
 
 #[tauri::command]
@@ -167,12 +193,12 @@ pub async fn get_article(app: AppHandle, state: State<'_, AppState>, url: String
         let _ = app.emit("hydrated", HydrationUpdate { article: a.clone(), evicted: false });
     }
     let saved = opened.updated.as_ref().map(|a| state.engine.store().contains(Shelf::Saved, &a.id).unwrap_or(false)).unwrap_or(false);
-    Ok(OpenedPayload { content: opened.content.as_ref().clone(), updated: opened.updated, saved })
+    Ok(OpenedPayload { content: opened.content.as_ref().clone(), updated: opened.updated, saved, offline: opened.offline })
 }
 
 #[tauri::command]
-pub fn find_in_article(state: State<'_, AppState>, url: String, query: String, exact: Option<bool>) -> Vec<Match> {
-    state.engine.find_in_article(&url, &query, exact.unwrap_or(false))
+pub fn find_in_article(state: State<'_, AppState>, url: String, query: String, exact: Option<bool>, title: Option<String>, summary: Option<String>) -> Vec<Match> {
+    state.engine.find_in_article(&url, &query, exact.unwrap_or(false), title.as_deref().unwrap_or(""), summary.as_deref().unwrap_or(""))
 }
 
 /// Ids of "monden / advertorial" articles, for the "Fără advertoriale / monden" quick filter.
@@ -374,6 +400,8 @@ pub fn library_toggle_saved(state: State<'_, AppState>, article: Article) -> Cmd
         Ok(false)
     } else {
         store.add(Shelf::Saved, &article, newsro_core::dates::now_ms()).map_err(|e| e.to_string())?;
+        let engine = state.engine.clone();
+        tauri::async_runtime::spawn(async move { engine.keep_offline(&article).await });
         Ok(true)
     }
 }

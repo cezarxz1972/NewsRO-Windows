@@ -1,10 +1,11 @@
-//! Cross-source importance ranking: dedupe → cluster (IDF-weighted headline similarity) → score
+//! Cross-source importance ranking: dedupe → cluster → score
 //! (convergence across outlets + homepage prominence + recency − noise).
 
 use std::collections::{HashMap, HashSet};
 
+use crate::cluster;
 use crate::model::{Article, RankedStory, ScoreBreakdown, Source};
-use crate::text::{slug, stems};
+use crate::text::slug;
 
 #[derive(Debug, Clone)]
 pub struct RankingConfig {
@@ -26,7 +27,7 @@ pub struct RankingConfig {
 impl Default for RankingConfig {
     fn default() -> Self {
         RankingConfig {
-            cluster_window_ms: 12 * 3600 * 1000,
+            cluster_window_ms: 36 * 3600 * 1000,
             cluster_threshold: 0.30,
             duplicate_threshold: 0.80,
             convergence_two_sources: 4.0,
@@ -39,63 +40,6 @@ impl Default for RankingConfig {
             recency_max: 4.0,
             recency_half_life_ms: 6.0 * 3600.0 * 1000.0,
             noise_penalty: 8.0,
-        }
-    }
-}
-
-struct Fingerprint {
-    title: HashSet<String>,
-    full: HashSet<String>,
-}
-
-fn fingerprint(a: &Article) -> Fingerprint {
-    let title = stems(&a.title);
-    let lead: String = a.summary.split(' ').take(40).collect::<Vec<_>>().join(" ");
-    let mut full = title.clone();
-    full.extend(stems(&lead));
-    Fingerprint { title, full }
-}
-
-struct Model {
-    idf: HashMap<String, f64>,
-    fallback: f64,
-}
-
-impl Model {
-    fn new(fps: &[Fingerprint]) -> Model {
-        let mut df: HashMap<&str, usize> = HashMap::new();
-        for fp in fps {
-            for t in &fp.full {
-                *df.entry(t).or_default() += 1;
-            }
-        }
-        let n = fps.len().max(1) as f64;
-        let idf = df.into_iter().map(|(t, c)| (t.to_string(), ((n + 1.0) / (c as f64 + 0.5)).ln())).collect();
-        Model { idf, fallback: (n + 1.0).ln() }
-    }
-
-    fn w(&self, t: &str) -> f64 {
-        *self.idf.get(t).unwrap_or(&self.fallback)
-    }
-
-    fn weight<'a>(&self, set: impl Iterator<Item = &'a String>) -> f64 {
-        set.map(|t| self.w(t)).sum()
-    }
-
-    fn similarity(&self, a: &Fingerprint, b: &Fingerprint) -> f64 {
-        let title_min = self.weight(a.title.iter()).min(self.weight(b.title.iter()));
-        let title_score = if title_min > 0.0 { self.weight(a.title.intersection(&b.title)) / title_min } else { 0.0 };
-        let full_union = self.weight(a.full.union(&b.full));
-        let full_score = if full_union > 0.0 { self.weight(a.full.intersection(&b.full)) / full_union } else { 0.0 };
-        0.55 * title_score + 0.45 * (full_score * 2.0).min(1.0)
-    }
-
-    fn title_similarity(&self, a: &Fingerprint, b: &Fingerprint) -> f64 {
-        let u = self.weight(a.title.union(&b.title));
-        if u > 0.0 {
-            self.weight(a.title.intersection(&b.title)) / u
-        } else {
-            0.0
         }
     }
 }
@@ -113,67 +57,16 @@ pub fn deduplicate(input: &[Article], config: &RankingConfig) -> Vec<Article> {
     }
     let mut unique: Vec<&Article> = by_id.into_values().collect();
     unique.sort_by(|a, b| b.published_at.cmp(&a.published_at).then_with(|| a.id.cmp(&b.id)));
-    let fps: Vec<Fingerprint> = unique.iter().map(|a| fingerprint(a)).collect();
-    let model = Model::new(&fps);
-    let mut kept: Vec<usize> = Vec::new();
-    for i in 0..unique.len() {
-        let dup = kept
-            .iter()
-            .any(|&k| unique[k].source == unique[i].source && model.title_similarity(&fps[k], &fps[i]) >= config.duplicate_threshold);
-        if !dup {
-            kept.push(i);
-        }
-    }
-    kept.into_iter().map(|i| unique[i].clone()).collect()
+    cluster::distinct(&unique, config).into_iter().map(|i| unique[i].clone()).collect()
 }
 
-/// Groups articles about the same story across outlets (union-find inside a 12-hour window).
+/// Groups articles about the same story across outlets (see [`crate::cluster`]). Used by Astăzi,
+/// Ediție pe dată, "Breaking acum", "Cine a dat primul" and the speed score, so they always agree
+/// on what one story is.
 pub fn cluster(input: &[Article], config: &RankingConfig) -> Vec<Vec<Article>> {
     let articles = deduplicate(input, config);
-    if articles.is_empty() {
-        return Vec::new();
-    }
-    let fps: Vec<Fingerprint> = articles.iter().map(fingerprint).collect();
-    let model = Model::new(&fps);
-    let mut order: Vec<usize> = (0..articles.len()).collect();
-    order.sort_by_key(|&i| articles[i].published_at);
-    let mut parent: Vec<usize> = (0..articles.len()).collect();
-    fn find(parent: &mut [usize], mut x: usize) -> usize {
-        while parent[x] != x {
-            parent[x] = parent[parent[x]];
-            x = parent[x];
-        }
-        x
-    }
-    for p in 0..order.len() {
-        let i = order[p];
-        for &j in &order[p + 1..] {
-            if articles[j].published_at - articles[i].published_at > config.cluster_window_ms {
-                break;
-            }
-            if articles[i].source != articles[j].source
-                && !articles[i].is_noise
-                && !articles[j].is_noise
-                && model.similarity(&fps[i], &fps[j]) >= config.cluster_threshold
-            {
-                let (ri, rj) = (find(&mut parent, i), find(&mut parent, j));
-                if ri != rj {
-                    parent[rj] = ri;
-                }
-            }
-        }
-    }
-    let mut groups: Vec<Vec<Article>> = Vec::new();
-    let mut index: HashMap<usize, usize> = HashMap::new();
-    for (i, a) in articles.into_iter().enumerate() {
-        let r = find(&mut parent, i);
-        let g = *index.entry(r).or_insert_with(|| {
-            groups.push(Vec::new());
-            groups.len() - 1
-        });
-        groups[g].push(a);
-    }
-    groups
+    let refs: Vec<&Article> = articles.iter().collect();
+    cluster::groups(&refs, config).into_iter().map(|g| g.into_iter().map(|i| articles[i].clone()).collect()).collect()
 }
 
 fn distinct_sources(cl: &[Article]) -> usize {
@@ -293,7 +186,7 @@ mod tests {
             author: None,
             video: false,
             precision: None,
-            previous_title: None, previous_summary: None, content_updated_at: None,
+            previous_title: None, previous_summary: None, content_updated_at: None, outlet_updated_at: None,
         }
     }
 

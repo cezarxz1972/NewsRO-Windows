@@ -244,7 +244,7 @@ pub fn author_endpoints(source: Source, name: &str, page: u32) -> Vec<String> {
         Source::Digi24 => vec![format!("https://www.digi24.ro/autor/{slug}{}", if page > 1 { format!("?p={page}") } else { String::new() })],
         Source::Protv => vec![format!("https://stirileprotv.ro/autor/{slug}/{}", if page > 1 { format!("?page={page}") } else { String::new() })],
         Source::Observator => vec![format!("https://observatornews.ro/autori/{slug}.html")],
-        Source::Hotnews | Source::Custom(_) => Vec::new(), // resolved through the REST author term (see service)
+        Source::Hotnews | Source::Custom(_) | Source::Web(_) => Vec::new(), // resolved through the REST author term (see service)
         Source::Agerpres | Source::Kanald => Vec::new(), // no public author archive: topic search + hydration filter
     }
 }
@@ -326,7 +326,7 @@ mod tests {
             precision: None,
             previous_title: None,
             previous_summary: None,
-            content_updated_at: None,
+            content_updated_at: None, outlet_updated_at: None,
         }
     }
 

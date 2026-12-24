@@ -1,0 +1,179 @@
+//! Keeps NewsRO polite towards each site, for every request it makes.
+//!
+//! - **Browser check:** when a site answers with a check meant for a person (Cloudflare's
+//!   `cf-mitigated: challenge`), NewsRO does not try to get past it. All requests to that site stop
+//!   for a cooldown that doubles with every further refusal, then a single one is let through to
+//!   see whether the site answers normally again. The person can open the site and pass the check.
+//! - **Crawl delay:** pages of sites whose robots.txt asks for a pause are requested that far apart.
+//!
+//! Uses no timer: the clock is only read when a request is about to start.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::Duration;
+
+const BASE_COOLDOWN_MS: i64 = 30 * 60_000;
+const MAX_COOLDOWN_MS: i64 = 6 * 3_600_000;
+/// How long one trial may take before another is allowed, and the pause between asked-for trials.
+const TRIAL_WINDOW_MS: i64 = 60_000;
+/// The feed and Latest ask at the same moment: both belong to one trial.
+const TRIAL_BURST_MS: i64 = 3_000;
+
+/// `Crawl-delay` in robots.txt (agerpres.ro: 1 s, checked Dec 2026).
+fn crawl_delay_ms(site: &str) -> Option<i64> {
+    (site == "agerpres.ro").then_some(1_000)
+}
+
+/// "foto.agerpres.ro" → "agerpres.ro": a site's subdomains share one block.
+fn site(url: &str) -> String {
+    let host = url::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_lowercase)).unwrap_or_default();
+    let labels: Vec<&str> = host.split('.').filter(|l| !l.is_empty()).collect();
+    labels[labels.len().saturating_sub(2)..].join(".")
+}
+
+/// Whether the site asks crawlers to go slowly, so optional background reads skip it.
+pub fn asks_for_crawl_delay(url: &str) -> bool {
+    crawl_delay_ms(&site(url)).is_some()
+}
+
+#[derive(Clone, Copy)]
+struct Block {
+    refusals: u32,
+    until: i64,
+    last_forced: Option<i64>,
+    trial_start: Option<i64>,
+}
+
+#[derive(Default)]
+struct State {
+    blocks: HashMap<String, Block>,
+    next_slot: HashMap<String, i64>,
+}
+
+#[derive(Default)]
+pub struct SiteGate {
+    state: Mutex<State>,
+}
+
+impl SiteGate {
+    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether a page request may start now. While a site is blocked only a trial may start: one
+    /// after the cooldown, or one per minute when the person asks for a refresh.
+    pub fn admits(&self, url: &str, forced: bool, now: i64) -> bool {
+        let mut state = self.state();
+        let Some(block) = state.blocks.get_mut(&site(url)) else { return true };
+        if block.trial_start.is_some_and(|t| (0..TRIAL_BURST_MS).contains(&(now - t))) {
+            return true;
+        }
+        if block.until <= now {
+            block.until = now + TRIAL_WINDOW_MS;
+        } else if forced && block.last_forced.is_none_or(|t| now - t >= TRIAL_WINDOW_MS) {
+            block.last_forced = Some(now);
+        } else {
+            return false;
+        }
+        block.trial_start = Some(now);
+        true
+    }
+
+    /// Pictures wait for the site's pages to work again; they are never the trial.
+    pub fn is_blocked(&self, url: &str) -> bool {
+        self.state().blocks.contains_key(&site(url))
+    }
+
+    pub fn record_browser_check(&self, url: &str, now: i64) {
+        let mut state = self.state();
+        let key = site(url);
+        let previous = state.blocks.get(&key).copied();
+        // Requests that were already on their way count as one refusal with the first.
+        if previous.is_some_and(|p| p.until - now > TRIAL_WINDOW_MS) {
+            return;
+        }
+        let refusals = previous.map_or(0, |p| p.refusals) + 1;
+        let cooldown = (BASE_COOLDOWN_MS << (refusals - 1).min(10)).min(MAX_COOLDOWN_MS);
+        let block = Block { refusals, until: now + cooldown, last_forced: previous.and_then(|p| p.last_forced), trial_start: previous.and_then(|p| p.trial_start) };
+        state.blocks.insert(key, block);
+    }
+
+    /// The site answered a page normally.
+    pub fn record_answer(&self, url: &str) {
+        self.state().blocks.remove(&site(url));
+    }
+
+    /// The PC joined another network. Sites judge the connection, so what one network was refused
+    /// says nothing about the next. Returns whether any site was blocked.
+    pub fn network_changed(&self) -> bool {
+        let mut state = self.state();
+        let any = !state.blocks.is_empty();
+        state.blocks.clear();
+        any
+    }
+
+    /// Reserves the next free moment for a page of this site; returns how long to wait for it.
+    pub fn reserve_slot(&self, url: &str, now: i64) -> Duration {
+        let key = site(url);
+        let Some(delay) = crawl_delay_ms(&key) else { return Duration::ZERO };
+        let mut state = self.state();
+        let start = now.max(state.next_slot.get(&key).copied().unwrap_or(now));
+        state.next_slot.insert(key, start + delay);
+        Duration::from_millis((start - now) as u64)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PAGE: &str = "https://agerpres.ro/politic";
+    const PHOTO: &str = "https://foto.agerpres.ro/storage/1.jpg";
+    const OTHER: &str = "https://www.digi24.ro/rss";
+    const T: i64 = 1_798_000_000_000;
+
+    #[test]
+    fn a_check_stops_the_whole_site_pictures_included_and_no_other() {
+        let gate = SiteGate::default();
+        gate.record_browser_check(PAGE, T);
+        assert!(!gate.admits(PAGE, false, T + 10_000));
+        assert!(gate.is_blocked(PHOTO));
+        assert!(gate.admits(OTHER, false, T + 10_000) && !gate.is_blocked(OTHER));
+    }
+
+    #[test]
+    fn one_trial_after_the_pause_then_doubling_then_an_answer_ends_it() {
+        let gate = SiteGate::default();
+        gate.record_browser_check(PAGE, T);
+        gate.record_browser_check(PAGE, T + 1_000); // sent with the first one: the same refusal
+        assert!(gate.admits(PAGE, false, T + 1_801_000));
+        assert!(gate.admits(PAGE, false, T + 1_802_000), "the feed and Latest are one trial");
+        assert!(!gate.admits(PAGE, false, T + 1_810_000));
+        gate.record_browser_check(PAGE, T + 1_803_000);
+        assert!(!gate.admits(PAGE, false, T + 1_803_000 + 3_500_000));
+        assert!(gate.admits(PAGE, false, T + 1_803_000 + 3_601_000));
+        gate.record_answer(PAGE);
+        assert!(gate.admits(PAGE, false, T + 1_803_000 + 3_602_000) && !gate.is_blocked(PHOTO));
+    }
+
+    #[test]
+    fn a_refresh_may_try_once_a_minute_and_another_network_starts_fresh() {
+        let gate = SiteGate::default();
+        gate.record_browser_check(PAGE, T);
+        assert!(gate.admits(PAGE, true, T + 5_000) && gate.admits(PAGE, true, T + 6_000));
+        assert!(!gate.admits(PAGE, true, T + 20_000));
+        assert!(gate.admits(PAGE, true, T + 70_000));
+        assert!(gate.network_changed());
+        assert!(gate.admits(PAGE, false, T + 71_000) && !gate.is_blocked(PHOTO));
+        assert!(!gate.network_changed());
+    }
+
+    #[test]
+    fn agerpres_pages_are_a_second_apart_as_its_robots_txt_asks() {
+        let gate = SiteGate::default();
+        let waits: Vec<u128> = [T, T, T, T + 60_000].iter().map(|t| gate.reserve_slot(PAGE, *t).as_millis()).collect();
+        assert_eq!(waits, [0, 1_000, 2_000, 0]);
+        assert!(gate.reserve_slot(OTHER, T).is_zero() && gate.reserve_slot(OTHER, T).is_zero());
+        assert!(asks_for_crawl_delay(PHOTO) && !asks_for_crawl_delay(OTHER));
+    }
+}

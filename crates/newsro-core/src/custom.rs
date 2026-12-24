@@ -298,7 +298,11 @@ impl Store {
     }
 
     pub fn put_custom_source(&self, c: &CustomSource) -> Result<()> {
-        self.conn().execute(
+        Ok(Self::write_custom_source(&self.conn(), c)?)
+    }
+
+    pub(crate) fn write_custom_source(conn: &rusqlite::Connection, c: &CustomSource) -> rusqlite::Result<()> {
+        conn.execute(
             "INSERT INTO custom_sources (id, name, feed_url, site_url, logo, logo_is_light, is_wordpress, is_enabled, added_at)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
              ON CONFLICT(id) DO UPDATE SET name=excluded.name, feed_url=excluded.feed_url, site_url=excluded.site_url, logo=excluded.logo,
