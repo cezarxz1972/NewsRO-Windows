@@ -223,6 +223,8 @@ function bindEditorial() {
     if ($('#sheet').open) $('#sheet').close();
   }, true);
   $('#sheet').addEventListener('close', () => {
+    // The event comes a moment after closing: another panel may already be open.
+    if ($('#sheet').open) return;
     // The panel's rows leave the memory with it.
     if ($('#sheet').classList.contains('wide')) { $('#sheet').innerHTML = ''; $('#sheet').classList.remove('wide'); }
   });
