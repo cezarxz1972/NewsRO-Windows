@@ -193,7 +193,7 @@ async function searchFor(text) {
 async function archivesRead() {
   await sleep(1500);
   await page.waitForFunction(() => search.data && !search.data.progress, null, { timeout: 120000 });
-  return page.evaluate(() => ({ found: search.data.found, video: search.data.videoCount, silent: search.data.outlets.filter((o) => o.state === 'failed').map((o) => o.source) }));
+  return page.evaluate(() => ({ found: search.data.found, video: search.data.videoCount, silent: search.data.outlets.filter((o) => o.state === 'failed').map((o) => `${o.source} (${o.text})`) }));
 }
 const told = (r) => `${r.found} articles, ${r.video} with video${r.silent.length ? `, silent: ${r.silent}` : ''}`;
 
@@ -228,6 +228,34 @@ await check('Everything a journalist signed', async () => {
   await shot('autor');
   need(r.found > 20, told(r));
   return told(r);
+}, { required: false });
+
+await check('Old ProTV reports play', async () => {
+  // The oldest reports of the journalist just searched.
+  await page.selectOption('#search-sort', 'oldest');
+  await page.waitForFunction(() => search.sort === 'oldest' && search.data?.articles.length, null, { timeout: 20000 });
+  await sleep(1500);
+  const old = await page.evaluate(() => search.data.articles.filter((a) => a.source === 'protv' && a.hasVideo).slice(0, 4));
+  need(old.length, 'no old report with video');
+  const why = [];
+  let played = 0;
+  for (const a of old) {
+    await page.evaluate((x) => { remember(x); openArticle(x.id); }, a);
+    await page.waitForFunction(() => state.reader?.content, null, { timeout: 20000 });
+    let how = 'no video found on the page';
+    if (await page.locator('#play-btn').count()) {
+      await page.click('#play-btn');
+      const ran = await page.waitForFunction(() => document.querySelector('#player video')?.currentTime > 1, null, { timeout: 20000 }).then(() => true, () => false);
+      how = ran ? 'plays' : (await page.locator('#player iframe').count()) ? "outlet's player shown" : `did not start: ${await page.textContent('#video-note')}`;
+      played += ran;
+    }
+    why.push(`${new Date(a.publishedAt).getUTCFullYear()} ${how}`);
+    await shot('protv-vechi');
+    await closeReader();
+    await sleep(400);
+  }
+  need(played, why.join('; '));
+  return why.join('; ');
 }, { required: false });
 
 await check('Leaving the search ends it', async () => {
