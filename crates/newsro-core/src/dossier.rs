@@ -13,7 +13,7 @@ use crate::entities::{entities, phrase_key, EntityType, NamedEntity};
 use crate::model::{Article, Source};
 use crate::quotes::{self, Quote};
 use crate::revisions;
-use crate::store::{Result, Store, ARTICLE_COLUMNS};
+use crate::store::{Filter, Result, Store, ARTICLE_COLUMNS};
 use crate::text::{collapse_whitespace, counted, fold, title_from_slug};
 use crate::timeline::{self, Timeline};
 
@@ -226,9 +226,9 @@ impl Store {
         Ok(timeline::build(&articles))
     }
 
-    /// The timeline of a typed search.
-    pub fn search_timeline(&self, query: &str) -> Result<Timeline> {
-        Ok(timeline::build(&self.search(query, Default::default(), &[], timeline::LIMIT, 0)?))
+    /// The timeline of a typed search, with its filters.
+    pub fn search_timeline(&self, query: &str, filter: &Filter) -> Result<Timeline> {
+        Ok(timeline::build(&self.search_filtered(query, filter, timeline::LIMIT, 0)?))
     }
 }
 

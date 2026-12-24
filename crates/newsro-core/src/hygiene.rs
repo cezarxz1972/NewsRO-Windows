@@ -8,8 +8,8 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use crate::author::normalize_author;
-use crate::model::{Article, Source};
-use crate::text::{collapse_whitespace, fold, normalize, plain_text};
+use crate::model::Article;
+use crate::text::{collapse_whitespace, fold, plain_text};
 
 // ---------- ListingRegion ----------
 
@@ -19,7 +19,11 @@ const WIDGET_MARKERS: &[&str] = &[
     "celemaicitite", "most-read", "mostread", "most_read", "top-stiri", "topstiri", "recomandari", "recomandate", "recommended",
     "sidebar", "side-bar", "trending", "aside-", "related", "site-header", "site-footer", "mega-menu", "menu-app-box", "appstores",
     "app-stores", "store-btn", "newsletter",
+    // Știrile ProTV's "VEZI LIVE" strip at the top of every page.
+    "live-text",
 ];
+/// The drawing Știrile ProTV puts on the card of a story with its own video.
+pub const VIDEO_ICON: &str = "class=\"video-icon\"";
 /// Elements removed whole, whatever their class.
 const REMOVED_ELEMENTS: &[&str] = &["script", "style", "noscript", "aside", "nav", "iframe", "svg"];
 const BLOCK_ELEMENTS: &[&str] = &["div", "section", "ul", "ol", "aside", "nav", "footer", "header", "article"];
@@ -28,8 +32,11 @@ static COMMENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)<!--.*?-->")
 static CLASS_ID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)\b(?:class|id)\s*=\s*["']([^"']*)["']"#).unwrap());
 
 /// Removes every `<name …>…</name>` whose opening tag satisfies `tag_ok` (and whose inner HTML
-/// satisfies `inner_ok`), balancing nested elements of the same name. An unclosed element is
-/// removed to the end of the page.
+/// satisfies `inner_ok`), balancing nested elements of the same name.
+///
+/// An element that never closes loses only its opening tag. Știrile ProTV's December 2026 page
+/// opens two `<nav>` and closes one; cutting to the end of the page there threw away every result
+/// of every search, author page and topic.
 fn remove_elements(html: &str, name: &str, tag_ok: impl Fn(&str) -> bool, inner_ok: impl Fn(&str) -> bool) -> String {
     let open = Regex::new(&format!(r"(?i)<{name}\b[^>]*>")).unwrap();
     let token = Regex::new(&format!(r"(?i)<(/?){name}\b[^>]*>")).unwrap();
@@ -62,6 +69,10 @@ fn remove_elements(html: &str, name: &str, tag_ok: impl Fn(&str) -> bool, inner_
                 end = whole.end();
             }
         }
+        if depth > 0 {
+            cursor = m.end();
+            continue;
+        }
         if !inner_ok(&html[m.end()..inner_end]) {
             out.push_str(tag);
             cursor = m.end();
@@ -84,7 +95,8 @@ fn class_and_id(tag: &str) -> Option<String> {
 pub fn main_content(html: &str) -> String {
     let mut text = COMMENT.replace_all(html, "").into_owned();
     for name in REMOVED_ELEMENTS {
-        text = remove_elements(&text, name, |_| true, |_| true);
+        // Știrile ProTV's play icon says which cards have a video.
+        text = remove_elements(&text, name, |tag| !tag.contains(VIDEO_ICON), |_| true);
     }
     // The page footer, not the short `<footer>` of a result card (its date / byline).
     text = remove_elements(&text, "footer", |_| true, |inner| inner.chars().count() > 600);
@@ -177,20 +189,10 @@ pub enum Wanted {
     Topic(String),
 }
 
-fn significant_words(name: &str) -> Vec<String> {
-    normalize(name).split_whitespace().filter(|w| w.chars().count() > 1).map(str::to_string).collect()
-}
-
-/// Same journalist, ignoring diacritics, case, spacing and middle initials; one name of a
-/// multi-author byline is enough.
+/// Same journalist, ignoring diacritics, case, spacing, middle initials and the order of the names;
+/// one name of a multi-author byline is enough.
 pub fn author_matches(author: Option<&str>, name: &str) -> bool {
-    let Some(author) = author else { return false };
-    let wanted = significant_words(name);
-    if wanted.is_empty() {
-        return false;
-    }
-    let names: Vec<String> = author.split([',', '&', ';']).flat_map(|p| p.split(" și ")).map(str::to_string).collect();
-    names.iter().any(|n| significant_words(n) == wanted) || significant_words(author) == wanted
+    crate::resolver::matches(author, name)
 }
 
 /// True when the query looks like a person's name (2–4 capitalised-or-lowercase words, no digits).
@@ -231,27 +233,10 @@ pub fn byline(raw: &str) -> Option<String> {
     normalize_author(&plain_text(raw))
 }
 
-/// Which outlets print an author archive: `/autor/<slug>` style pages (Digi24, ProTV, Observator
-/// `/autori/<slug>-id<N>.html`), HotNews via the WordPress REST API. Diacritic-safe slug.
-pub fn author_slug(name: &str) -> String {
-    fold(name).split(' ').filter(|w| !w.is_empty()).collect::<Vec<_>>().join("-")
-}
-
-pub fn author_endpoints(source: Source, name: &str, page: u32) -> Vec<String> {
-    let slug = author_slug(name);
-    let page = page.max(1);
-    match source {
-        Source::Digi24 => vec![format!("https://www.digi24.ro/autor/{slug}{}", if page > 1 { format!("?p={page}") } else { String::new() })],
-        Source::Protv => vec![format!("https://stirileprotv.ro/autor/{slug}/{}", if page > 1 { format!("?page={page}") } else { String::new() })],
-        Source::Observator => vec![format!("https://observatornews.ro/autori/{slug}.html")],
-        Source::Hotnews | Source::Custom(_) | Source::Web(_) => Vec::new(), // resolved through the REST author term (see service)
-        Source::Agerpres | Source::Kanald => Vec::new(), // no public author archive: topic search + hydration filter
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::Source;
 
     const OBSERVATOR_PAGE: &str = r#"<html><body>
       <header><nav><a href="/politica/meniu-articol-fals-de-meniu-12345.html">Meniu fals</a></nav></header>
@@ -326,7 +311,7 @@ mod tests {
             precision: None,
             previous_title: None,
             previous_summary: None,
-            content_updated_at: None, outlet_updated_at: None,
+            content_updated_at: None, outlet_updated_at: None, has_video: None, video_duration: None,
         }
     }
 
@@ -349,12 +334,5 @@ mod tests {
         assert!(is_relevant(&article("Meci de fotbal", Some("A B")), true, &topic, Some("Premierul a vorbit despre Guvern")), "hydrated text counts");
         assert!(is_relevant(&article("Guvernul se reunește", None), true, &topic, None));
         assert!(looks_like_person("Andreea Groza") && !looks_like_person("guvern"));
-    }
-
-    #[test]
-    fn author_archive_endpoints_are_diacritic_safe() {
-        assert_eq!(author_endpoints(Source::Digi24, "Ștefan Țurcanu", 1), ["https://www.digi24.ro/autor/stefan-turcanu"]);
-        assert_eq!(author_endpoints(Source::Digi24, "Ștefan Țurcanu", 3), ["https://www.digi24.ro/autor/stefan-turcanu?p=3"]);
-        assert!(author_endpoints(Source::Hotnews, "X Y", 1).is_empty());
     }
 }

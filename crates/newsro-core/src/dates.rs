@@ -187,10 +187,26 @@ pub fn feed_date_has_seconds(raw: &str) -> bool {
 
 /// One calendar day in Bucharest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "RawDay")]
 pub struct CalendarDay {
     pub year: i32,
     pub month: u32,
     pub day: u32,
+}
+
+/// A day as it arrives from outside: only one that exists becomes a [`CalendarDay`].
+#[derive(Deserialize)]
+struct RawDay {
+    year: i32,
+    month: u32,
+    day: u32,
+}
+
+impl TryFrom<RawDay> for CalendarDay {
+    type Error = &'static str;
+    fn try_from(raw: RawDay) -> Result<CalendarDay, Self::Error> {
+        CalendarDay::new(raw.year, raw.month, raw.day).ok_or("zi inexistentă")
+    }
 }
 
 const MONTH_NAMES: [&str; 12] = [
@@ -262,6 +278,22 @@ impl CalendarDay {
         CalendarDay { year: d.year(), month: d.month(), day: d.day() }
     }
 
+    /// The last day of this day's month (28 or 29 February included).
+    pub fn last_of_month(self) -> CalendarDay {
+        let (year, month) = if self.month == 12 { (self.year + 1, 1) } else { (self.year, self.month + 1) };
+        CalendarDay { year, month, day: 1 }.adding(-1)
+    }
+
+    /// Whole days from this day to `other` (negative when it is earlier).
+    pub fn days_until(self, other: CalendarDay) -> i64 {
+        (other.naive() - self.naive()).num_days()
+    }
+
+    /// "sep"
+    pub fn short_month(self) -> &'static str {
+        SHORT_MONTHS[self.month as usize - 1]
+    }
+
     /// 1 = Sunday … 7 = Saturday (as Foundation's Calendar).
     pub fn weekday(self) -> u32 {
         self.naive().weekday().num_days_from_sunday() + 1
@@ -316,7 +348,7 @@ fn split_tokens(text: &str) -> Vec<&str> {
     text.split([' ', ',', '\t', '\n']).filter(|t| !t.is_empty()).collect()
 }
 
-fn fold_keep_separators(text: &str) -> String {
+pub(crate) fn fold_keep_separators(text: &str) -> String {
     use unicode_normalization::UnicodeNormalization;
     text.to_lowercase()
         .nfd()
@@ -352,7 +384,7 @@ fn relative_token(token: &str) -> Option<i64> {
     }
 }
 
-fn month_token(token: &str) -> Option<u32> {
+pub(crate) fn month_token(token: &str) -> Option<u32> {
     let name = token.trim_end_matches('.');
     if name.chars().count() < 3 {
         return None;

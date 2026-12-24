@@ -14,21 +14,23 @@ mod extras;
 mod personal;
 mod power;
 mod protocols;
+mod research;
 mod sitecheck;
 mod webview;
 
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64};
 use std::sync::Arc;
 
-use newsro_core::service::{Engine, EngineConfig};
+use newsro_core::service::{Engine, EngineConfig, THUMBNAIL_FOLDER};
 use newsro_core::maintenance::{CacheMaintenanceService, Trigger};
+use newsro_core::research::Command;
 use newsro_core::store::Store;
 use tauri::{Emitter, Manager, WindowEvent};
 
 pub struct AppState {
     pub engine: Arc<Engine>,
     pub maintenance: Arc<CacheMaintenanceService>,
-    pub scan_cancel: Arc<AtomicBool>,
+    pub research: research::Research,
     pub extend_cancel: Arc<AtomicBool>,
     pub hydration_epoch: AtomicU64,
     /// A video is playing: the WebView2 cache must not be touched.
@@ -44,10 +46,11 @@ fn commands() -> Commands {
         commands::get_feed,
         commands::get_latest,
         commands::detect_date,
-        commands::search_local,
-        commands::search_archives,
-        commands::deep_scan_start,
-        commands::deep_scan_cancel,
+        research::research_start,
+        research::research_command,
+        research::research_end,
+        research::parse_period,
+        research::period_years,
         commands::hydrate_visible,
         commands::check_edits,
         commands::prefetch_thumbnails,
@@ -127,7 +130,7 @@ fn main() {
         .register_asynchronous_uri_scheme_protocol("media", protocols::media)
         .setup(|app| {
             let data = app.path().app_data_dir()?;
-            let cache = app.path().app_cache_dir()?.join("thumbs");
+            let cache = app.path().app_cache_dir()?;
             std::fs::create_dir_all(&data)?;
             let store = Arc::new(Store::open(&data.join("newsro.sqlite")).map_err(|e| e.to_string())?);
             let engine = Arc::new(Engine::new(store.clone(), Some(&cache), EngineConfig::default()));
@@ -136,13 +139,12 @@ fn main() {
             // WebView2 profile caches (HTTP, code, GPU shader): transient, trimmed by maintenance.
             let ebwebview = app.path().app_local_data_dir()?.join("EBWebView").join("Default");
             let web = ["Cache", "Code Cache", "GPUCache"].iter().map(|d| ebwebview.join(d)).collect();
-            let cache_root = app.path().app_cache_dir()?;
-            let maintenance = Arc::new(CacheMaintenanceService::new(store.clone(), Some(cache.clone()), web, Some(cache_root)));
+            let maintenance = Arc::new(CacheMaintenanceService::new(store.clone(), Some(cache.join(THUMBNAIL_FOLDER)), web, Some(cache)));
             app.manage(extras::PendingBackup::default());
             app.manage(AppState {
                 engine,
                 maintenance,
-                scan_cancel: Arc::new(AtomicBool::new(false)),
+                research: research::Research::default(),
                 extend_cancel: Arc::new(AtomicBool::new(false)),
                 hydration_epoch: AtomicU64::new(0),
                 video_active: AtomicBool::new(false),
@@ -219,8 +221,10 @@ pub fn set_active(app: &tauri::AppHandle, state: &AppState, label: &str, active:
     }
     if active {
         state.engine.resume();
+        state.research.send(Command::Resume);
     } else {
         state.engine.suspend();
+        state.research.send(Command::Pause);
     }
     if !active {
         let _ = app.emit("app-active", false);

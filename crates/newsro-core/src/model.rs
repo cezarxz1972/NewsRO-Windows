@@ -240,8 +240,14 @@ pub struct Article {
     pub category: Category,
     pub is_noise: bool,
     pub author: Option<String>,
-    /// Card `▶ Video` badge from the title/URL only (no network, no preloading).
+    /// The headline or the address says there is a video (no network, no preloading).
     pub video: bool,
+    /// Whether the story has its own video; None until its page or listing said so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_video: Option<bool>,
+    /// Seconds, when the page states them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_duration: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub precision: Option<Precision>,
     /// Headline before the outlet edited it on the same URL ("ACTUALIZAT").
@@ -264,6 +270,35 @@ impl Article {
     /// A real publication date is known. Legacy rows (`precision == None`) count as verified.
     pub fn has_verified_date(&self) -> bool {
         self.precision != Some(Precision::Unknown)
+    }
+
+    /// Worth a `▶ Video` badge: what the page said, else what the headline says.
+    pub fn shows_video(&self) -> bool {
+        self.has_video.unwrap_or(self.video)
+    }
+
+    /// The same story found again: the richer facts win, whichever copy came first. The headline
+    /// stays, unless it was only made from the address.
+    pub fn merge(&mut self, other: &Article) {
+        self.settle_date(other.published_at, other.precision, other.outlet_updated_at);
+        if self.title == crate::text::title_from_slug(&self.url) {
+            self.title.clone_from(&other.title);
+        }
+        if self.summary.is_empty() {
+            self.summary.clone_from(&other.summary);
+        }
+        if self.image_url.is_none() {
+            self.image_url.clone_from(&other.image_url);
+        }
+        if self.author.as_deref().is_none_or(crate::author::is_desk) && other.author.is_some() {
+            self.author.clone_from(&other.author);
+        }
+        self.video |= other.video;
+        self.has_video = self.has_video.max(other.has_video);
+        self.video_duration = self.video_duration.or(other.video_duration);
+        self.previous_title = self.previous_title.take().or_else(|| other.previous_title.clone());
+        self.previous_summary = self.previous_summary.take().or_else(|| other.previous_summary.clone());
+        self.content_updated_at = self.content_updated_at.or(other.content_updated_at);
     }
 
     /// The hour of publication is known, not only the day.
@@ -431,7 +466,7 @@ pub(crate) fn sample(title: &str, source: Source, published_at: i64) -> Article 
         previous_title: None,
         previous_summary: None,
         content_updated_at: None,
-        outlet_updated_at: None,
+        outlet_updated_at: None, has_video: None, video_duration: None,
     }
 }
 

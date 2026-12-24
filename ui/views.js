@@ -42,14 +42,9 @@ let hydrateReset = true;
 
 function resetHydration() { hydrateReset = true; hydrateSent.clear(); }
 
-const looksLikePerson = (q) => {
-  const words = q.trim().split(/\s+/);
-  return words.length >= 2 && words.length <= 4 && words.every((w) => /^\p{Lu}[\p{L}'-]+$/u.test(w));
-};
-
 function hydrationTargets() {
   const v = state.view;
-  if (v === 'search' && !search.date) return [...search.local, ...search.remote];
+  // Rust reads the rows of an archive search itself.
   if (v === 'search') return search.date?.articles ?? [];
   if (v === 'date') return state.edition.data?.articles ?? [];
   if (v === 'latest') return (state.latest?.items ?? []).slice(0, state.latestShown);
@@ -63,18 +58,13 @@ function hydrateVisible(reset = false) {
   const fresh = hydrationTargets().filter((a) => !hydrateSent.has(a.id) && (!a.author || !hasTime(a)));
   if (!fresh.length) return;
   fresh.forEach((a) => hydrateSent.add(a.id));
-  let wanted = null;
-  if (state.view === 'search' && !search.date) {
-    if (search.mode === 'author' || looksLikePerson(search.query)) wanted = { kind: 'author', text: search.query };
-    else if (search.mode !== 'title') wanted = { kind: 'topic', text: search.query };
-  }
-  const args = { articles: fresh.slice(0, 400), wanted, reset: hydrateReset };
+  const args = { articles: fresh.slice(0, 400), wanted: null, reset: hydrateReset };
   hydrateReset = false;
   invoke('hydrate_visible', args).catch(() => {});
 }
 
 function patchLists(id, fn) {
-  const lists = [state.latest?.items, search.local, search.remote, search.date?.articles, state.edition.data?.articles];
+  const lists = [state.latest?.items, search.data?.articles, search.date?.articles, state.edition.data?.articles];
   for (const list of lists) list?.filter((x) => x.id === id).forEach(fn);
   for (const st of [...(state.feed?.stories ?? []), ...(state.edition.data?.stories ?? [])]) {
     for (const a of [st.lead, ...st.related]) if (a.id === id) fn(a);
@@ -88,8 +78,7 @@ function applyHydrated({ article, evicted }) {
   const id = article.id;
   const sel = `[data-id="${CSS.escape(id)}"]`;
   if (evicted) {
-    search.local = search.local.filter((a) => a.id !== id);
-    search.remote = search.remote.filter((a) => a.id !== id);
+    if (search.data) search.data.articles = search.data.articles.filter((a) => a.id !== id);
     $$(`#page ${sel}`).forEach((el) => el.remove());
     return;
   }
@@ -106,6 +95,8 @@ function applyHydrated({ article, evicted }) {
     title: article.title || a.title,
     summary: article.summary || a.summary,
     imageUrl: article.imageUrl ?? a.imageUrl,
+    hasVideo: article.hasVideo ?? a.hasVideo,
+    videoDuration: article.videoDuration ?? a.videoDuration,
   }));
   const a = article;
   const aid = CSS.escape(id);
@@ -172,20 +163,6 @@ function onSiteImported({ source, count }) {
 function applyAuthor(id, author) {
   const known = state.lookup.get(id);
   if (known) applyHydrated({ article: { ...known.article, author }, evicted: false });
-}
-
-function searchAuthor(name) {
-  search.mode = 'author';
-  search.sort = 'newest';
-  $('#search-input').value = name;
-  runSearch();
-}
-
-function onScanProgress(p) {
-  if (!search.scan?.running) return;
-  search.scan = { ...search.scan, page: p.page, maxPages: p.maxPages, found: p.found };
-  const el = $('#scan-text');
-  if (el) el.textContent = `Se scanează arhiva: pagina ${p.page}/${p.maxPages} · ${p.found} rezultate`;
 }
 
 // ---------- Context menu + copy menu ----------
@@ -514,6 +491,7 @@ async function renderSettings() {
       ${bar('Baza de date (articole, autori, căutare)', u.databaseBytes)}
       ${bar('&nbsp;&nbsp;din care indexul de căutare (FTS5)', u.index.ftsBytes)}
       ${bar('Imagini (miniaturi)', u.imageBytes)}
+      ${bar('Arhivele publicațiilor (cuprins)', u.archiveBytes)}
       ${bar('Cache WebView2', u.webBytes)}
       <div class="stor-row total"><span>Total</span><span>${mb(u.totalBytes)} din ${u.limitMb} MB</span></div>
       <div class="stor-meter"><span style="width:${Math.min(100, (u.totalBytes / (u.limitMb * 1048576)) * 100).toFixed(1)}%"></span></div>

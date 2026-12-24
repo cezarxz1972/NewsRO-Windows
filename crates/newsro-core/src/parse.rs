@@ -164,7 +164,7 @@ pub fn make_article(input: ArticleInput) -> Article {
         published_at: input.published_at,
         author: input.author,
         precision: None,
-        previous_title: None, previous_summary: None, content_updated_at: None, outlet_updated_at: None,
+        previous_title: None, previous_summary: None, content_updated_at: None, outlet_updated_at: None, has_video: None, video_duration: None,
     }
 }
 
@@ -265,6 +265,10 @@ static PATTERNS: LazyLock<HashMap<Source, Regex>> = LazyLock::new(|| {
     ])
 });
 
+/// Digi24 lists stories of every section on its search and author pages; the feed keeps to `/stiri/`.
+static DIGI24_ALL_SECTIONS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r##"href="((?:https://www\.digi24\.ro)?/(?:stiri|magazin|fara-categorie|special|opinii)/[^"#?]+-\d{6,})""##).unwrap());
+
 /// Byte-safe slice (indices moved down to char boundaries).
 fn cut(s: &str, mut a: usize, mut b: usize) -> &str {
     b = b.min(s.len());
@@ -287,8 +291,11 @@ pub struct Span {
 
 /// Splits HTML into spans owned by article links (up to the next link to a different article).
 pub fn article_spans(html: &str, source: Source) -> Vec<Span> {
+    PATTERNS.get(&source).map(|p| spans_of(html, source, p)).unwrap_or_default()
+}
+
+fn spans_of(html: &str, source: Source, pattern: &Regex) -> Vec<Span> {
     let base = source.home();
-    let Some(pattern) = PATTERNS.get(&source) else { return Vec::new() };
     let occ: Vec<(String, String, usize)> = pattern
         .captures_iter(html)
         .filter_map(|m| {
@@ -384,18 +391,24 @@ pub fn homepage_images(html: &str, source: Source, spans: &[Span]) -> HashMap<St
 
 static ANCHOR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?s)<a\b[^>]*href="([^"]+)"[^>]*>(.*?)</a>"#).unwrap());
 
-/// Longest anchor text per absolute URL, with its byte position.
+static LINK_HEADING: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)<h[1-4]\b[^>]*>(.*?)</h[1-4]>").unwrap());
+
+/// Longest anchor text per absolute URL, with its byte position. When a link wraps the whole card
+/// (Știrile ProTV archive pages), only the headline in it counts, not the photo credit or the date.
 pub fn anchor_titles(html: &str, source: Source) -> HashMap<String, (String, usize)> {
-    let mut out: HashMap<String, (String, usize)> = HashMap::new();
+    let mut best: HashMap<String, ((bool, usize), String, usize)> = HashMap::new();
     for m in ANCHOR.captures_iter(html) {
         let Some(url) = resolve_url(&m[1], source.home()) else { continue };
-        let text = plain_text(&m[2]);
-        if text.is_empty() || text.chars().count() <= out.get(&url).map(|t| t.0.chars().count()).unwrap_or(0) {
+        let headline = LINK_HEADING.captures(&m[2]).map(|h| plain_text(&h[1])).filter(|t| t.chars().count() >= 15);
+        let is_headline = headline.is_some();
+        let text = headline.unwrap_or_else(|| plain_text(&m[2]));
+        let rank = (is_headline, text.chars().count());
+        if text.is_empty() || best.get(&url).is_some_and(|b| rank <= b.0) {
             continue;
         }
-        out.insert(url, (text, m.get(0).unwrap().start()));
+        best.insert(url, (rank, text, m.get(0).unwrap().start()));
     }
-    out
+    best.into_iter().map(|(url, (_, text, at))| (url, (text, at))).collect()
 }
 
 static PARA: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)<p\b[^>]*>(.*?)</p>").unwrap());
@@ -539,22 +552,35 @@ pub struct ListingItem {
     pub image_url: Option<String>,
     pub author: Option<String>,
     pub published: Option<(i64, Precision)>,
+    /// Whether the card says the story has a video; None when the outlet's cards do not tell.
+    pub has_video: Option<bool>,
 }
 
 /// Search / author / topic result pages: sidebar widgets, navigation, footers and app-download
 /// banners are removed before any link is extracted (see [`crate::hygiene::main_content`]).
 pub fn search_listing_items(html: &str, source: Source) -> Vec<ListingItem> {
-    listing_items(&crate::hygiene::main_content(html), source)
+    let html = crate::hygiene::main_content(html);
+    let spans = match source {
+        Source::Digi24 => spans_of(&html, source, &DIGI24_ALL_SECTIONS),
+        _ => article_spans(&html, source),
+    };
+    // Știrile ProTV marks every card of an archive page whose story has its own video. A page
+    // without a single mark proves nothing: the design may have changed.
+    let marks_videos = source == Source::Protv && html.contains(crate::hygiene::VIDEO_ICON);
+    items_of(&html, source, spans, marks_videos)
 }
 
 /// Search-result and "latest" listing pages → items with dates and bylines where shown.
 pub fn listing_items(html: &str, source: Source) -> Vec<ListingItem> {
-    let spans = article_spans(html, source);
+    items_of(html, source, article_spans(html, source), false)
+}
+
+fn items_of(html: &str, source: Source, spans: Vec<Span>, marks_videos: bool) -> Vec<ListingItem> {
     let titles = anchor_titles(html, source);
     let images = homepage_images(html, source, &spans);
     let mut seen = HashSet::new();
     let mut out = Vec::new();
-    for a in &spans {
+    for a in spans.iter().filter(|a| !crate::protv::is_foreign(&a.url)) {
         let Some((title, _)) = titles.get(&a.url) else { continue };
         let title = &crate::hygiene::clean_listing_title(title);
         if title.chars().count() < 15 || !seen.insert(canonical(&a.url)) {
@@ -581,6 +607,7 @@ pub fn listing_items(html: &str, source: Source) -> Vec<ListingItem> {
             image_url: images.get(&a.slug).cloned(),
             author: own.iter().find_map(|t| listing_byline(t)),
             published,
+            has_video: marks_videos.then(|| own.iter().any(|t| own_card(t).contains(crate::hygiene::VIDEO_ICON))),
         });
     }
     out
@@ -598,6 +625,7 @@ pub fn article_from_listing(item: &ListingItem, source: Source, now: i64) -> Art
         author: item.author.clone(),
     });
     a.precision = Some(item.published.map(|p| p.1).unwrap_or(Precision::Unknown));
+    a.has_video = item.has_video;
     a
 }
 
@@ -626,11 +654,13 @@ pub fn wordpress_articles(json: &str, source: Source, now: i64) -> Vec<Article> 
                 return None;
             }
             let summary = plain_text(post.pointer("/excerpt/rendered").and_then(Value::as_str).unwrap_or(""));
-            let published = post
-                .get("date_gmt")
-                .and_then(Value::as_str)
+            let stamp = |name: &str| post.get(name).and_then(Value::as_str);
+            // Posts HotNews migrated in 2024 carry the local time in `date_gmt` too; read as UTC
+            // they would show two or three hours late.
+            let published = stamp("date_gmt")
+                .filter(|gmt| source != Source::Hotnews || Some(*gmt) != stamp("date"))
                 .and_then(|d| parse_romanian_date(&format!("{d}Z")))
-                .or_else(|| post.get("date").and_then(Value::as_str).and_then(parse_romanian_date))
+                .or_else(|| stamp("date").and_then(parse_romanian_date))
                 .map(|p| p.0);
             let verified = published.is_some();
             let published = published.unwrap_or(now);
@@ -638,8 +668,13 @@ pub fn wordpress_articles(json: &str, source: Source, now: i64) -> Vec<Article> 
             let a1 = meta.and_then(|m| m.get("author")).and_then(name_from);
             let a2 = meta.and_then(|m| m.get("creator")).and_then(name_from);
             let a3 = post.pointer("/yoast_head_json/author").and_then(name_from);
-            let author = best_author([a1.as_deref(), a2.as_deref(), a3.as_deref()]);
-            let image = post.get("jetpack_featured_media_url").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
+            // `_embed=author,wp:featuredmedia`: the post author's public name and the picture.
+            let a4 = post.pointer("/_embedded/author").and_then(name_from);
+            let author = best_author([a1.as_deref(), a2.as_deref(), a3.as_deref(), a4.as_deref()]);
+            let media = post.pointer("/_embedded/wp:featuredmedia/0");
+            let sizes = ["medium_large", "large", "medium"].map(|size| format!("/media_details/sizes/{size}/source_url"));
+            let embedded = sizes.iter().map(String::as_str).chain(["/source_url"]).find_map(|path| media?.pointer(path)?.as_str());
+            let image = post.get("jetpack_featured_media_url").and_then(Value::as_str).filter(|s| !s.is_empty()).or(embedded).map(str::to_string);
             let mut a = make_article(ArticleInput {
                 url: link,
                 title,

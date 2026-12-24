@@ -463,3 +463,20 @@ ins { color: #1e7d3c; background: rgba(52, 168, 83, 0.16); text-decoration: none
 .changes p.unchanged { display: none; color: var(--text-3); }
 .changes.all p.unchanged { display: block; }
 @media (prefers-color-scheme: dark) { del { color: #ff8a80; } ins { color: #6fd08c; } }
+
+/* ---------- All-time search ---------- */
+.pills > .group { display: contents; }
+.pills .divider { width: 1px; align-self: stretch; margin: 4px 6px; background: var(--sep); }
+.pill svg { width: 11px; height: 11px; }
+.pill-select { height: 28px; border-radius: 14px; font-weight: 600; }
+.pill-select.active { background: var(--accent); color: #fff; }
+.pill-select option { background: var(--card); color: var(--text); }
+.date-pill button { margin-right: -4px; padding: 0 4px; color: inherit; font-size: 12px; }
+#search-kind .date-pill { height: 28px; font-size: 12.5px; }
+.scan .end { margin-left: auto; }
+.outlets { margin-bottom: 14px; padding: 6px 14px; }
+.outlet { display: flex; align-items: center; gap: 10px; min-height: 36px; font-size: 12.5px; color: var(--text-2); }
+.outlet .grow { flex: 1; }
+#search-filters .pills { margin-bottom: 10px; }
+#search-list:empty { display: none; }
+.empty .btn { margin-top: 12px; }

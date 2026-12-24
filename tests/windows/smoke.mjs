@@ -182,15 +182,85 @@ await check('Briefing', async () => {
   return `${await page.locator('.brief-item').count()} items`;
 });
 
-await check('Search', async () => {
+/** Fills the search box and waits until the archives were read as far as this search goes. */
+async function searchFor(text) {
   await page.keyboard.press('Control+k');
-  await page.keyboard.type('guvern');
+  await page.fill('#search-input', text);
   await page.keyboard.press('Enter');
-  await page.waitForFunction(() => search.query === 'guvern' && !search.loading, null, { timeout: 90000 });
+  await page.waitForFunction((q) => search.query === q && search.data, text, { timeout: 30000 });
+  await archivesRead();
+}
+async function archivesRead() {
+  await sleep(1500);
+  await page.waitForFunction(() => search.data && !search.data.progress, null, { timeout: 120000 });
+  return page.evaluate(() => ({ found: search.data.found, video: search.data.videoCount, silent: search.data.outlets.filter((o) => o.state === 'failed').map((o) => `${o.source} (${o.text})`) }));
+}
+const told = (r) => `${r.found} articles, ${r.video} with video${r.silent.length ? `, silent: ${r.silent}` : ''}`;
+
+await check('Search', async () => {
+  await searchFor('guvern');
   await shot('cautare');
-  const r = await page.evaluate(() => ({ local: search.local.length, remote: search.remote.length, failed: search.failed }));
-  need(r.local > 0 && r.remote > 0, JSON.stringify(r));
-  return `${r.local} local, ${r.remote} from archives${r.failed.length ? `, silent: ${r.failed}` : ''}`;
+  const r = await archivesRead();
+  need(r.found > 20, told(r));
+  return told(r);
+});
+
+await check('Search in a past year, video only', async () => {
+  await page.selectOption('#search-year', '2019');
+  await page.waitForFunction(() => search.when.label === '2019' && search.data, null, { timeout: 30000 });
+  // Research of a whole year takes a while; "Oprește" keeps what was found.
+  await page.waitForFunction(() => search.data.found > 0 || !search.data.progress, null, { timeout: 90000 });
+  if (await page.locator('#search-stop').count()) await page.click('#search-stop').catch(() => {});
+  const r = await archivesRead();
+  const years = await page.evaluate(() => [...new Set(search.data.articles.map((a) => new Date(a.publishedAt).getUTCFullYear()))]);
+  need(r.found > 0 && years.every((y) => y === 2019 || y === 2018), `${told(r)}, years: ${years}`);
+  await page.click('#search-video');
+  await sleep(1500);
+  await shot('cautare-2019-video');
+  need(await page.evaluate(() => search.data.articles.every((a) => showsVideo(a))), 'a story without video is listed');
+  return told(r);
+});
+
+await check('Everything a journalist signed', async () => {
+  await page.evaluate(() => searchAuthor('Paula Herlo'));
+  await page.waitForFunction(() => search.data?.found > 0 || (search.data && !search.data.progress), null, { timeout: 60000 });
+  const r = await archivesRead();
+  await shot('autor');
+  need(r.found > 20, told(r));
+  return told(r);
+}, { required: false });
+
+await check('Old ProTV reports play', async () => {
+  // The oldest reports of the journalist just searched.
+  await page.selectOption('#search-sort', 'oldest');
+  await page.waitForFunction(() => search.sort === 'oldest' && search.data?.articles.length, null, { timeout: 20000 });
+  await sleep(1500);
+  const old = await page.evaluate(() => search.data.articles.filter((a) => a.source === 'protv' && a.hasVideo).slice(0, 4));
+  need(old.length, 'no old report with video');
+  const why = [];
+  let played = 0;
+  for (const a of old) {
+    await page.evaluate((x) => { remember(x); openArticle(x.id); }, a);
+    await page.waitForFunction(() => state.reader?.content, null, { timeout: 20000 });
+    let how = 'no video found on the page';
+    if (await page.locator('#play-btn').count()) {
+      await page.click('#play-btn');
+      const ran = await page.waitForFunction(() => document.querySelector('#player video')?.currentTime > 1, null, { timeout: 20000 }).then(() => true, () => false);
+      how = ran ? 'plays' : (await page.locator('#player iframe').count()) ? "outlet's player shown" : `did not start: ${await page.textContent('#video-note')}`;
+      played += ran;
+    }
+    why.push(`${new Date(a.publishedAt).getUTCFullYear()} ${how}`);
+    await shot('protv-vechi');
+    await closeReader();
+    await sleep(400);
+  }
+  need(played, why.join('; '));
+  return why.join('; ');
+}, { required: false });
+
+await check('Leaving the search ends it', async () => {
+  await view('latest');
+  need(await page.evaluate(() => !search.query && !search.data && search.mode === 'all'), 'the filters stayed');
 });
 
 await check('Edition of a past day', async () => {

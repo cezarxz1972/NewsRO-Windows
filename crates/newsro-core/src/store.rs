@@ -15,6 +15,7 @@ use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 use serde::Serialize;
 
 use crate::dates::{now_ms, CalendarDay};
+use crate::period::Period;
 use crate::model::{Article, Block, Category, ExtractedArticle, ExtractionMethod, Precision, Source};
 use crate::revisions::{is_meaningful_summary_change, is_meaningful_title_change};
 use crate::search::MatchMode;
@@ -40,7 +41,7 @@ pub const MAX_ARTICLES: i64 = 60_000;
 /// Unsaved article bodies: rolling cache of 7 days / 150 articles. Saved ones are permanent.
 pub const BODY_TTL_MS: i64 = 7 * 24 * 3600 * 1000;
 pub const BODY_MAX_UNSAVED: i64 = 150;
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 /// Per-article body text cap (characters) so one huge page never bloats the database.
 const BODY_MAX_CHARS: usize = 60_000;
 
@@ -76,6 +77,18 @@ pub struct Hydrated {
     pub title: Option<String>,
     pub summary: Option<String>,
     pub image: Option<String>,
+    /// Whether the page carries the story's own video (None: not looked at), and its seconds.
+    pub has_video: Option<bool>,
+    pub video_duration: Option<u32>,
+}
+
+/// What a search of the local index is limited to.
+#[derive(Debug, Clone, Default)]
+pub struct Filter<'a> {
+    pub mode: MatchMode,
+    pub sources: &'a [Source],
+    pub period: Period,
+    pub video_only: bool,
 }
 
 /// Live numbers for Settings › Stocare & Curățare automată.
@@ -137,7 +150,7 @@ impl ParsedQuery {
 }
 
 pub(crate) const ARTICLE_COLUMNS: &str = "a.id, a.source, a.title, a.summary, a.url, a.image_url, a.published_at, a.category, a.is_noise, a.author, a.video, \
-     a.precision, a.previous_title, a.previous_summary, a.content_updated_at, a.outlet_updated_at";
+     a.precision, a.previous_title, a.previous_summary, a.content_updated_at, a.outlet_updated_at, a.has_video, a.video_duration";
 
 pub(crate) fn precision_to_i(p: Option<Precision>) -> Option<i64> {
     p.map(|p| p as i64)
@@ -280,6 +293,20 @@ impl Store {
                  CREATE TABLE IF NOT EXISTS read_marks (id TEXT PRIMARY KEY, read_at INTEGER NOT NULL);",
             )?;
         }
+        if from < 7 {
+            // Whether a story has its own video (NULL: its page was not read), for "Doar video",
+            // and when a row was last found, so the storage cap does not delete a story from 2019
+            // that was found today before one from last week that nobody asked for since.
+            tx.execute_batch(
+                "ALTER TABLE articles ADD COLUMN has_video INTEGER;
+                 ALTER TABLE articles ADD COLUMN video_duration INTEGER;
+                 ALTER TABLE articles ADD COLUMN seen_at INTEGER;
+                 CREATE INDEX IF NOT EXISTS articles_video ON articles(published_at) WHERE has_video = 1;
+                 CREATE INDEX IF NOT EXISTS articles_seen ON articles(seen_at, published_at);
+                 UPDATE articles SET seen_at = published_at;
+                 UPDATE articles SET has_video = 1 WHERE url LIKE '%/video/%' OR id IN (SELECT id FROM library WHERE content LIKE '%\"video\":{%');",
+            )?;
+        }
         tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
         tx.commit()?;
         Ok(())
@@ -349,7 +376,8 @@ impl Store {
         for a in articles.iter_mut() {
             let existing = tx
                 .query_row(
-                    "SELECT rowid, title, summary, previous_title, previous_summary, content_updated_at, precision, published_at, author, outlet_updated_at FROM articles WHERE id = ?1",
+                    "SELECT rowid, title, summary, previous_title, previous_summary, content_updated_at, precision, published_at, author, outlet_updated_at,
+                        has_video, video_duration FROM articles WHERE id = ?1",
                     params![a.id],
                     |r| {
                         Ok((
@@ -363,6 +391,8 @@ impl Store {
                             r.get::<_, i64>(7)?,
                             r.get::<_, Option<String>>(8)?,
                             r.get::<_, Option<i64>>(9)?,
+                            r.get::<_, Option<bool>>(10)?,
+                            r.get::<_, Option<u32>>(11)?,
                         ))
                     },
                 )
@@ -370,7 +400,9 @@ impl Store {
             let mut title = a.title.clone();
             let mut summary = a.summary.clone();
             let (mut prev_title, mut prev_summary, mut updated_at) = (a.previous_title.clone(), a.previous_summary.clone(), a.content_updated_at);
-            if let Some((_, old_title, old_summary, p_title, p_summary, p_at, old_prec, old_published, old_author, old_update)) = &existing {
+            if let Some((_, old_title, old_summary, p_title, p_summary, p_at, old_prec, old_published, old_author, old_update, old_video, old_duration)) = &existing {
+                a.has_video = a.has_video.max(*old_video);
+                a.video_duration = a.video_duration.or(*old_duration);
                 prev_title = p_title.clone().or(prev_title);
                 prev_summary = p_summary.clone().or(prev_summary);
                 updated_at = p_at.or(updated_at);
@@ -404,15 +436,16 @@ impl Store {
             a.summary = summary.clone();
             tx.execute(
                 "INSERT INTO articles (id, source, title, summary, url, image_url, published_at, category, is_noise, author, video, precision,
-                    previous_title, previous_summary, content_updated_at, outlet_updated_at)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)
+                    previous_title, previous_summary, content_updated_at, outlet_updated_at, has_video, video_duration, seen_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)
                  ON CONFLICT(id) DO UPDATE SET title=excluded.title, summary=excluded.summary,
                     image_url=COALESCE(excluded.image_url, articles.image_url),
                     author=COALESCE(excluded.author, articles.author),
                     published_at=excluded.published_at, precision=excluded.precision,
                     category=excluded.category, is_noise=excluded.is_noise,
                     previous_title=excluded.previous_title, previous_summary=excluded.previous_summary,
-                    content_updated_at=excluded.content_updated_at, outlet_updated_at=excluded.outlet_updated_at",
+                    content_updated_at=excluded.content_updated_at, outlet_updated_at=excluded.outlet_updated_at,
+                    has_video=excluded.has_video, video_duration=excluded.video_duration, seen_at=excluded.seen_at",
                 params![
                     a.id,
                     a.source.id(),
@@ -429,13 +462,16 @@ impl Store {
                     prev_title,
                     prev_summary,
                     updated_at,
-                    a.outlet_updated_at
+                    a.outlet_updated_at,
+                    a.has_video,
+                    a.video_duration,
+                    now
                 ],
             )?;
             let rowid: i64 = tx.query_row("SELECT rowid FROM articles WHERE id = ?1", params![a.id], |r| r.get(0))?;
             Self::reindex(&tx, rowid)?;
         }
-        // Rolling archive cap: oldest unsaved rows go first.
+        // Rolling archive cap: the unsaved rows not found for the longest time go first.
         let count: i64 = tx.query_row("SELECT COUNT(*) FROM articles", [], |r| r.get(0))?;
         if count > MAX_ARTICLES + 500 {
             Self::delete_oldest(&tx, count - MAX_ARTICLES)?;
@@ -448,7 +484,7 @@ impl Store {
         let ids: Vec<i64> = {
             let mut stmt = conn.prepare(
                 "SELECT rowid FROM articles WHERE saved_at IS NULL AND id NOT IN (SELECT id FROM library WHERE shelf = 'saved')
-                 ORDER BY published_at ASC LIMIT ?1",
+                 ORDER BY seen_at ASC, published_at ASC LIMIT ?1",
             )?;
             let rows: Vec<i64> = stmt.query_map(params![n], |r| r.get(0))?.flatten().collect();
             rows
@@ -480,6 +516,8 @@ impl Store {
             previous_summary: row.get(13)?,
             content_updated_at: row.get(14)?,
             outlet_updated_at: row.get(15)?,
+            has_video: row.get(16)?,
+            video_duration: row.get(17)?,
         })
     }
 
@@ -494,13 +532,7 @@ impl Store {
         let mut stmt = conn.prepare_cached(&format!("SELECT {ARTICLE_COLUMNS} FROM articles a WHERE a.id = ?1"))?;
         for a in articles.iter_mut() {
             if let Some(known) = stmt.query_row(params![a.id], Self::row_to_article).optional()? {
-                a.settle_date(known.published_at, known.precision, known.outlet_updated_at);
-                if a.author.is_none() {
-                    a.author = known.author;
-                }
-                a.previous_title = a.previous_title.take().or(known.previous_title);
-                a.previous_summary = a.previous_summary.take().or(known.previous_summary);
-                a.content_updated_at = a.content_updated_at.or(known.content_updated_at);
+                a.merge(&known);
             }
         }
         Ok(())
@@ -521,17 +553,35 @@ impl Store {
     /// longer word ("ohan" in "Iohannis", or 1–2 letters) fall back to `LIKE '%…%'`. Every word
     /// must match (AND), in any of the columns (or only title/author per `mode`).
     pub fn search(&self, query: &str, mode: MatchMode, sources: &[Source], limit: usize, offset: usize) -> Result<Vec<Article>> {
+        self.search_filtered(query, &Filter { mode, sources, ..Default::default() }, limit, offset)
+    }
+
+    /// [`Store::search`] kept to a period (a story of unknown date is in none) and to videos.
+    pub fn search_filtered(&self, query: &str, filter: &Filter, limit: usize, offset: usize) -> Result<Vec<Article>> {
+        let Filter { mode, sources, period, video_only } = filter.clone();
         let parsed = ParsedQuery::parse(query);
         if parsed.is_empty() {
             return Ok(Vec::new());
         }
         let conn = self.conn();
         let want = limit + offset;
-        let source_sql = if sources.is_empty() {
+        let mut source_sql = if sources.is_empty() {
             String::new()
         } else {
             format!(" AND a.source IN ({})", sources.iter().map(|s| format!("'{}'", s.id())).collect::<Vec<_>>().join(","))
         };
+        if !period.is_all() {
+            source_sql += " AND COALESCE(a.precision, 3) > 0";
+        }
+        if let Some(start) = period.start() {
+            source_sql += &format!(" AND a.published_at >= {start}");
+        }
+        if let Some(end) = period.end() {
+            source_sql += &format!(" AND a.published_at < {end}");
+        }
+        if video_only {
+            source_sql += " AND COALESCE(a.has_video, a.video) = 1";
+        }
         let mut found: Vec<Article> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
 
@@ -627,7 +677,10 @@ impl Store {
             .query_row("SELECT rowid, title, url FROM articles WHERE id = ?1", params![id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))
             .optional()?;
         if let Some((rowid, title, url)) = existing {
-            if let Some(name) = &page.author {
+            let written: Option<String> = tx.query_row("SELECT author FROM articles WHERE id = ?1", params![id], |r| r.get(0))?;
+            // The desk never takes the place of a journalist known from their own page.
+            let keeps = |name: &str| crate::author::is_desk(name) && written.as_deref().is_some_and(|w| !crate::author::is_desk(w));
+            if let Some(name) = page.author.as_ref().filter(|n| !keeps(n)) {
                 tx.execute("UPDATE articles SET author = ?2, author_checked_at = ?3 WHERE id = ?1", params![id, name, now])?;
             } else {
                 tx.execute("UPDATE articles SET author_checked_at = ?2 WHERE id = ?1", params![id, now])?;
@@ -657,6 +710,9 @@ impl Store {
             }
             if let Some(image) = page.image.as_deref().filter(|t| !t.is_empty()) {
                 tx.execute("UPDATE articles SET image_url = ?2 WHERE id = ?1 AND image_url IS NULL", params![id, image])?;
+            }
+            if let Some(has_video) = page.has_video {
+                tx.execute("UPDATE articles SET has_video = MAX(COALESCE(has_video, 0), ?2), video_duration = COALESCE(?3, video_duration) WHERE id = ?1", params![id, has_video, page.video_duration])?;
             }
             Self::reindex(&tx, rowid)?;
         }
@@ -1039,7 +1095,7 @@ mod tests {
             precision: None,
             previous_title: None,
             previous_summary: None,
-            content_updated_at: None, outlet_updated_at: None,
+            content_updated_at: None, outlet_updated_at: None, has_video: None, video_duration: None,
         }
     }
 

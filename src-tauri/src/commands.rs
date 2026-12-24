@@ -13,8 +13,7 @@ use newsro_core::finder::Match;
 use newsro_core::hygiene::Wanted;
 use newsro_core::maintenance::{AutoClearInterval, MaintenanceReport, StorageLimit, StorageUsage};
 use newsro_core::model::{Article, ArticleVideo, ExtractedArticle, Source, VideoKind};
-use newsro_core::search::{MatchMode, Sort};
-use newsro_core::service::{DateArchiveResult, Engine, FeedResult, HydrationUpdate, LatestResult, SearchResult};
+use newsro_core::service::{DateArchiveResult, Engine, FeedResult, HydrationUpdate, LatestResult};
 use newsro_core::store::Shelf;
 use newsro_core::video::{is_hls, observator};
 use serde::{Deserialize, Serialize};
@@ -27,7 +26,7 @@ use crate::AppState;
 
 type CmdResult<T> = Result<T, String>;
 
-fn sources(ids: Option<Vec<String>>) -> Vec<Source> {
+pub fn sources(ids: Option<Vec<String>>) -> Vec<Source> {
     ids.unwrap_or_default().iter().filter_map(|s| Source::from_id(s)).collect()
 }
 
@@ -129,46 +128,6 @@ pub struct DetectedDate {
 #[tauri::command]
 pub fn detect_date(query: String) -> Option<DetectedDate> {
     Engine::detect_date(&query).map(|q| DetectedDate { day: q.day.iso(), title: q.day.title(), keywords: q.keywords })
-}
-
-#[tauri::command]
-pub fn search_local(state: State<'_, AppState>, query: String, mode: Option<MatchMode>, sort: Option<Sort>, sources: Option<Vec<String>>, offset: Option<usize>) -> Vec<Article> {
-    state.engine.search_local(&query, mode.unwrap_or_default(), &self::sources(sources), sort.unwrap_or_default(), offset.unwrap_or(0))
-}
-
-/// Page 1 = the initial pages 1–3 of every outlet; later pages one page at a time.
-#[tauri::command]
-pub async fn search_archives(state: State<'_, AppState>, query: String, page: Option<u32>, sources: Option<Vec<String>>) -> CmdResult<SearchResult> {
-    let q = query.trim().chars().take(120).collect::<String>();
-    if q.is_empty() {
-        return Err("Lipsește termenul de căutare.".into());
-    }
-    let sources = self::sources(sources);
-    let page = page.unwrap_or(1).clamp(1, 50);
-    Ok(if page == 1 { state.engine.search_initial(&q, &sources).await } else { state.engine.search_archives(&q, page, &sources).await })
-}
-
-/// "Scanează profund arhiva (toate paginile)": pages 4–15 with live `scan-progress` events.
-#[tauri::command]
-pub async fn deep_scan_start(app: AppHandle, state: State<'_, AppState>, query: String, sources: Option<Vec<String>>) -> CmdResult<SearchResult> {
-    let q = query.trim().chars().take(120).collect::<String>();
-    if q.is_empty() {
-        return Err("Lipsește termenul de căutare.".into());
-    }
-    state.scan_cancel.store(false, Ordering::SeqCst);
-    let cancel = state.scan_cancel.clone();
-    let result = state
-        .engine
-        .deep_scan(&q, &self::sources(sources), &cancel, move |p| {
-            let _ = app.emit("scan-progress", p);
-        })
-        .await;
-    Ok(result)
-}
-
-#[tauri::command]
-pub fn deep_scan_cancel(state: State<'_, AppState>) {
-    state.scan_cancel.store(true, Ordering::SeqCst);
 }
 
 #[tauri::command]
