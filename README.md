@@ -45,6 +45,7 @@ Target: well under 100 MB total RAM in normal use.
 
 - **Thumbnails** are downloaded and downsampled in Rust (240, 640 or 960 px edge, JPEG q78) and served through a custom `thumb` protocol, so the WebView never decodes full-size images. A 15 MB in-memory LRU and a 50 MB on-disk LRU hold them.
 - Lists use lazy images, `content-visibility` and a capped DOM.
+- **Scrolling**: pictures just below the screen are put on disk before their rows arrive; one slow outlet never takes every download, and a host that keeps refusing pictures is left alone for 2 to 30 minutes. Bylines and dates found in the background change the page once it stands still.
 - WebView2 starts with background networking, sync, component updates, translation, crash reporting and other services disabled, and at most two renderer processes.
 - **Minimized**: timers stop, background author lookups are cancelled, the WebView is hidden, its memory target is set to low and it is suspended (`TrySuspend`). Restoring the window resumes it.
 - **Battery**: power state comes from `GetSystemPowerStatus`. Nothing polls while the window is minimized or unfocused (unless background alerts were chosen), or while Battery Saver is on; auto-refresh pauses itself. Requests time out after 8 s, at most 3 enrichment fetches run at once, and only one instance of the app can run.

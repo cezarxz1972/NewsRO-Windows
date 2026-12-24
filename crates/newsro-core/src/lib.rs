@@ -24,6 +24,7 @@ pub mod model;
 pub mod opml;
 pub mod net;
 pub mod parse;
+pub mod pictures;
 pub mod ranking;
 pub mod revisions;
 pub mod rss;

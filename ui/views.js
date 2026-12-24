@@ -136,7 +136,7 @@ function replaceLatestSoon() {
   replaceLatestSoon.timer = setTimeout(() => {
     if (!state.latest) return;
     sortWire(state.latest.items);
-    if (state.view === 'latest') renderLatest();
+    if (state.view === 'latest') atRest(() => { if (state.view === 'latest') renderLatest(); });
   }, 400);
 }
 

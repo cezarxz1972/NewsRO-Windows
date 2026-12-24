@@ -25,6 +25,7 @@ use crate::images::{self, DiskCache, MemoryCache};
 use crate::model::{Article, ExtractedArticle, Precision, RankedStory, Source};
 use crate::net::Http;
 use crate::parse::{article_from_listing, article_spans, articles_from_items, edit_stamped, homepage_articles, homepage_images, ordered_slugs, search_listing_items, wordpress_articles};
+use crate::pictures::{is_refusal, Pictures};
 use crate::ranking::{rank, RankingConfig};
 use crate::rss::parse_rss;
 use crate::search::{self, latest_endpoint, merge_results, merge_wire, search_endpoints, Format, MatchMode, Sort};
@@ -133,8 +134,11 @@ pub struct Engine {
     net: Arc<Semaphore>,
     /// Hydration (authors + exact dates): batches of 4 concurrent page fetches.
     hydrate_net: Arc<Semaphore>,
-    /// Thumbnails have their own small pool so images never queue behind feeds.
-    image_net: Arc<Semaphore>,
+    /// Thumbnails have their own places so images never queue behind feeds.
+    pictures: Pictures,
+    /// Pictures just ahead of the reader use only a few of those places.
+    prefetch_wait: Semaphore,
+    prefetch_round: AtomicU64,
     decode: Arc<Semaphore>,
     generation: AtomicU64,
     /// Bumped on every new query / view: cancels in-flight priority-1 hydration of the old one.
@@ -183,7 +187,9 @@ impl Engine {
             budget: config.source_budget,
             net: Arc::new(Semaphore::new(config.enrichment_concurrency.max(1))),
             hydrate_net: Arc::new(Semaphore::new(4)),
-            image_net: Arc::new(Semaphore::new(4)),
+            pictures: Pictures::default(),
+            prefetch_wait: Semaphore::new(3),
+            prefetch_round: AtomicU64::new(0),
             decode: Arc::new(Semaphore::new(2)),
             generation: AtomicU64::new(0),
             hydration_epoch: AtomicU64::new(0),
@@ -226,6 +232,9 @@ impl Engine {
         let mut known = self.network.lock().unwrap_or_else(|e| e.into_inner());
         let moved = known.is_some_and(|k| k != current);
         *known = Some(current);
+        if moved {
+            self.pictures.forget_refusals();
+        }
         moved && self.http.gate().network_changed()
     }
 
@@ -313,6 +322,9 @@ impl Engine {
 
     pub async fn load_feed(&self, force: bool) -> FeedResult {
         self.notice_network();
+        if force {
+            self.pictures.forget_refusals();
+        }
         let now = now_ms();
         let per_source = join_all(Source::active().into_iter().map(|source| async move {
             if let Source::Custom(_) = source {
@@ -970,30 +982,84 @@ impl Engine {
     /// Downsampled JPEG thumbnail (memory LRU → disk LRU → network + decode).
     pub async fn thumbnail(&self, url: &str, max_edge: u32) -> Option<Arc<Vec<u8>>> {
         let max_edge = max_edge.clamp(160, 960);
-        let parsed = url::Url::parse(url).ok()?;
-        if !matches!(parsed.scheme(), "http" | "https") {
-            return None;
-        }
-        let key = images::cache_key(&format!("{max_edge}:{url}"));
-        if let Some(hit) = self.memory.get(&key) {
+        let key = Self::thumbnail_key(url, max_edge)?;
+        if let Some(hit) = self.cached_thumbnail(&key) {
             return Some(hit);
         }
-        if let Some(disk) = &self.disk {
-            if let Some(bytes) = disk.get(&key) {
-                return Some(self.memory.insert(key, bytes));
-            }
+        let turn = self.pictures.turn(&key);
+        let _turn = turn.lock().await;
+        if let Some(hit) = self.cached_thumbnail(&key) {
+            return Some(hit);
+        }
+        let small = self.make_thumbnail(url, &key, max_edge).await?;
+        Some(self.memory.insert(key, small))
+    }
+
+    fn thumbnail_key(url: &str, max_edge: u32) -> Option<String> {
+        let parsed = url::Url::parse(url).ok()?;
+        matches!(parsed.scheme(), "http" | "https").then(|| images::cache_key(&format!("{max_edge}:{url}")))
+    }
+
+    fn cached_thumbnail(&self, key: &str) -> Option<Arc<Vec<u8>>> {
+        self.memory.get(key).or_else(|| Some(self.memory.insert(key.to_string(), self.disk.as_ref()?.get(key)?)))
+    }
+
+    /// Downloads, shrinks and stores one picture on disk.
+    async fn make_thumbnail(&self, url: &str, key: &str, max_edge: u32) -> Option<Vec<u8>> {
+        if self.pictures.is_missing(url) {
+            return None;
         }
         let referer = Source::of_url(url).map(|s| format!("{}/", s.home()));
         let original = {
-            let _permit = self.image_net.acquire().await.ok()?;
-            within(self.budget, self.http.get_image(url, referer.as_deref(), images::MAX_SOURCE_BYTES)).await?.ok()?
+            let _place = self.pictures.place(url).await?;
+            match within(self.budget, self.http.get_image(url, referer.as_deref(), images::MAX_SOURCE_BYTES)).await {
+                Some(Ok(bytes)) => {
+                    self.pictures.answered(url);
+                    bytes
+                }
+                Some(Err(e)) if !is_refusal(&e) => {
+                    self.pictures.answered(url);
+                    self.pictures.set_missing(url);
+                    return None;
+                }
+                _ => {
+                    // Without a network nobody refused anything.
+                    if local_address().is_some() {
+                        self.pictures.refused(url);
+                    }
+                    return None;
+                }
+            }
         };
         let _permit = self.decode.acquire().await.ok()?;
-        let small = tokio::task::spawn_blocking(move || images::downsample(&original, max_edge)).await.ok()?.ok()?;
+        let Ok(small) = tokio::task::spawn_blocking(move || images::downsample(&original, max_edge)).await.ok()? else {
+            self.pictures.set_missing(url);
+            return None;
+        };
         if let Some(disk) = &self.disk {
-            disk.put(&key, &small);
+            disk.put(key, &small);
         }
-        Some(self.memory.insert(key, small))
+        Some(small)
+    }
+
+    /// Puts the pictures just ahead of the reader on disk, so they are ready when their rows
+    /// arrive. A new call replaces the pictures still waiting from the one before.
+    pub async fn prefetch_thumbnails(&self, pictures: &[(String, u32)]) {
+        let Some(disk) = &self.disk else { return };
+        let round = self.prefetch_round.fetch_add(1, Ordering::SeqCst) + 1;
+        join_all(pictures.iter().map(|(url, edge)| async move {
+            let edge = (*edge).clamp(160, 960);
+            let Some(key) = Self::thumbnail_key(url, edge) else { return };
+            let _wait = self.prefetch_wait.acquire().await;
+            if self.is_paused() || self.prefetch_round.load(Ordering::SeqCst) != round || disk.contains(&key) {
+                return;
+            }
+            let turn = self.pictures.turn(&key);
+            // On screen already: that request brings it.
+            let Ok(_turn) = turn.try_lock() else { return };
+            self.make_thumbnail(url, &key, edge).await;
+        }))
+        .await;
     }
 
     // ---------- Hydration (authors + exact dates) ----------

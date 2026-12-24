@@ -48,6 +48,7 @@ fn commands() -> Commands {
         commands::deep_scan_cancel,
         commands::hydrate_visible,
         commands::check_edits,
+        commands::prefetch_thumbnails,
         sitecheck::open_site_check,
         commands::find_in_article,
         commands::set_read,

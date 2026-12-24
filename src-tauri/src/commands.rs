@@ -93,6 +93,13 @@ pub fn hydrate_visible(app: AppHandle, state: State<'_, AppState>, articles: Vec
     });
 }
 
+/// Pictures of the rows just below the screen, as (address, width): they go to the disk cache only.
+#[tauri::command]
+pub fn prefetch_thumbnails(state: State<'_, AppState>, pictures: Vec<(String, u32)>) {
+    let engine = state.engine.clone();
+    tauri::async_runtime::spawn(async move { engine.prefetch_thumbnails(&pictures).await });
+}
+
 /// Latest rows on screen: their pages are asked when the outlet last edited them (at most once in
 /// 15 minutes each, never while hidden or on Battery Saver).
 #[tauri::command]

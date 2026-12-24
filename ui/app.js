@@ -471,6 +471,54 @@ function renderLatest() {
   checkEditsSoon();
 }
 
+// ---------- Smooth scrolling ----------
+
+const scrollWork = { timer: null, waiting: [] };
+
+function scrolled() {
+  clearTimeout(scrollWork.timer);
+  scrollWork.timer = setTimeout(() => {
+    scrollWork.timer = null;
+    for (const work of scrollWork.waiting.splice(0)) work();
+  }, 200);
+}
+
+/** Bylines, dates and edits found in the background change the page only while it stands still. */
+function atRest(work) {
+  if (scrollWork.timer) scrollWork.waiting.push(work); else work();
+}
+
+/** Rows below the screen get their pictures on disk before they arrive (this decodes nothing in the page). */
+function watchPictures() {
+  let near = [];
+  let asked = '';
+  const watched = new WeakSet();
+  const ahead = new IntersectionObserver((entries) => {
+    const left = new Set(entries.filter((e) => !e.isIntersecting).map((e) => e.target));
+    near = near.filter((el) => el.isConnected && !left.has(el)).concat(entries.filter((e) => e.isIntersecting).map((e) => e.target));
+    const pictures = [];
+    for (const el of near) {
+      const img = el.querySelector('img[loading="lazy"]');
+      if (!img || img.complete) continue;
+      const q = new URL(img.src).searchParams;
+      if (q.get('u')) pictures.push([q.get('u'), Number(q.get('w'))]);
+    }
+    const next = JSON.stringify(pictures);
+    if (!pictures.length || next === asked) return;
+    asked = next;
+    invoke('prefetch_thumbnails', { pictures: pictures.slice(0, 40) }).catch(() => {});
+  }, { root: $('#scroller'), rootMargin: '0px 0px 1200px 0px' });
+  let planned = false;
+  new MutationObserver(() => {
+    if (planned) return;
+    planned = true;
+    requestAnimationFrame(() => {
+      planned = false;
+      for (const el of $$('#page [data-id]')) if (!watched.has(el)) { watched.add(el); ahead.observe(el); }
+    });
+  }).observe($('#page'), { childList: true, subtree: true });
+}
+
 // ---------- Auto-refresh (Latest only, off by default, never in the background) ----------
 
 let autoTimer = null;
@@ -1084,7 +1132,7 @@ function bind() {
   });
 
   document.addEventListener('visibilitychange', () => { setIdle(); updateAutoRefresh(); });
-  $('#scroller').addEventListener('scroll', checkEditsSoon, { passive: true });
+  $('#scroller').addEventListener('scroll', () => { scrolled(); checkEditsSoon(); }, { passive: true });
   // Back on a network (maybe another one): ask the outlets that did not answer again.
   window.addEventListener('online', () => {
     if (!state.active || !(state.failed.size || state.latest?.failed.length)) return;
@@ -1134,7 +1182,8 @@ async function start() {
   state.savedCount = saved.length;
   state.power = power;
 
-  listen('hydrated', (e) => applyHydrated(e.payload));
+  listen('hydrated', (e) => atRest(() => applyHydrated(e.payload)));
+  watchPictures();
   listen('site-imported', (e) => onSiteImported(e.payload));
   listen('scan-progress', (e) => onScanProgress(e.payload));
   listen('extend-progress', (e) => onExtendProgress(e.payload));

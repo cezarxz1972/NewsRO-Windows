@@ -148,6 +148,10 @@ impl DiskCache {
         Some(data)
     }
 
+    pub fn contains(&self, key: &str) -> bool {
+        self.path(key).exists()
+    }
+
     pub fn put(&self, key: &str, data: &[u8]) {
         let tmp = self.dir.join(format!("{key}.tmp"));
         if fs::write(&tmp, data).is_ok() {
