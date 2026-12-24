@@ -15,7 +15,7 @@ use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 use serde::Serialize;
 
 use crate::dates::{now_ms, CalendarDay};
-use crate::model::{Article, Category, Precision, Source};
+use crate::model::{Article, Block, Category, ExtractedArticle, ExtractionMethod, Precision, Source};
 use crate::revisions::{is_meaningful_summary_change, is_meaningful_title_change};
 use crate::search::MatchMode;
 use crate::text::{fold, slug, title_from_slug};
@@ -40,7 +40,7 @@ pub const MAX_ARTICLES: i64 = 60_000;
 /// Unsaved article bodies: rolling cache of 7 days / 150 articles. Saved ones are permanent.
 pub const BODY_TTL_MS: i64 = 7 * 24 * 3600 * 1000;
 pub const BODY_MAX_UNSAVED: i64 = 150;
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 /// Per-article body text cap (characters) so one huge page never bloats the database.
 const BODY_MAX_CHARS: usize = 60_000;
 
@@ -59,7 +59,8 @@ impl Shelf {
     }
     fn cap(self) -> i64 {
         match self {
-            Shelf::Saved => 1000,
+            // What the user saved is never deleted by the app.
+            Shelf::Saved => i64::MAX,
             Shelf::History => 300,
         }
     }
@@ -138,7 +139,7 @@ impl ParsedQuery {
 pub(crate) const ARTICLE_COLUMNS: &str = "a.id, a.source, a.title, a.summary, a.url, a.image_url, a.published_at, a.category, a.is_noise, a.author, a.video, \
      a.precision, a.previous_title, a.previous_summary, a.content_updated_at, a.outlet_updated_at";
 
-fn precision_to_i(p: Option<Precision>) -> Option<i64> {
+pub(crate) fn precision_to_i(p: Option<Precision>) -> Option<i64> {
     p.map(|p| p as i64)
 }
 
@@ -268,6 +269,17 @@ impl Store {
                  END;",
             )?;
         }
+        if from < 6 {
+            // The text before the newsroom's last edit, the offline copy of saved articles, and the
+            // read marks a backup brings for articles this archive does not have (yet).
+            tx.execute_batch(
+                "ALTER TABLE articles ADD COLUMN previous_body TEXT;
+                 ALTER TABLE articles ADD COLUMN body_updated_at INTEGER;
+                 CREATE INDEX IF NOT EXISTS articles_body_updated ON articles(body_updated_at) WHERE previous_body IS NOT NULL;
+                 ALTER TABLE library ADD COLUMN content TEXT;
+                 CREATE TABLE IF NOT EXISTS read_marks (id TEXT PRIMARY KEY, read_at INTEGER NOT NULL);",
+            )?;
+        }
         tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
         tx.commit()?;
         Ok(())
@@ -279,7 +291,7 @@ impl Store {
 
     // ---------- FTS maintenance ----------
 
-    fn reindex(conn: &Connection, rowid: i64) -> rusqlite::Result<()> {
+    pub(crate) fn reindex(conn: &Connection, rowid: i64) -> rusqlite::Result<()> {
         conn.execute("DELETE FROM articles_fts WHERE rowid = ?1", params![rowid])?;
         let row = conn
             .query_row(
@@ -704,13 +716,17 @@ impl Store {
     // ---------- Read state ----------
 
     pub fn set_read(&self, id: &str, read: bool, now: i64) -> Result<()> {
-        self.conn().execute("UPDATE articles SET read_at = ?2 WHERE id = ?1", params![id, read.then_some(now)])?;
+        let conn = self.conn();
+        conn.execute("UPDATE articles SET read_at = ?2 WHERE id = ?1", params![id, read.then_some(now)])?;
+        if !read {
+            conn.execute("DELETE FROM read_marks WHERE id = ?1", params![id])?;
+        }
         Ok(())
     }
 
     pub fn read_ids(&self, limit: usize) -> Result<HashSet<String>> {
         let conn = self.conn();
-        let mut stmt = conn.prepare_cached("SELECT id FROM articles WHERE read_at IS NOT NULL ORDER BY read_at DESC LIMIT ?1")?;
+        let mut stmt = conn.prepare_cached("SELECT id, read_at FROM articles WHERE read_at IS NOT NULL UNION SELECT id, read_at FROM read_marks ORDER BY 2 DESC LIMIT ?1")?;
         let rows = stmt.query_map(params![limit as i64], |r| r.get::<_, String>(0))?;
         Ok(rows.flatten().collect())
     }
@@ -721,8 +737,11 @@ impl Store {
     pub fn store_body(&self, id: &str, text: &str, now: i64) -> Result<()> {
         let conn = self.conn();
         let body: String = text.chars().take(BODY_MAX_CHARS).collect();
-        let rowid: Option<i64> = conn.query_row("SELECT rowid FROM articles WHERE id = ?1", params![id], |r| r.get(0)).optional()?;
-        if let Some(rowid) = rowid {
+        let known: Option<(i64, Option<String>)> = conn.query_row("SELECT rowid, body_text FROM articles WHERE id = ?1", params![id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+        if let Some((rowid, old)) = known {
+            if let Some(old) = old.filter(|old| crate::diff::is_meaningful(old, &body)) {
+                conn.execute("UPDATE articles SET previous_body = ?2, body_updated_at = ?3 WHERE id = ?1", params![id, old, now])?;
+            }
             conn.execute("UPDATE articles SET body_text = ?2, body_at = ?3 WHERE id = ?1", params![id, body, now])?;
             Self::reindex(&conn, rowid)?;
         }
@@ -757,6 +776,14 @@ impl Store {
             &tx,
             &format!("{saved} AND rowid NOT IN (SELECT rowid FROM articles WHERE body_text IS NOT NULL AND {saved} ORDER BY body_at DESC LIMIT ?1)"),
             &[BODY_MAX_UNSAVED],
+        )?;
+        // Earlier versions follow the same rule.
+        tx.execute(
+            &format!(
+                "UPDATE articles SET previous_body = NULL, body_updated_at = NULL WHERE previous_body IS NOT NULL AND {saved} AND (body_updated_at < ?1
+                 OR rowid NOT IN (SELECT rowid FROM articles WHERE previous_body IS NOT NULL AND {saved} ORDER BY body_updated_at DESC LIMIT ?2))"
+            ),
+            params![now - BODY_TTL_MS, BODY_MAX_UNSAVED],
         )?;
         tx.commit()?;
         Ok(n)
@@ -844,6 +871,7 @@ impl Store {
             if let Ok(tx) = tx {
                 let saved = "saved_at IS NULL AND id NOT IN (SELECT id FROM library WHERE shelf = 'saved')";
                 report.bodies_stripped = Self::strip_bodies(&tx, saved, &[]).unwrap_or(0);
+                let _ = tx.execute(&format!("UPDATE articles SET previous_body = NULL, body_updated_at = NULL WHERE previous_body IS NOT NULL AND {saved}"), []);
                 let _ = tx.commit();
             }
         }
@@ -887,6 +915,38 @@ impl Store {
             conn.execute("UPDATE articles SET saved_at = ?2 WHERE id = ?1", params![article.id, now])?;
         }
         Ok(())
+    }
+
+    /// The offline copy of a saved article (nothing is stored for the others).
+    pub fn save_content(&self, id: &str, content: &ExtractedArticle) -> Result<()> {
+        let conn = self.conn();
+        conn.execute("UPDATE library SET content = ?2 WHERE shelf = 'saved' AND id = ?1", params![id, serde_json::to_string(content)?])?;
+        Ok(())
+    }
+
+    /// The text kept on this computer, for when the page cannot be read: a saved article's copy,
+    /// else the plain text of an article opened lately.
+    pub fn offline_copy(&self, id: &str) -> Result<Option<ExtractedArticle>> {
+        let conn = self.conn();
+        let saved: Option<String> = conn.query_row("SELECT content FROM library WHERE shelf = 'saved' AND id = ?1", params![id], |r| r.get(0)).optional()?.flatten();
+        if let Some(content) = saved.and_then(|json| serde_json::from_str(&json).ok()) {
+            return Ok(Some(content));
+        }
+        let row = conn
+            .query_row("SELECT title, author, image_url, body_text FROM articles WHERE id = ?1 AND body_text IS NOT NULL", params![id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, String>(3)?))
+            })
+            .optional()?;
+        Ok(row.map(|(title, author, lead_image, body)| ExtractedArticle {
+            title,
+            author,
+            published_at: None,
+            lead_image,
+            blocks: body.lines().filter(|l| !l.trim().is_empty()).map(|l| Block::Paragraph { text: l.trim().to_string() }).collect(),
+            gallery: Vec::new(),
+            video: None,
+            method: ExtractionMethod::SourceRules,
+        }))
     }
 
     pub fn remove(&self, shelf: Shelf, id: &str) -> Result<()> {
@@ -939,10 +999,11 @@ impl Store {
     }
 
     pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
-        self.conn().execute(
-            "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            params![key, value],
-        )?;
+        Ok(Self::write_setting(&self.conn(), key, value)?)
+    }
+
+    pub(crate) fn write_setting(conn: &Connection, key: &str, value: &str) -> rusqlite::Result<()> {
+        conn.execute("INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value", params![key, value])?;
         Ok(())
     }
 

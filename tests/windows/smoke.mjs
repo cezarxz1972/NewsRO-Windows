@@ -230,6 +230,35 @@ await check('Settings', async () => {
   await shot('setari');
 });
 
+await check('Statistics, source health and picking for the press review', async () => {
+  await view('settings');
+  await page.waitForSelector('.health .dot.healthy');
+  const healthy = await page.locator('.health .dot.healthy').count();
+  await page.locator('#health-box').scrollIntoViewIfNeeded();
+  await shot('stare-surse');
+  await page.click('#stats-open');
+  await page.waitForSelector('#sheet .bar.stat');
+  await shot('statistici');
+  await page.click('#panel-close');
+  await view('saved');
+  await page.click('#pick-start');
+  await page.click('#page .row');
+  need(await page.isEnabled('[data-review="csv"]'), 'nothing was picked');
+  await shot('revista-presei');
+  await page.click('#pick-done');
+  return `${healthy} healthy outlets`;
+});
+
+await check('Any link opens in the Reader', async () => {
+  await page.keyboard.press('Control+Shift+O');
+  await page.fill('#link-address', 'https://en.wikipedia.org/wiki/Bucharest');
+  await page.click('#sheet .btn.primary');
+  await page.waitForFunction(() => state.reader?.article.source === 'web:en.wikipedia.org' && state.reader.content, null, { timeout: 30000 });
+  await sleep(500);
+  await shot('link');
+  await closeReader();
+}, { required: false });
+
 await check('Agerpres articles have their full text', async () => {
   const list = await page.evaluate(() => (state.latest?.items ?? []).filter((a) => a.source === 'agerpres').slice(0, 12));
   need(list.length, 'no Agerpres article right now');

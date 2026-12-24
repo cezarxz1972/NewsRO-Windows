@@ -35,6 +35,8 @@
         <button class="nav-item" data-view="saved"><span class="ico accent" aria-hidden="true"><svg viewBox="0 0 24 24"><path fill="currentColor" d="M6 3h12a1 1 0 0 1 1 1v17l-7-4-7 4V4a1 1 0 0 1 1-1Z"/></svg></span>Articole salvate<span class="count" id="saved-count"></span></button>
         <button class="nav-item" data-view="history"><span class="ico accent" aria-hidden="true"><svg viewBox="0 0 24 24"><path fill="currentColor" d="M12 2a10 10 0 1 1 0 20 10 10 0 0 1 0-20Zm1 5h-2v6.4l4.8 2.9 1-1.7-3.8-2.3V7Z"/></svg></span>Istoric</button>
 
+        <button class="nav-item quiet" id="nav-open-link" title="Deschide link în Reader (Ctrl+Shift+O)"><span class="ico" aria-hidden="true"><svg viewBox="0 0 24 24"><path fill="currentColor" d="M10.6 13.4a1 1 0 0 0 1.4 0l5-5a2 2 0 0 0-2.8-2.8l-2 2-1.4-1.4 2-2a4 4 0 0 1 5.6 5.6l-5 5a3 3 0 0 1-4.2 0l1.4-1.4Zm2.8-2.8a1 1 0 0 0-1.4 0l-5 5a2 2 0 0 0 2.8 2.8l2-2 1.4 1.4-2 2a4 4 0 0 1-5.6-5.6l5-5a3 3 0 0 1 4.2 0l-1.4 1.4Z"/></svg></span>Deschide link…</button>
+
         <h3 class="nav-section">Dosare</h3>
         <div id="nav-folders"></div>
 
@@ -75,6 +77,7 @@
       <div class="scroller" id="scroller">
         <div class="page" id="page"></div>
       </div>
+      <div class="pick-bar" id="pick-bar" role="toolbar" aria-label="Revista presei" hidden></div>
 
       <!-- Reader View: slides over the content, the sidebar stays usable. -->
       <article class="reader" id="reader" hidden aria-modal="true" role="dialog" aria-label="Articol">
@@ -115,6 +118,7 @@
   <script src="views.js"></script>
   <script src="personal.js"></script>
   <script src="editorial.js"></script>
+  <script src="extras.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

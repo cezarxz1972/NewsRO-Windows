@@ -237,6 +237,8 @@ function openCopyMenu() {
     { id: 'c-text', label: 'Text curat' },
     '-',
     { id: 'export', label: 'Exportă Markdown (.md)…' },
+    '-',
+    { id: 'wayback', label: 'Arhivă Wayback' },
   ], box.left - 260, box.bottom + 6);
 }
 
@@ -255,6 +257,7 @@ async function menuAction(action) {
     else if (action === 'browser') openExternal(a.url);
     else if (action === 'compare') openComparison(a.id);
     else if (action === 'timeline') openTimeline(a);
+    else if (action === 'wayback') { $('#wayback')?.scrollIntoView({ block: 'center' }); findArchived(); }
     else if (action === 'save') {
       const saved = await invoke('library_toggle_saved', { article: a });
       state.savedCount += saved ? 1 : -1;
@@ -318,7 +321,7 @@ async function runFind() {
   find.index = -1;
   if (!r || !q) { $('#find-count').textContent = ''; return; }
   let matches = [];
-  try { matches = await invoke('find_in_article', { url: r.article.url, query: q, exact: $('#find-exact').checked, title: r.article.title, summary: r.article.summary }); } catch { /* none */ }
+  try { matches = await invoke('find_in_article', { url: r.archived?.url ?? r.article.url, query: q, exact: $('#find-exact').checked, title: r.article.title, summary: r.article.summary }); } catch { /* none */ }
   if (state.reader !== r || $('#find-input').value !== q) return;
   find.matches = matches;
   // Wrap matches segment by segment; UTF-16 offsets from Rust equal JS string indices.
@@ -505,6 +508,7 @@ async function renderSettings() {
   const bar = (label, bytes) => `<div class="stor-row"><span>${label}</span><span>${mb(bytes)}</span></div>`;
   page.innerHTML = `<section class="settings">
     ${personalSettings()}
+    ${extraSettings()}
     <h2 class="section-title">Stocare</h2>
     <div class="card-flat">
       ${bar('Baza de date (articole, autori, căutare)', u.databaseBytes)}
@@ -530,6 +534,7 @@ async function renderSettings() {
         ${extend.running ? '<button class="btn" id="extend-stop">Anulează</button>' : ''}<span id="extend-text">${esc(extend.text)}</span></div>
     </div>
   </section>`;
+  refreshHealth();
 }
 
 function onExtendProgress(p) {

@@ -183,6 +183,7 @@ pub struct OpenedPayload {
     pub content: ExtractedArticle,
     pub updated: Option<Article>,
     pub saved: bool,
+    pub offline: bool,
 }
 
 #[tauri::command]
@@ -192,7 +193,7 @@ pub async fn get_article(app: AppHandle, state: State<'_, AppState>, url: String
         let _ = app.emit("hydrated", HydrationUpdate { article: a.clone(), evicted: false });
     }
     let saved = opened.updated.as_ref().map(|a| state.engine.store().contains(Shelf::Saved, &a.id).unwrap_or(false)).unwrap_or(false);
-    Ok(OpenedPayload { content: opened.content.as_ref().clone(), updated: opened.updated, saved })
+    Ok(OpenedPayload { content: opened.content.as_ref().clone(), updated: opened.updated, saved, offline: opened.offline })
 }
 
 #[tauri::command]
@@ -399,6 +400,8 @@ pub fn library_toggle_saved(state: State<'_, AppState>, article: Article) -> Cmd
         Ok(false)
     } else {
         store.add(Shelf::Saved, &article, newsro_core::dates::now_ms()).map_err(|e| e.to_string())?;
+        let engine = state.engine.clone();
+        tauri::async_runtime::spawn(async move { engine.keep_offline(&article).await });
         Ok(true)
     }
 }

@@ -11,14 +11,17 @@ const scheme = (name) => (IS_WINDOWS ? `http://${name}.localhost/` : `${name}://
 /** Downsampled thumbnail served by Rust (never the multi-megabyte original). */
 const thumb = (url, w = 640) => (url ? `${scheme('thumb')}?u=${encodeURIComponent(url)}&w=${w}` : '');
 
-const SOURCES = {
+const SOURCES = new Proxy({
   digi24: { name: 'Digi24', logo: 'digi24.png', mark: 'digi24.png', square: true, h: 22, fit: 'bleed', color: '#2B3FC4' },
   protv: { name: 'Știrile ProTV', logo: 'protv.png', mark: 'protv.png', square: true, h: 22, fit: 'bleed', color: '#C8102E' },
   observator: { name: 'Observator', logo: 'observator.png', mark: 'observator-mark.png', markBg: '#E2231A', h: 13, plate: true, fit: 'pad', color: '#E2231A' },
   agerpres: { name: 'Agerpres', logo: 'agerpres.png', dark: 'agerpres-dark.png', mark: 'agerpres-mark.png', h: 19, fit: 'pad', color: '#1F3A8A' },
   kanald: { name: 'Kanal D', logo: 'kanald.png', mark: 'kanald.png', square: true, h: 22, plate: true, fit: 'bleed', color: '#5A5A5A' },
   hotnews: { name: 'HotNews', logo: 'hotnews.png', mark: 'hotnews-mark.png', h: 14, plate: true, fit: 'pad', color: '#2145AC' },
-};
+}, {
+  // A page opened by its link belongs to its own site: "web:nytimes.com".
+  get: (all, id) => all[id] ?? (typeof id === 'string' && id.startsWith('web:') ? { name: id.slice(4), custom: true } : undefined),
+});
 const SOURCE_IDS = Object.keys(SOURCES);
 
 const ICON = {
@@ -274,6 +277,7 @@ function render() {
   else if (v === 'briefing') renderBriefing();
   else if (v === 'date') renderEdition();
   else if (v === 'settings') renderSettings();
+  drawPicking();
   queueMicrotask(hydrateVisible);
 }
 
@@ -365,6 +369,7 @@ async function renderLibrary(shelf) {
   }
   if (shelf === 'history') $('#toolbar-actions').innerHTML = '<button class="btn" id="clear-history">Șterge istoricul</button>';
   page.innerHTML = `<div style="height:8px"></div>${rows(list.map((a) => row(a, state.lookup.get(a.id)?.story)).join(''))}`;
+  drawPicking();
 }
 
 // ---------- Feed ----------
@@ -773,12 +778,12 @@ async function openArticle(id) {
     const opened = await invoke('get_article', { url: article.url, title: article.title, summary: article.summary });
     if (state.reader?.article.id !== article.id) return;
     const content = opened.content;
-    state.reader.content = content;
+    Object.assign(state.reader, { content, offline: opened.offline });
     if (opened.updated) Object.assign(article, opened.updated);
     if (content.author && !article.author) applyAuthor(article.id, content.author);
   } catch (e) {
     if (state.reader?.article.id !== article.id) return;
-    state.reader.content = { error: String(e) };
+    Object.assign(state.reader, { content: { error: String(e) }, wayback: { lost: true } });
   }
   renderReader();
 }
@@ -800,7 +805,7 @@ function renderReader() {
   const published = hasTime(article) ? article.publishedAt : content?.publishedAt || article.publishedAt;
   const dateKnown = article.precision !== 'unknown' || !!content?.publishedAt;
   const dateText = !dateKnown ? (loading ? 'Se verifică data…' : 'Ora publicării nu este afișată de sursă') : article.precision === 'day' && !content?.publishedAt ? cap(weekdayFmt.format(published)) : cap(longFmt.format(published));
-  const updatedNote = article.contentUpdatedAt ? `<div class="updated-note"><span class="updated-pill">ACTUALIZAT</span> ${esc(changeText(article))}</div>` : '';
+  const updatedNote = `<div class="updated-note" id="reader-updated" ${article.contentUpdatedAt ? '' : 'hidden'}>${article.contentUpdatedAt ? `<span class="updated-pill">ACTUALIZAT</span> ${esc(changeText(article))}` : ''}</div>`;
   const lead = content?.leadImage || article.imageUrl;
   let media = '';
   if (content?.video) {
@@ -835,8 +840,8 @@ function renderReader() {
   const cov = story?.related.length ? '<section class="coverage-list" id="compare"></section>' : '';
   const minutes = content?.blocks ? Math.max(1, Math.round(content.blocks.reduce((n, b) => n + (b.text ? b.text.split(/\s+/).length : 0), 0) / 220)) : 0;
   $('#reader-body').innerHTML = `${media}<div class="reader-text"><h1 data-seg="t">${esc(title)}</h1>
-    <div class="byline">${author ? `<span class="author link" data-author="${esc(author)}" title="Toate articolele autorului">${esc(author)}</span><span>·</span>` : ''}<span title="${esc(timesTooltip(article))}">${esc(dateText)}</span>${outletEdit(article) ? `<span>· Actualizat ${esc(stamp(outletEdit(article)))}</span>` : ''}${minutes ? `<span>· ${minutes} min</span>` : ''}</div>${updatedNote}
-    ${body}</div><div class="reader-links"><button class="btn" id="reader-open-inline">Deschide pe ${esc(SOURCES[article.source]?.name ?? 'site')} ↗</button>
+    <div class="byline">${author ? `<span class="author link" data-author="${esc(author)}" title="Toate articolele autorului">${esc(author)}</span><span>·</span>` : ''}<span title="${esc(timesTooltip(article))}">${esc(dateText)}</span>${outletEdit(article) ? `<span>· Actualizat ${esc(stamp(outletEdit(article)))}</span>` : ''}${minutes ? `<span>· ${minutes} min</span>` : ''}</div>${copyBanner(r)}${updatedNote}
+    ${body}<div id="wayback">${waybackHtml()}</div></div><div class="reader-links"><button class="btn" id="reader-open-inline">Deschide pe ${esc(SOURCES[article.source]?.name ?? 'site')} ↗</button>
     <button class="btn" id="reader-topic">Evoluția subiectului</button><button class="btn" id="reader-quotes" hidden></button></div>
     <section class="coverage-list" id="reader-names"></section>${cov}`;
   readerExtras();
@@ -1059,7 +1064,7 @@ function bind() {
       case 'play-btn': playVideo(); break;
       case 'video-clean': cleanWebMode(); break;
       case 'video-browser': case 'reader-open': case 'reader-open-inline':
-        if (state.reader) invoke('open_external', { url: state.reader.article.url }).catch((err) => toast(String(err)));
+        if (state.reader) invoke('open_external', { url: state.reader.archived?.url ?? state.reader.article.url }).catch((err) => toast(String(err)));
         break;
       case 'reader-find': openFind(); break;
       case 'reader-copy': openCopyMenu(); break;
@@ -1113,6 +1118,7 @@ function bind() {
   bindViewControls();
   bindPersonal();
   bindEditorial();
+  bindExtras();
 
   const input = $('#search-input');
   input.addEventListener('input', scheduleSearch);
@@ -1121,6 +1127,7 @@ function bind() {
   document.addEventListener('keydown', (e) => {
     const ctrl = e.ctrlKey || e.metaKey;
     if (e.key === 'F5' || (ctrl && e.key.toLowerCase() === 'r')) { e.preventDefault(); forceRefresh(); return; }
+    if (ctrl && e.shiftKey && e.key.toLowerCase() === 'o') { e.preventDefault(); if (!$('#sheet').open) openLinkSheet(); return; }
     if (ctrl && e.shiftKey && e.key.toLowerCase() === 'c' && state.reader) { e.preventDefault(); openCopyMenu(); return; }
     if (ctrl && e.key.toLowerCase() === 'f' && state.reader) { e.preventDefault(); openFind(); return; }
     if (ctrl && (e.key.toLowerCase() === 'k' || e.key.toLowerCase() === 'f')) { e.preventDefault(); input.focus(); input.select(); return; }
@@ -1131,6 +1138,7 @@ function bind() {
       if (!$('#menu').hidden) { hideMenu(); return; }
       if (!$('#find-bar').hidden) { closeFind(); return; }
       if (!$('#reader').hidden) closeReader();
+      else if (picking.on) $('#pick-done').click();
       else if (document.activeElement === input && input.value) { input.value = ''; runSearch(); }
       else if (state.view === 'search') { input.value = ''; runSearch(); }
     }

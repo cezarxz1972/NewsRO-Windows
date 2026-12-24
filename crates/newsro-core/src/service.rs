@@ -18,13 +18,15 @@ use tokio::sync::Semaphore;
 use crate::archive::{self, ArchiveStatus, SitemapEntry};
 use crate::dates::{now_ms, parse_date_query, CalendarDay, DateQuery};
 use crate::custom::{self, CustomSource};
-use crate::extract::{extract_article, extract_page_meta};
+use crate::external;
+use crate::extract::{extract_article, extract_page_meta, PageMeta};
 use crate::feed::{feed_articles, parse_feed, Feed};
 use crate::gate::asks_for_crawl_delay;
+use crate::health::{Channel, Route, Tracker};
 use crate::hygiene::{self, Wanted};
 use crate::images::{self, DiskCache, MemoryCache};
 use crate::model::{Article, ExtractedArticle, ExtractionMethod, Precision, RankedStory, Source};
-use crate::net::Http;
+use crate::net::{Http, NetError, MAX_TEXT};
 use crate::parse::{article_from_listing, article_spans, articles_from_items, edit_stamped, homepage_articles, homepage_images, ordered_slugs, search_listing_items, wordpress_articles};
 use crate::pictures::{is_refusal, Pictures};
 use crate::quality::{self, Comparison, Density};
@@ -35,6 +37,7 @@ use crate::store::{Shelf, Store};
 use crate::text::{canonical, slug, truncate};
 use crate::trends::{self, BreakingSpike, TrendingTopic};
 use crate::video::observator;
+use crate::wayback::{self, Snapshot};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -95,6 +98,8 @@ pub struct HydrationUpdate {
 pub struct OpenedArticle {
     pub content: Arc<ExtractedArticle>,
     pub updated: Option<Article>,
+    /// The page did not answer: this is the copy kept on this computer.
+    pub offline: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -166,6 +171,8 @@ pub struct Engine {
     network: Mutex<Option<IpAddr>>,
     /// The ranked stories of the last feed load (the briefing for today is built from them).
     last_stories: Mutex<Vec<RankedStory>>,
+    /// How each outlet answered last, for Settings.
+    health: Tracker,
     memory: MemoryCache,
     disk: Option<DiskCache>,
 }
@@ -212,6 +219,7 @@ impl Engine {
             last_read: Mutex::new(HashMap::new()),
             network: Mutex::new(local_address()),
             last_stories: Mutex::new(Vec::new()),
+            health: Tracker::default(),
             memory: MemoryCache::new(images::MEMORY_BUDGET),
             disk: cache_dir.and_then(|d| DiskCache::new(d, images::DISK_BUDGET).ok()),
         }
@@ -222,7 +230,19 @@ impl Engine {
     async fn net_text(&self, url: &str, force: bool) -> Option<String> {
         self.http.wait_turn(url).await;
         let _permit = self.net.acquire().await.ok()?;
-        within(self.budget, self.http.try_text(url, force)).await.flatten()
+        let answer = within(self.budget, self.http.get_text(url, force)).await;
+        let error = match &answer {
+            Some(Ok(_)) => None,
+            Some(Err(e @ (NetError::Status(_) | NetError::BrowserCheck | NetError::TooLarge))) => Some(e.to_string()),
+            Some(Err(_)) => Some("fără răspuns".into()),
+            None => Some("timp de așteptare depășit".into()),
+        };
+        self.health.note_answer(url, error);
+        answer.and_then(Result::ok)
+    }
+
+    pub fn health(&self) -> &Tracker {
+        &self.health
     }
 
     async fn net_bytes(&self, url: &str, force: bool, headers: &[(&str, &str)], max: usize) -> Option<Vec<u8>> {
@@ -310,24 +330,37 @@ impl Engine {
                     }
                 }
             }
-        } else if let Some(h) = home {
-            articles = homepage_articles(h, source, now);
+        }
+        // No feed, or one that does not answer now: the homepage lists the same stories.
+        if articles.is_empty() {
+            if let Some(h) = home {
+                articles = homepage_articles(h, source, now);
+            }
         }
         (articles, slugs)
     }
 
     /// A user-added site: its feed, or its newest WordPress posts when the feed does not answer.
-    async fn custom_articles(&self, source: Source, force: bool, now: i64) -> Vec<Article> {
+    async fn custom_articles(&self, source: Source, force: bool, now: i64, channel: Channel) -> Vec<Article> {
         let feed = match source.rss() {
             Some(url) => self.net_text(url, force).await.and_then(|x| parse_feed(&x)),
             None => None,
         };
-        let articles = feed.map(|f| feed_articles(&f, source, now)).unwrap_or_default();
+        let mut articles = feed.map(|f| feed_articles(&f, source, now)).unwrap_or_default();
+        let mut route = Route::primary("RSS");
         if articles.is_empty() && source.is_wordpress() {
             let posts = search::wordpress_posts(source.home(), "per_page=30&orderby=date");
-            return self.net_text(&posts.url, force).await.map(|t| wordpress_articles(&t, source, now)).unwrap_or_default();
+            articles = self.net_text(&posts.url, force).await.map(|t| wordpress_articles(&t, source, now)).unwrap_or_default();
+            route = Route::fallback("WordPress REST");
         }
+        self.note_health(source, channel, articles.len(), route, source.rss(), now);
         articles
+    }
+
+    /// `main` is the address that should have brought the news.
+    fn note_health(&self, source: Source, channel: Channel, items: usize, route: Route, main: Option<&str>, now: i64) {
+        let error = main.and_then(|url| self.health.failure(url)).or_else(|| (items == 0 || !route.is_primary).then(|| "nicio știre în răspuns".into()));
+        self.health.record(source, channel, items, route, error, now);
     }
 
     pub async fn load_feed(&self, force: bool) -> FeedResult {
@@ -338,7 +371,7 @@ impl Engine {
         let now = now_ms();
         let per_source = join_all(Source::active().into_iter().map(|source| async move {
             if let Source::Custom(_) = source {
-                return (source, (self.custom_articles(source, force, now).await, Vec::new()));
+                return (source, (self.custom_articles(source, force, now, Channel::Feed).await, Vec::new()));
             }
             let rss = async {
                 match source.rss() {
@@ -349,6 +382,13 @@ impl Engine {
             let home = async { self.net_text(source.home(), force).await };
             let (rss, home, times) = tokio::join!(rss, home, self.publication_times(source, force));
             let (mut list, slugs) = Self::build_source(source, rss.as_deref(), home.as_deref(), now);
+            let from_feed = rss.as_deref().is_some_and(|x| parse_rss(x).is_ok_and(|items| !items.is_empty()));
+            let route = match source.rss() {
+                None => Route::primary("Pagina principală"),
+                Some(_) if from_feed || list.is_empty() => Route::primary("RSS"),
+                Some(_) => Route::fallback("Pagina principală"),
+            };
+            self.note_health(source, Channel::Feed, list.len(), route, source.rss().or(Some(source.home())), now);
             if let Some(times) = times {
                 edit_stamped::corrected(&mut list, &times, now);
             }
@@ -457,7 +497,7 @@ impl Engine {
         self.notice_network();
         let now = now_ms();
         let results = join_all(Source::active().into_iter().map(|source| async move {
-            let Some(endpoint) = latest_endpoint(source) else { return (source, self.custom_articles(source, true, now).await, Vec::new()) };
+            let Some(endpoint) = latest_endpoint(source) else { return (source, self.custom_articles(source, true, now, Channel::Latest).await, Vec::new()) };
             let rss = async {
                 match source.rss() {
                     Some(u) => self.net_text(u, true).await,
@@ -471,6 +511,12 @@ impl Engine {
                 edit_stamped::corrected(&mut feed, &times, now);
             }
             let page = listing.map(|l| Self::latest_from_listing(source, &l, endpoint.format, feed.is_empty(), now)).unwrap_or_default();
+            let route = match (source.rss(), feed.is_empty(), page.is_empty()) {
+                (Some(_), false, _) | (Some(_), true, true) => Route::primary("RSS"),
+                (Some(_), true, false) => Route::fallback("Pagina cu ultimele știri"),
+                (None, ..) => Route::primary("Pagina cu ultimele știri"),
+            };
+            self.note_health(source, Channel::Latest, feed.len().max(page.len()), route, source.rss().or(Some(&endpoint.url)), now);
             // A REST API gives the outlet's own times, exactly like a feed.
             if endpoint.format == Format::Json {
                 feed.extend(page);
@@ -609,6 +655,8 @@ impl Engine {
             if !answered {
                 failed.push(source);
             }
+            let error = (!answered).then(|| "arhiva nu a răspuns".to_string());
+            self.health.record(source, Channel::Archive, list.len(), Route::primary("Căutare în arhivă"), error, now);
             if more {
                 with_more.push(source);
             }
@@ -751,7 +799,7 @@ impl Engine {
             Source::Hotnews => self.wordpress_day(source, day, now).await,
             Source::Custom(_) if source.is_wordpress() => self.wordpress_day(source, day, now).await,
             // No public archive: the caller adds what the local index holds for that day.
-            Source::Custom(_) => (Some(Vec::new()), Some(ArchiveStatus::Unavailable { reason: "doar știrile deja adunate".into() })),
+            Source::Custom(_) | Source::Web(_) => (Some(Vec::new()), Some(ArchiveStatus::Unavailable { reason: "doar știrile deja adunate".into() })),
             Source::Digi24 => self.sitemap_day(&[archive::digi24_sitemap_url(day)], day, source, CalendarDay::new(2012, 6, 1).unwrap()).await,
             Source::Protv => self.sitemap_day(&[archive::protv_sitemap_url(day)], day, source, CalendarDay::new(2017, 1, 1).unwrap()).await,
             Source::Kanald => self.sitemap_day(&archive::kanald_sitemap_urls(day, now), day, source, CalendarDay::new(2017, 1, 1).unwrap()).await,
@@ -918,9 +966,11 @@ impl Engine {
     pub async fn article(&self, url: &str, fallback_title: &str, fallback_summary: &str) -> Result<OpenedArticle, String> {
         // A user-added feed may link to another host: the article must then be one it listed.
         let web = url.starts_with("https://") || url.starts_with("http://");
-        if !web || (Source::of_url(url).is_none() && self.store.get(&canonical(url)).ok().flatten().is_none()) {
+        let id = self.id_of(url);
+        if !web || (Source::of_url(url).is_none() && self.store.get(&id).ok().flatten().is_none()) {
             return Err("Adresă nepermisă.".into());
         }
+        let copy = || self.store.offline_copy(&id).ok().flatten();
         let hit = {
             let mut open = self.articles.lock().unwrap_or_else(|e| e.into_inner());
             open.iter().position(|a| a.0 == url).map(|i| {
@@ -930,7 +980,7 @@ impl Engine {
             })
         };
         if let Some((_, content)) = hit.as_ref().filter(|h| h.0.elapsed() < ARTICLE_FRESH) {
-            return Ok(OpenedArticle { content: content.clone(), updated: None });
+            return Ok(OpenedArticle { content: content.clone(), updated: None, offline: false });
         }
         self.http.wait_turn(url).await;
         let answer = within(self.budget + Duration::from_secs(1), self.http.get_text(url, false))
@@ -940,30 +990,141 @@ impl Engine {
         let html = match (answer, hit) {
             (Ok(html), _) => html,
             // The outlet does not answer now: the copy read earlier is still good.
-            (Err(_), Some((_, content))) => return Ok(OpenedArticle { content, updated: None }),
-            (Err(e), None) => return Err(e),
+            (Err(_), Some((_, content))) => return Ok(OpenedArticle { content, updated: None, offline: true }),
+            // Neither now nor in this session: the copy kept on this computer, if there is one.
+            (Err(e), None) => match copy() {
+                Some(content) => {
+                    let content = Arc::new(content);
+                    self.keep_open(url, content.clone(), true);
+                    return Ok(OpenedArticle { content, updated: None, offline: true });
+                }
+                None => return Err(e),
+            },
         };
-        let (u, t, s) = (url.to_string(), fallback_title.to_string(), fallback_summary.to_string());
-        let (extracted, meta) = tokio::task::spawn_blocking(move || (extract_article(&html, &u, &t, &s), extract_page_meta(&html, &u)))
-            .await
-            .map_err(|e| e.to_string())?;
-        let id = canonical(url);
-        let author = extracted.author.clone().or(meta.author.clone());
-        let published = meta.published.or_else(|| extracted.published_at.map(|p| (p, Precision::Minute)));
-        let page = crate::store::Hydrated { author, published, modified: meta.modified, title: meta.title.clone(), summary: meta.summary.clone(), image: meta.image.clone() };
+        let (content, meta) = Self::extract(html, url, fallback_title, fallback_summary).await?;
+        let page = Self::page_facts(&content, &meta);
         let updated = self.store.record_page(&id, &page, now_ms()).ok().flatten();
-        if extracted.word_count() > 30 {
-            let text = extracted.blocks.iter().filter_map(|b| b.text()).collect::<Vec<_>>().join("\n");
-            let _ = self.store.store_body(&id, &text, now_ms());
+        self.keep_text(&id, &content);
+        let content = Arc::new(content);
+        self.keep_open(url, content.clone(), false);
+        Ok(OpenedArticle { content, updated, offline: false })
+    }
+
+    /// The archive row of an address; other sites may tell their articles apart by the query.
+    fn id_of(&self, url: &str) -> String {
+        let id = canonical(url);
+        let full = external::article_id(url);
+        if full != id && self.store.get(&full).ok().flatten().is_some() { full } else { id }
+    }
+
+    async fn extract(html: String, url: &str, title: &str, summary: &str) -> Result<(ExtractedArticle, PageMeta), String> {
+        let (u, t, s) = (url.to_string(), title.to_string(), summary.to_string());
+        tokio::task::spawn_blocking(move || (extract_article(&html, &u, &t, &s), extract_page_meta(&html, &u))).await.map_err(|e| e.to_string())
+    }
+
+    fn page_facts(content: &ExtractedArticle, meta: &PageMeta) -> crate::store::Hydrated {
+        crate::store::Hydrated {
+            author: content.author.clone().or(meta.author.clone()),
+            published: meta.published.or_else(|| content.published_at.map(|p| (p, Precision::Minute))),
+            modified: meta.modified,
+            title: meta.title.clone(),
+            summary: meta.summary.clone(),
+            image: meta.image.clone(),
         }
-        let content = Arc::new(extracted);
+    }
+
+    /// The text goes to the archive (searchable), and with its pictures to a saved article.
+    fn keep_text(&self, id: &str, content: &ExtractedArticle) {
+        if content.method == ExtractionMethod::FeedSummary {
+            return;
+        }
+        if content.word_count() > 30 {
+            let text = content.blocks.iter().filter_map(|b| b.text()).collect::<Vec<_>>().join("\n");
+            let _ = self.store.store_body(id, &text, now_ms());
+        }
+        let _ = self.store.save_content(id, content);
+    }
+
+    /// The text of an article that was just saved, so it opens without a connection.
+    pub async fn keep_offline(&self, article: &Article) {
+        match self.cached_article(&article.url) {
+            Some(content) => self.keep_text(&article.id, &content),
+            None => drop(self.article(&article.url, &article.title, &article.summary).await),
+        }
+    }
+
+    /// A `stale` text is asked again from the outlet the next time it is opened.
+    fn keep_open(&self, url: &str, content: Arc<ExtractedArticle>, stale: bool) {
+        let read_at = if stale { Instant::now().checked_sub(ARTICLE_FRESH) } else { Some(Instant::now()) };
         let mut cache = self.articles.lock().unwrap_or_else(|e| e.into_inner());
         cache.retain(|a| a.0 != url);
-        cache.push((url.to_string(), Instant::now(), content.clone()));
+        cache.push((url.to_string(), read_at.unwrap_or_else(Instant::now), content));
         if cache.len() > 12 {
             cache.remove(0);
         }
-        Ok(OpenedArticle { content, updated })
+    }
+
+    /// "Deschide link în Reader": any page on the web, as an article of the archive.
+    pub async fn open_link(&self, input: &str) -> Result<Article, String> {
+        let url = external::normalize(input).ok_or("Introdu o adresă http:// sau https://")?;
+        self.http.wait_turn(&url).await;
+        let html = within(self.budget + Duration::from_secs(2), self.http.get_text(&url, false))
+            .await
+            .ok_or("Pagina nu a răspuns la timp.")?
+            .map_err(|e| match e {
+                NetError::Request(_) => "Pagina nu a putut fi deschisă. Verifică adresa și conexiunea.".to_string(),
+                other => format!("Pagina nu a putut fi deschisă ({other})."),
+            })?;
+        let (content, meta) = Self::extract(html, &url, "", "").await?;
+        if !external::is_readable(&content) {
+            return Err("Pagina nu conține un text de articol care poate fi citit în Reader.".into());
+        }
+        let facts = Self::page_facts(&content, &meta);
+        let mut list = [external::article(&url, &content, facts.published, now_ms())];
+        list[0].author = facts.author.as_deref().and_then(crate::author::normalize_author);
+        list[0].image_url = list[0].image_url.take().or(meta.image.clone());
+        // An outlet NewsRO follows may already have this story: its headline and category stay.
+        let known = self.store.get(&list[0].id).map_err(|e| e.to_string())?;
+        if known.is_none() {
+            self.store.upsert_articles(&mut list).map_err(|e| e.to_string())?;
+        }
+        let [article] = list;
+        let article = self.store.record_page(&article.id, &facts, now_ms()).ok().flatten().unwrap_or(article);
+        self.keep_text(&article.id, &content);
+        self.keep_open(&article.url, Arc::new(content), false);
+        Ok(article)
+    }
+
+    // ---------- Wayback Machine (only from a button) ----------
+
+    async fn archive_org(&self, url: &str) -> Result<String, String> {
+        let request = self.http.get_bytes(url, false, &[("user-agent", wayback::USER_AGENT)], MAX_TEXT);
+        match within(Duration::from_secs(wayback::TIMEOUT_SECS), request).await {
+            Some(Ok(bytes)) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
+            Some(Err(NetError::Status(code))) => Err(format!("Wayback Machine a răspuns cu codul {code}.")),
+            Some(Err(_)) => Err("Wayback Machine nu a putut fi contactat.".into()),
+            None => Err(format!("Wayback Machine nu a răspuns în {} secunde.", wayback::TIMEOUT_SECS)),
+        }
+    }
+
+    /// The closest archived copy of a page; None when there is none.
+    pub async fn find_archived(&self, url: &str) -> Result<Option<Snapshot>, String> {
+        wayback::parse(&self.archive_org(&wayback::lookup_url(url)).await?)
+    }
+
+    /// The text of an archived copy. It never replaces the article's own text in the archive.
+    pub async fn read_archived(&self, url: &str, snapshot_url: &str, timestamp: &str, title: &str) -> Result<Arc<ExtractedArticle>, String> {
+        if !wayback::is_timestamp(timestamp) || !(url.starts_with("https://") || url.starts_with("http://")) {
+            return Err("Adresă nepermisă.".into());
+        }
+        let html = self.archive_org(&wayback::raw_url(timestamp, url)).await?;
+        let (content, _) = Self::extract(html, url, title, "").await?;
+        if !external::is_readable(&content) {
+            return Err("Copia arhivată nu conține un text de articol care poate fi citit în Reader.".into());
+        }
+        let content = Arc::new(content);
+        self.keep_open(snapshot_url, content.clone(), false);
+        Ok(content)
     }
 
     /// The extracted article currently kept in memory (what `Ctrl+F` searches).
@@ -1136,6 +1297,9 @@ impl Engine {
             let meta = extract_page_meta(&html, &url);
             let text = with_text.then(|| {
                 let article = extract_article(&html, &url, "", "");
+                if article.method == ExtractionMethod::FeedSummary {
+                    return String::new();
+                }
                 article.blocks.iter().filter_map(|b| b.text()).collect::<Vec<_>>().join("\n")
             });
             (meta, text)

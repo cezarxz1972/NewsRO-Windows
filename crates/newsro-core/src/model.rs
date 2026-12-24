@@ -18,6 +18,8 @@ pub enum Source {
     /// A user-added site; the interned id keeps `Source` a small `Copy` value. Its name, feed and
     /// homepage live in the [`custom`] registry.
     Custom(&'static str),
+    /// Any other site, for a page opened by its link; the interned id is `web:` plus its domain.
+    Web(&'static str),
 }
 
 impl Serialize for Source {
@@ -52,13 +54,16 @@ impl Source {
             Source::Agerpres => "agerpres",
             Source::Kanald => "kanald",
             Source::Hotnews => "hotnews",
-            Source::Custom(id) => id,
+            Source::Custom(id) | Source::Web(id) => id,
         }
     }
 
     /// Any well-formed custom id is accepted, so rows of a removed site still load.
     pub fn from_id(id: &str) -> Option<Source> {
-        Source::ALL.into_iter().find(|s| s.id() == id).or_else(|| custom::is_custom_id(id).then(|| Source::Custom(custom::intern(id))))
+        let known = Source::ALL.into_iter().find(|s| s.id() == id);
+        known
+            .or_else(|| custom::is_custom_id(id).then(|| Source::Custom(custom::intern(id))))
+            .or_else(|| crate::external::is_web_id(id).then(|| Source::Web(custom::intern(id))))
     }
 
     /// What the feed, Latest, search and day archives read: the built-in outlets, then every
@@ -85,6 +90,7 @@ impl Source {
             Source::Kanald => "Kanal D",
             Source::Hotnews => "HotNews",
             Source::Custom(id) => custom::definition(id).map(|c| custom::intern(&c.name)).unwrap_or_else(|| custom::intern(&custom::fallback_name(id))),
+            Source::Web(id) => crate::external::domain_of(id),
         }
     }
 
@@ -98,6 +104,7 @@ impl Source {
             Source::Kanald => Some("https://www.kanald.ro/feed"),
             Source::Hotnews => Some("https://hotnews.ro/feed"),
             Source::Custom(id) => custom::definition(id).map(|c| custom::intern(&c.feed_url)),
+            Source::Web(_) => None,
         }
     }
 
@@ -110,6 +117,7 @@ impl Source {
             Source::Kanald => "https://www.kanald.ro",
             Source::Hotnews => "https://hotnews.ro",
             Source::Custom(id) => custom::definition(id).map(|c| custom::intern(c.site_url.trim_end_matches('/'))).unwrap_or("https://removed.invalid"),
+            Source::Web(id) => custom::intern(&format!("https://{}", crate::external::domain_of(id))),
         }
     }
 
@@ -121,7 +129,7 @@ impl Source {
             Source::Agerpres => "agerpres.ro",
             Source::Kanald => "kanald.ro",
             Source::Hotnews => "hotnews.ro",
-            Source::Custom(_) => self.home().split("://").nth(1).unwrap_or("").trim_start_matches("www."),
+            Source::Custom(_) | Source::Web(_) => self.home().split("://").nth(1).unwrap_or("").trim_start_matches("www."),
         }
     }
 

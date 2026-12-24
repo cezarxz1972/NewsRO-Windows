@@ -420,3 +420,46 @@ body.idle .live-dot { box-shadow: none; opacity: 0.5; }
 .bar .track { height: 8px; border-radius: 4px; overflow: hidden; }
 .bar .track span { display: block; height: 100%; border-radius: 4px; background: var(--accent); }
 .bar strong { text-align: right; font-variant-numeric: tabular-nums; }
+
+/* Revista presei */
+.pick-bar { position: absolute; z-index: 5; left: 50%; bottom: 20px; transform: translateX(-50%); display: flex; align-items: center; gap: 8px; padding: 8px 12px;
+  border-radius: 12px; background: var(--card); border: 1px solid var(--sep); box-shadow: 0 8px 30px rgba(0, 0, 0, 0.22); white-space: nowrap; }
+.pick-bar[hidden] { display: none; }
+.pick-bar strong { margin-right: 6px; font-size: 13px; font-variant-numeric: tabular-nums; }
+.picking { padding-bottom: 90px; }
+.picking .card, .picking .row { position: relative; }
+.picking [data-id]::before { content: ""; position: absolute; z-index: 2; top: 10px; left: 10px; width: 20px; height: 20px; border-radius: 50%; background: var(--card); border: 2px solid var(--text-3); }
+.picking .row[data-id]::before { top: 50%; left: 12px; margin-top: -10px; }
+.picking .row { padding-left: 44px; }
+.picking [data-id].picked::before { background: var(--accent); border-color: var(--accent); }
+.picking [data-id].picked::after { content: ""; position: absolute; z-index: 3; top: 15px; left: 17px; width: 5px; height: 9px; border: solid #fff; border-width: 0 2px 2px 0; transform: rotate(45deg); }
+.picking .row[data-id].picked::after { top: 50%; left: 19px; margin-top: -6px; }
+
+/* Statistici, stare surse, Wayback, ACTUALIZAT */
+.bar.stat { grid-template-columns: 20px 130px 1fr 150px; }
+.stat-note { margin: 0 0 6px 30px; font-size: 12px; color: var(--text-3); }
+.person { display: grid; grid-template-columns: 26px 20px 1fr auto; align-items: center; gap: 8px; padding: 3px 0; font-size: 13px; color: var(--text-3); font-variant-numeric: tabular-nums; }
+.person .author { text-align: left; }
+.health { display: grid; grid-template-columns: 10px 20px 130px 80px 1fr 64px; align-items: center; gap: 10px; font-size: 13px; color: var(--text-2); font-variant-numeric: tabular-nums; }
+.health strong { color: var(--text); }
+.dot { width: 9px; height: 9px; border-radius: 50%; background: var(--text-3); }
+.dot.healthy { background: #34a853; }
+.dot.degraded { background: #ff9500; }
+.dot.down { background: #e5322d; }
+.sheet label.toggle { display: flex; justify-content: space-between; }
+.sheet.wide label.toggle { justify-content: flex-start; }
+.sheet .add-line .field { max-width: none; }
+.wayback { font: 13.5px var(--font); }
+.wayback p { margin: 6px 0 0; }
+.updated-note[hidden] { display: none; }
+del { color: #c62828; background: rgba(229, 50, 45, 0.12); }
+del + ins { margin-left: 3px; }
+ins { color: #1e7d3c; background: rgba(52, 168, 83, 0.16); text-decoration: none; }
+.changes { margin-top: 10px; }
+.changes p { margin: 0 0 8px; padding: 6px 10px; border-left: 3px solid var(--sep); line-height: 1.5; }
+.changes p.added { border-color: #34a853; }
+.changes p.removed { border-color: #e5322d; }
+.changes p.modified { border-color: #ff9500; }
+.changes p.unchanged { display: none; color: var(--text-3); }
+.changes.all p.unchanged { display: block; }
+@media (prefers-color-scheme: dark) { del { color: #ff8a80; } ins { color: #6fd08c; } }

@@ -9,7 +9,7 @@ use crate::model::{Article, Precision, Source};
 use crate::store::{Result, Store};
 use crate::text::fold;
 
-const KEY: &str = "alertSettings";
+pub(crate) const KEY: &str = "alertSettings";
 /// Nothing older than this ever notifies.
 const MAX_AGE_MS: i64 = 3 * 3_600_000;
 /// More matches than this at once become one summary.

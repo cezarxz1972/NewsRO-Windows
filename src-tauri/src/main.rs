@@ -10,6 +10,7 @@
 mod alerts;
 mod commands;
 mod editorial;
+mod extras;
 mod personal;
 mod power;
 mod protocols;
@@ -100,6 +101,16 @@ fn commands() -> Commands {
         personal::get_alert_settings,
         personal::set_alert_settings,
         personal::test_alert,
+        extras::export_review,
+        extras::pressroom_stats,
+        extras::source_health,
+        extras::find_archived,
+        extras::read_archived,
+        extras::open_link,
+        extras::article_changes,
+        extras::export_backup,
+        extras::choose_backup,
+        extras::import_backup,
     ])
 }
 
@@ -127,6 +138,7 @@ fn main() {
             let web = ["Cache", "Code Cache", "GPUCache"].iter().map(|d| ebwebview.join(d)).collect();
             let cache_root = app.path().app_cache_dir()?;
             let maintenance = Arc::new(CacheMaintenanceService::new(store.clone(), Some(cache.clone()), web, Some(cache_root)));
+            app.manage(extras::PendingBackup::default());
             app.manage(AppState {
                 engine,
                 maintenance,

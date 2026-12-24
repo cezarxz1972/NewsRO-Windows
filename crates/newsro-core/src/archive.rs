@@ -291,7 +291,7 @@ pub fn is_article_url(url: &str, source: Source) -> bool {
         Source::Observator => path.ends_with(".html"),
         Source::Digi24 | Source::Kanald => NUM_TAIL.is_match(path),
         Source::Protv => path.split('/').filter(|p| !p.is_empty()).count() >= 2 && !path.starts_with("/video/") && !path.starts_with("/stiri-despre/"),
-        Source::Agerpres | Source::Hotnews | Source::Custom(_) => true,
+        Source::Agerpres | Source::Hotnews | Source::Custom(_) | Source::Web(_) => true,
     }
 }
 

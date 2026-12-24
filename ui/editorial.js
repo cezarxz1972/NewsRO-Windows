@@ -118,13 +118,14 @@ function readerExtras() {
   const box = $('#reader-body #compare');
   if (box) fillComparison(box, r.story, r.article.id);
   if (!r.content) return;
+  if (!r.content.error && !r.archived) loadChanges(r);
   invoke('article_dossiers', { article: r.article }).then((names) => {
     const strip = $('#reader-names');
     if (state.reader !== r || !strip || !names?.length) return;
     strip.innerHTML = `<h3>Persoane &amp; Instituții</h3><div class="pills">${names.map((e) =>
       `<button class="pill" data-dossier="${esc(e.norm)}" title="Deschide dosarul: ${esc(e.display)}">${esc(e.display)}</button>`).join('')}</div>`;
   }).catch(() => {});
-  invoke('article_quotes', { article: r.article }).then((found) => {
+  invoke('article_quotes', { article: r.archived ? { ...r.article, url: r.archived.url } : r.article }).then((found) => {
     const button = $('#reader-quotes');
     if (state.reader !== r || !button || !found?.quotes?.length) return;
     r.quotes = found;

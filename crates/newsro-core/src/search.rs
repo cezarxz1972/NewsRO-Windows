@@ -36,7 +36,7 @@ pub fn latest_endpoint(source: Source) -> Option<Endpoint> {
     Some(match source {
         Source::Protv => Endpoint { url: "https://stirileprotv.ro/ultimele-stiri/".into(), format: Format::Html },
         Source::Hotnews => wordpress_posts(source.home(), "per_page=30&orderby=date"),
-        Source::Custom(_) => return None,
+        Source::Custom(_) | Source::Web(_) => return None,
         _ => Endpoint { url: source.home().to_string(), format: Format::Html },
     })
 }
@@ -140,7 +140,7 @@ pub fn search_endpoints(source: Source, query: &str, page: u32) -> Vec<Endpoint>
         Source::Custom(_) if source.is_wordpress() => {
             vec![wordpress_posts(source.home(), &format!("search={e}&page={page}&per_page=20&orderby=relevance"))]
         }
-        Source::Custom(_) => Vec::new(), // searched in the local index only
+        Source::Custom(_) | Source::Web(_) => Vec::new(), // searched in the local index only
         Source::Observator => vec![html(format!(
             "https://observatornews.ro/articole-despre/{t}/{}",
             if page > 1 { format!("?p={page}") } else { String::new() }

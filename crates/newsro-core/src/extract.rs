@@ -63,7 +63,7 @@ fn rules(source: Option<Source>) -> Rules {
             remove: &[".hn-related", ".wp-block-embed", "[class*=hn2-as]"],
         },
         // User-added sites: the containers most news themes (WordPress first) use for the text.
-        Some(Source::Custom(_)) | None => Rules {
+        Some(Source::Custom(_) | Source::Web(_)) | None => Rules {
             lead: &[],
             body: &[
                 "[itemprop=articleBody]", ".entry-content", ".post-content", ".article-content", ".article-body", ".article__body", ".single-content",
