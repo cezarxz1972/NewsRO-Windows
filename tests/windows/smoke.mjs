@@ -15,6 +15,9 @@ const errors = [];
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let app, browser, page;
 
+/** An outlet's or Facebook's player logs its own errors in its frame: they are not the app's. */
+const ownScript = (url) => !url || /^https?:\/\/tauri\.localhost\//.test(url) || !/^https?:/.test(url);
+
 async function launch() {
   app = spawn(exe, [], { stdio: 'ignore' });
   for (let i = 0; i < 80; i++) {
@@ -29,13 +32,13 @@ async function launch() {
   if (!page) throw new Error('No NewsRO page in WebView2');
   page.setDefaultTimeout(20000);
   page.on('pageerror', (e) => errors.push(`exception: ${e.message}`));
-  page.on('console', (m) => { if (m.type() === 'error' && !/Failed to load resource/.test(m.text())) errors.push(`console: ${m.text()}`); });
+  page.on('console', (m) => { if (m.type() === 'error' && ownScript(m.location().url) && !/Failed to load resource/.test(m.text())) errors.push(`console: ${m.text()}`); });
 }
 
 async function quit() {
   await browser?.close().catch(() => {});
   const gone = new Promise((r) => app.once('exit', r));
-  spawn('taskkill', ['/PID', String(app.pid)], { stdio: 'ignore' }); // a polite WM_CLOSE
+  closeWindow();
   await Promise.race([gone, sleep(10000)]);
   if (app.exitCode === null) spawn('taskkill', ['/F', '/T', '/PID', String(app.pid)], { stdio: 'ignore' });
   await sleep(3000);
@@ -49,6 +52,8 @@ const view = (v) => page.click(`[data-view="${v}"]`);
 const powershell = (script) => { const r = spawnSync('powershell.exe', ['-NoProfile', '-Command', script], { encoding: 'utf8', timeout: 30000 }); return (r.stdout + r.stderr).trim(); };
 /** By title: the process also owns an invisible helper window that Windows counts as shown. */
 const windowShown = () => powershell(`Add-Type -Namespace N -Name W -MemberDefinition '[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowW(IntPtr c, string t); [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);'; [N.W]::IsWindowVisible([N.W]::FindWindowW([IntPtr]::Zero, 'NewsRO'))`) === 'True';
+/** What the X button does. taskkill may pick another window of the process. */
+const closeWindow = () => powershell(`Add-Type -Namespace N -Name C -MemberDefinition '[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowW(IntPtr c, string t); [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr h, uint m, IntPtr w, IntPtr l);'; [N.C]::PostMessageW([N.C]::FindWindowW([IntPtr]::Zero, 'NewsRO'), 16, [IntPtr]::Zero, [IntPtr]::Zero)`);
 const invoke = (cmd, args = {}) => page.evaluate(([c, a]) => window.__TAURI__.core.invoke(c, a), [cmd, args]);
 function need(ok, message) { if (!ok) throw new Error(message); }
 
@@ -307,7 +312,7 @@ await check('Own site is added from its address', async () => {
     if (status === true) {
       const site = (await invoke('list_sources')).at(-1);
       await page.click(`[data-view="source:${site.id}"]`);
-      await page.waitForFunction(() => !state.loadingFeed, null, { timeout: 60000 });
+      await page.waitForSelector('#page [data-id]', { timeout: 60000 });
       await sleep(1500);
       await shot('site-propriu');
       return `${site.name}, ${await page.locator('#page [data-id]').count()} stories, logo: ${site.logo ? 'yes' : 'no'}${tried.length ? `; refused: ${tried.join(' | ')}` : ''}`;
@@ -345,7 +350,7 @@ await check('With background alerts, closing hides the window and opening brings
   need(windowShown(), 'the window was not visible to begin with');
   await page.selectOption('#al-check', '15');
   await sleep(1000);
-  spawnSync('taskkill', ['/PID', String(app.pid)]);
+  closeWindow();
   await sleep(4000);
   need(app.exitCode === null, 'NewsRO closed completely');
   need(!windowShown(), 'the window is still visible');
