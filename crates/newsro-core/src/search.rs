@@ -1,8 +1,7 @@
-//! Latest wire merging and all-time archive search (endpoints, matching, scoring, sorting).
+//! Latest wire merging, and how search results are matched, scored and sorted.
 
 use std::collections::HashMap;
 
-use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use serde::{Deserialize, Serialize};
 
 use crate::author::is_desk;
@@ -114,54 +113,6 @@ pub fn merge_wire(feeds: Vec<Article>, pages: Vec<Article>, now: i64) -> Vec<Art
 
 // ---------- Archive search ----------
 
-const QUERY: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'_').remove(b'.').remove(b'~');
-
-fn encode(q: &str) -> String {
-    utf8_percent_encode(q, QUERY).to_string()
-}
-
-fn topic_slug(q: &str) -> String {
-    fold(q).split(' ').filter(|w| !w.is_empty()).collect::<Vec<_>>().join("+")
-}
-
-/// Live search URLs per outlet (verified: Digi24, HotNews, Observator; best effort: the rest).
-pub fn search_endpoints(source: Source, query: &str, page: u32) -> Vec<Endpoint> {
-    let q = query.trim();
-    if q.is_empty() {
-        return Vec::new();
-    }
-    let page = page.max(1);
-    let e = encode(q);
-    let t = topic_slug(q);
-    let html = |url: String| Endpoint { url, format: Format::Html };
-    match source {
-        Source::Digi24 => vec![html(format!("https://www.digi24.ro/cautare?q={e}{}", if page > 1 { format!("&p={page}") } else { String::new() }))],
-        Source::Hotnews => vec![wordpress_posts(source.home(), &format!("search={e}&page={page}&per_page=20&orderby=relevance"))],
-        Source::Custom(_) if source.is_wordpress() => {
-            vec![wordpress_posts(source.home(), &format!("search={e}&page={page}&per_page=20&orderby=relevance"))]
-        }
-        Source::Custom(_) | Source::Web(_) => Vec::new(), // searched in the local index only
-        Source::Observator => vec![html(format!(
-            "https://observatornews.ro/articole-despre/{t}/{}",
-            if page > 1 { format!("?p={page}") } else { String::new() }
-        ))],
-        Source::Protv => vec![
-            html(format!("https://stirileprotv.ro/cautare/?q={e}{}", if page > 1 { format!("&page={page}") } else { String::new() })),
-            html(format!(
-                "https://stirileprotv.ro/stiri-despre/{}/{}",
-                t.replace('+', "-"),
-                if page > 1 { format!("?page={page}") } else { String::new() }
-            )),
-        ],
-        Source::Agerpres => vec![html(format!("https://agerpres.ro/search?q={e}{}", if page > 1 { format!("&page={page}") } else { String::new() }))],
-        Source::Kanald => vec![html(if page > 1 {
-            format!("https://www.kanald.ro/page/{page}/?s={e}")
-        } else {
-            format!("https://www.kanald.ro/?s={e}")
-        })],
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MatchMode {
@@ -198,6 +149,9 @@ pub fn matches(a: &Article, query: &str, mode: MatchMode) -> bool {
     let t = terms(query);
     if t.is_empty() {
         return false;
+    }
+    if mode == MatchMode::Author {
+        return crate::resolver::matches(a.author.as_deref(), query);
     }
     let f = fields(a, mode);
     let words: Vec<&str> = f.split_whitespace().collect();
@@ -288,7 +242,7 @@ mod tests {
             author: author.map(str::to_string),
             video: false,
             precision,
-            previous_title: None, previous_summary: None, content_updated_at: None, outlet_updated_at: None,
+            previous_title: None, previous_summary: None, content_updated_at: None, outlet_updated_at: None, has_video: None, video_duration: None,
         }
     }
 
@@ -307,17 +261,6 @@ mod tests {
         assert_eq!(merged[1].published_at, 1_000, "the feed's time beats a card's");
         assert_eq!(merged[1].author.as_deref(), Some("Ana Pop"));
         assert_eq!(merged[1].precision, Some(Precision::Minute));
-    }
-
-    #[test]
-    fn search_endpoints_encode_queries_and_pages() {
-        let digi = search_endpoints(Source::Digi24, "Știri Iași", 2);
-        assert_eq!(digi[0].url, "https://www.digi24.ro/cautare?q=%C8%98tiri%20Ia%C8%99i&p=2");
-        assert_eq!(search_endpoints(Source::Observator, "Klaus Iohannis", 1)[0].url, "https://observatornews.ro/articole-despre/klaus+iohannis/");
-        assert_eq!(search_endpoints(Source::Protv, "buget 2027", 1)[1].url, "https://stirileprotv.ro/stiri-despre/buget-2027/");
-        assert!(search_endpoints(Source::Hotnews, "x", 3)[0].url.contains("search=x&page=3"));
-        assert_eq!(search_endpoints(Source::Kanald, "a", 2)[0].url, "https://www.kanald.ro/page/2/?s=a");
-        assert!(search_endpoints(Source::Digi24, "  ", 1).is_empty());
     }
 
     #[test]

@@ -8,7 +8,7 @@ use scraper::{ElementRef, Html, Node, Selector};
 use regex::Regex;
 use serde_json::Value;
 
-use crate::author::best_author;
+use crate::author::{best_author, is_desk, is_initials};
 use crate::dates::parse_romanian_date;
 use crate::model::{ArticleVideo, Block, ExtractedArticle, ExtractionMethod, Source, VideoKind};
 use crate::text::{collapse_whitespace, decode_entities, plain_text};
@@ -218,6 +218,32 @@ pub fn detect_video(doc: &Html, base: &str, ld: &[Value]) -> Option<ArticleVideo
     };
     let guid = doc.select(&wrapper).find(|e| !of_the_day(e))?.value().attr("data-guid")?;
     observator::embed_page_url(guid).map(|url| ArticleVideo { kind: VideoKind::Embed, url, embed_url: None, poster_url: None, title: None })
+}
+
+/// ISO 8601 duration ("PT1M48S", "PT1H02M") or plain seconds, in seconds; None for zero.
+pub fn duration_seconds(text: &str) -> Option<u32> {
+    static ISO: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^P(?:(\d+)D)?T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)(?:\.\d+)?S)?$").unwrap());
+    let value = text.trim();
+    let total = match value.parse::<f64>() {
+        Ok(plain) => plain.clamp(0.0, 1e6) as u32,
+        Err(_) => {
+            let m = ISO.captures(value)?;
+            let part = |i: usize| m.get(i).and_then(|p| p.as_str().parse::<u32>().ok()).unwrap_or(0).min(100_000);
+            part(1).saturating_mul(86_400).saturating_add(part(2).saturating_mul(3600)).saturating_add(part(3) * 60).saturating_add(part(4))
+        }
+    };
+    (total > 0).then_some(total)
+}
+
+/// Length of the page's own video, when its structured data states it.
+fn video_seconds(ld: &[Value]) -> Option<u32> {
+    let mut objects = Vec::new();
+    ld.iter().for_each(|v| video_objects(v, &mut objects));
+    objects.iter().find_map(|o| match o.get("duration")? {
+        Value::String(text) => duration_seconds(text),
+        Value::Number(n) => duration_seconds(&n.to_string()),
+        _ => None,
+    })
 }
 
 #[derive(Default)]
@@ -437,6 +463,22 @@ pub fn find_author(doc: &Html, structured_author: Option<&str>, source: Option<S
     best_author(candidates)
 }
 
+/// The byline; when it is only the desk (or initials), the journalist the story itself names.
+/// Reads only what belongs to the story: other stories listed on the page may name others.
+fn story_author(doc: &Html, sd: &Structured, source: Option<Source>) -> Option<String> {
+    static LINE_END: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)</(?:p|div|h\d|li)>|<br\s*/?>").unwrap());
+    let byline = find_author(doc, sd.author.as_deref(), source);
+    if byline.as_deref().is_some_and(|b| !is_desk(b) && !is_initials(b)) {
+        return byline;
+    }
+    let mut parts: Vec<String> = ["og:title", "og:description"].iter().filter_map(|n| meta(doc, n)).map(|t| plain_text(&t)).collect();
+    match sd.body.as_deref().filter(|b| b.chars().count() > 40) {
+        Some(body) => parts.extend(LINE_END.replace_all(body, "\n").lines().map(plain_text)),
+        None => parts.extend(sel("p").iter().flat_map(|s| doc.select(s)).take(120).map(element_text)),
+    }
+    crate::signoff::journalist(&parts.join("\n")).or(byline)
+}
+
 /// What a background hydration needs from an article page: the byline and the exact publish
 /// time (JSON-LD `datePublished`, `article:published_time`, `<time datetime>`), no body.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -448,6 +490,9 @@ pub struct PageMeta {
     pub title: Option<String>,
     pub summary: Option<String>,
     pub image: Option<String>,
+    /// The page carries the story's own video, and its length in seconds when stated.
+    pub has_video: bool,
+    pub video_duration: Option<u32>,
 }
 
 /// "Data: 24-12-2026 14:32", "Date: …", "Dátum: …": the only place Agerpres prints the hour.
@@ -467,7 +512,9 @@ pub fn extract_page_meta(html: &str, url: &str) -> PageMeta {
     let doc = Html::parse_document(html);
     let ld = json_ld(&doc);
     let sd = structured(&ld);
-    let author = find_author(&doc, sd.author.as_deref(), Source::of_url(url));
+    let author = story_author(&doc, &sd, Source::of_url(url));
+    let has_video = detect_video(&doc, url, &ld).is_some();
+    let video_duration = if has_video { video_seconds(&ld) } else { None };
     let time_tag = || sel("time[datetime]").and_then(|s| doc.select(&s).next().and_then(|t| t.value().attr("datetime").map(str::to_string)));
     let published = [sd.date.clone(), meta(&doc, "article:published_time"), meta(&doc, "og:article:published_time"), meta(&doc, "datePublished")]
         .into_iter()
@@ -487,14 +534,14 @@ pub fn extract_page_meta(html: &str, url: &str) -> PageMeta {
     let title = meta(&doc, "og:title").map(|t| clean_title(&t)).or(sd.headline.clone()).map(|t| decode_entities(&t).trim().to_string()).filter(|t| !t.is_empty());
     let summary = meta(&doc, "og:description").or_else(|| meta(&doc, "description")).map(|t| plain_text(&t)).filter(|t| !t.is_empty());
     let image = meta(&doc, "og:image").or(sd.image.clone()).and_then(|i| resolve(&i, url)).filter(|i| !crate::hygiene::is_promo_image(i));
-    PageMeta { author, published, modified, title, summary, image }
+    PageMeta { author, published, modified, title, summary, image, has_video, video_duration }
 }
 
 /// Lightweight author-only pass for background enrichment (no body extraction).
 pub fn extract_author(html: &str, url: &str) -> Option<String> {
     let doc = Html::parse_document(html);
     let sd = structured(&json_ld(&doc));
-    find_author(&doc, sd.author.as_deref(), Source::of_url(url))
+    story_author(&doc, &sd, Source::of_url(url))
 }
 
 fn remove_matching(doc: &mut Html, selectors: &[&str]) {
@@ -525,7 +572,7 @@ pub fn extract_article(html: &str, url: &str, fallback_title: &str, fallback_sum
         .find(|t| !t.is_empty())
         .unwrap_or_else(|| fallback_title.to_string());
     let lead_image = meta(&doc, "og:image").or(sd.image.clone()).and_then(|i| resolve(&i, url));
-    let author = find_author(&doc, sd.author.as_deref(), source);
+    let author = story_author(&doc, &sd, source);
     let published_at = meta(&doc, "article:published_time").or(sd.date.clone()).and_then(|d| parse_romanian_date(&d)).map(|p| p.0);
     let lead_text = first_text(&doc, r.lead).unwrap_or_default();
     let video = detect_video(&doc, url, &ld);

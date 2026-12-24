@@ -1,10 +1,14 @@
 //! Byline normalization: "Scris de: Ion Popescu | 12.12.2026" → "Ion Popescu".
 
+use std::sync::LazyLock;
+
+use regex::Regex;
+
 use crate::text::{collapse_whitespace, normalize, plain_text};
 
 const PREFIXES: &[&str] = &[
     "scris de", "articol de", "autor:", "autori:", "autorul:", "autor", "redactor:", "redactor", "editor:", "de către",
-    "de catre", "by", "de", "text:", "text de", "foto:", "sursa:",
+    "de catre", "reporter:", "corespondent:", "corespondentă:", "realizat de", "semnat de", "by", "de", "text:", "text de", "foto:", "sursa:",
 ];
 
 const TRIM: &[char] = &[' ', ':', '-', '–', '—', '|', ',', '\t', '\n'];
@@ -67,7 +71,7 @@ pub fn normalize_author(raw: &str) -> Option<String> {
     Some(name)
 }
 
-const DESK: &[&str] = &["redactia", "redactie", "agerpres", "digi24", "hotnews", "observator", "kanal d", "stirile protv", "protv", "desk"];
+const DESK: &[&str] = &["redactia", "redactie", "agerpres", "digi24", "hotnews", "observator", "kanal d", "kanald", "stirile protv", "protv", "pro tv", "digi 24", "desk"];
 
 /// True for a newsroom byline ("Redacția", "Digi24.ro") rather than a named journalist.
 pub fn is_desk(name: &str) -> bool {
@@ -76,13 +80,27 @@ pub fn is_desk(name: &str) -> bool {
     DESK.iter().any(|w| folded.contains(w))
 }
 
-/// First named journalist among the candidates, else the first desk byline.
+/// "M.I.", "A.C", "I. I.": initials only (link texts on Digi24 and Observator).
+pub fn is_initials(name: &str) -> bool {
+    let letters: Vec<char> = name.chars().filter(|c| c.is_alphabetic()).collect();
+    !letters.is_empty() && letters.len() <= 4 && (name.contains('.') || letters.iter().all(|c| c.is_uppercase()))
+}
+
+/// Individual names of a byline: "Ion Popescu, Maria Ionescu", "Ion Pop și Ana Ene".
+pub fn split_byline(byline: &str) -> Vec<String> {
+    static AND: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\s+(?:și|si|and|&)\s+").unwrap());
+    let names: Vec<String> = AND.replace_all(byline, ",").split([',', ';', '/', '&']).filter_map(normalize_author).collect();
+    if names.is_empty() { vec![byline.to_string()] } else { names }
+}
+
+/// First named journalist among the candidates, else the first desk byline. Initials come between.
 pub fn best_author<'a, I>(candidates: I) -> Option<String>
 where
     I: IntoIterator<Item = Option<&'a str>>,
 {
     let names: Vec<String> = candidates.into_iter().flatten().filter_map(normalize_author).collect();
-    names.iter().find(|n| !is_desk(n)).cloned().or_else(|| names.into_iter().next())
+    let named = names.iter().find(|n| !is_desk(n) && !is_initials(n)).or_else(|| names.iter().find(|n| !is_desk(n)));
+    named.cloned().or_else(|| names.into_iter().next())
 }
 
 #[cfg(test)]

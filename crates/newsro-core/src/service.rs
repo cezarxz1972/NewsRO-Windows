@@ -21,18 +21,20 @@ use crate::custom::{self, CustomSource};
 use crate::external;
 use crate::extract::{extract_article, extract_page_meta, PageMeta};
 use crate::feed::{feed_articles, parse_feed, Feed};
-use crate::gate::asks_for_crawl_delay;
+use crate::gate::{asks_for_crawl_delay, Lane};
 use crate::health::{Channel, Route, Tracker};
 use crate::hygiene::{self, Wanted};
 use crate::images::{self, DiskCache, MemoryCache};
 use crate::model::{Article, ExtractedArticle, ExtractionMethod, Precision, RankedStory, Source};
 use crate::net::{Http, NetError, MAX_TEXT};
-use crate::parse::{article_from_listing, article_spans, articles_from_items, edit_stamped, homepage_articles, homepage_images, ordered_slugs, search_listing_items, wordpress_articles};
+use crate::parse::{article_from_listing, article_spans, articles_from_items, edit_stamped, homepage_articles, homepage_images, ordered_slugs, wordpress_articles};
 use crate::pictures::{is_refusal, Pictures};
+use crate::plan::{Cursor, Query};
+use crate::reader::{ArchiveReader, Fetch, Paced, State, Step};
 use crate::quality::{self, Comparison, Density};
 use crate::ranking::{rank, RankingConfig};
 use crate::rss::parse_rss;
-use crate::search::{self, latest_endpoint, merge_results, merge_wire, search_endpoints, Format, MatchMode, Sort};
+use crate::search::{self, latest_endpoint, merge_results, merge_wire, Format, MatchMode, Sort};
 use crate::store::{Shelf, Store};
 use crate::text::{canonical, slug, truncate};
 use crate::trends::{self, BreakingSpike, TrendingTopic};
@@ -60,29 +62,6 @@ pub struct LatestResult {
     pub failed: Vec<Source>,
     pub needs_check: Vec<Source>,
     pub items: Vec<Article>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SearchResult {
-    pub query: String,
-    pub page: u32,
-    pub failed: Vec<Source>,
-    pub with_more: Vec<Source>,
-    /// Exact result count per outlet on this page (shown on every filter chip).
-    pub counts: HashMap<Source, usize>,
-    pub articles: Vec<Article>,
-}
-
-/// Live progress of "Scanează profund arhiva (toate paginile)".
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ScanProgress {
-    pub page: u32,
-    pub max_pages: u32,
-    pub found: usize,
-    pub done: bool,
-    pub cancelled: bool,
 }
 
 /// A hydrated article pushed live to the UI; `evicted` = the post-hydration relevance filter
@@ -131,15 +110,18 @@ impl Default for EngineConfig {
     }
 }
 
-/// Pages fetched per outlet by the first keyword / author search pass.
-pub const INITIAL_PAGES: u32 = 3;
-/// Deepest page of the "Scanează profund arhiva" scan (per outlet).
-pub const DEEP_MAX_PAGES: u32 = 15;
+/// Sub-folders of the app's cache folder.
+pub const THUMBNAIL_FOLDER: &str = "thumbs";
+pub const SITEMAP_FOLDER: &str = "sitemaps";
 
 type SitemapCache = Vec<(String, Instant, Arc<Vec<SitemapEntry>>)>;
 
 pub struct Engine {
     http: Http,
+    /// The outlets' archives, listing by listing and sitemap by sitemap.
+    reader: ArchiveReader,
+    /// Pages of single search results.
+    stories: Arc<dyn Fetch>,
     store: Arc<Store>,
     budget: Duration,
     /// At most 4 concurrent page / feed / sitemap fetches (battery- and socket-friendly).
@@ -196,9 +178,21 @@ const EDIT_CHECK_MS: i64 = 15 * 60_000;
 const EDIT_CHECK_AGE_MS: i64 = 24 * 3_600_000;
 
 impl Engine {
+    /// `cache_dir`: the app's cache folder. Pictures go to its `thumbs`, the outlets' sitemaps to
+    /// its `sitemaps`; without one nothing is kept on disk.
     pub fn new(store: Arc<Store>, cache_dir: Option<&Path>, config: EngineConfig) -> Engine {
+        let http = Http::new(config.source_budget);
+        let paced = |lane| Arc::new(Paced { http: http.clone(), budget: config.source_budget, lane });
+        let (listings, stories) = (paced(Lane::Listings), paced(Lane::Stories));
+        Engine::with_fetch(store, cache_dir, config, http, listings, stories)
+    }
+
+    /// With other ways to read archives and results (tests answer them without a network).
+    pub fn with_fetch(store: Arc<Store>, cache_dir: Option<&Path>, config: EngineConfig, http: Http, listings: Arc<dyn Fetch>, stories: Arc<dyn Fetch>) -> Engine {
         Engine {
-            http: Http::new(config.source_budget),
+            http,
+            reader: ArchiveReader::new(listings, cache_dir.map(|d| d.join(SITEMAP_FOLDER))),
+            stories,
             store,
             budget: config.source_budget,
             net: Arc::new(Semaphore::new(config.enrichment_concurrency.max(1))),
@@ -221,7 +215,7 @@ impl Engine {
             last_stories: Mutex::new(Vec::new()),
             health: Tracker::default(),
             memory: MemoryCache::new(images::MEMORY_BUDGET),
-            disk: cache_dir.and_then(|d| DiskCache::new(d, images::DISK_BUDGET).ok()),
+            disk: cache_dir.and_then(|d| DiskCache::new(&d.join(THUMBNAIL_FOLDER), images::DISK_BUDGET).ok()),
         }
     }
 
@@ -563,165 +557,35 @@ impl Engine {
         search::sort_results(found, query, sort)
     }
 
-    /// One page of one outlet's results (None = the outlet did not answer).
-    async fn search_one(&self, source: Source, query: &str, page: u32, now: i64, person: bool) -> Option<Vec<Article>> {
-        let work = async {
-            let mut endpoints: Vec<(String, Format)> = Vec::new();
-            if person {
-                // Real per-source author endpoints first: /autor/ archives, HotNews through the REST author term.
-                endpoints.extend(hygiene::author_endpoints(source, query, page).into_iter().map(|u| (u, Format::Html)));
-                if source.is_wordpress() {
-                    if let Some(url) = self.wordpress_author_url(source, query, page).await {
-                        endpoints.push((url, Format::Json));
-                    }
-                }
-            }
-            endpoints.extend(search_endpoints(source, query, page).into_iter().map(|e| (e.url, e.format)));
-            // A site without a search of its own is covered by the local index: nothing failed.
-            let mut ok = endpoints.is_empty();
-            for (url, format) in endpoints {
-                let Some(text) = self.net_text(&url, false).await else { continue };
-                ok = true;
-                let articles: Vec<Article> = match format {
-                    Format::Json => wordpress_articles(&text, source, now),
-                    // Sidebars, nav, footers and app banners are cut out before links are extracted.
-                    Format::Html => search_listing_items(&text, source).iter().map(|i| article_from_listing(i, source, now)).collect(),
-                };
-                if !articles.is_empty() {
-                    return Some(articles);
-                }
-            }
-            ok.then(Vec::new)
+    /// One more page of an outlet's archive for this search.
+    pub async fn archive_step(&self, source: Source, query: &Query, cursor: &Cursor, deep: bool, signed: &[String]) -> Step {
+        let step = self.reader.step(source, query, cursor, deep, signed, now_ms()).await;
+        let error = match &step.state {
+            State::Failed(reason) => Some(reason.clone()),
+            _ => None,
         };
-        within(self.budget * 3, work).await.flatten()
+        let count = step.articles.as_ref().map_or(0, Vec::len);
+        self.health.record(source, Channel::Archive, count, Route::primary("Căutare în arhivă"), error, now_ms());
+        step
     }
 
-    /// WordPress author archive: the REST author term (`/users`, or HotNews's `/autori`), then
-    /// `posts?author=<id>`. None when the term cannot be resolved (plain search is used instead).
-    async fn wordpress_author_url(&self, source: Source, name: &str, page: u32) -> Option<String> {
-        let e = percent_encoding::utf8_percent_encode(name, percent_encoding::NON_ALPHANUMERIC).to_string();
-        let home = source.home();
-        let routes: &[&str] = if source == Source::Hotnews { &["users", "autori"] } else { &["users"] };
-        for &route in routes {
-            let url = format!("{home}/wp-json/wp/v2/{route}?search={e}&per_page=5&_fields=id,name");
-            let Some(text) = self.net_text(&url, false).await else { continue };
-            let Ok(serde_json::Value::Array(list)) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
-            let found = list.iter().find(|u| hygiene::author_matches(u.get("name").and_then(|n| n.as_str()), name)).and_then(|u| u.get("id").and_then(|i| i.as_i64()));
-            if let Some(id) = found {
-                let param = if route == "users" { "author" } else { "autori" };
-                return Some(search::wordpress_posts(home, &format!("{param}={id}&page={page}&per_page=20&orderby=date")).url);
-            }
+    /// Reads the page of a search result: the row with the page's own facts, and whether the story
+    /// itself (never its sidebars) mentions what was searched for. Only a story that does, or one
+    /// `known` to match, is stored. None: the page did not load.
+    pub async fn read_result(&self, a: &Article, query: &Query, known: bool) -> Option<(Article, bool)> {
+        let html = self.stories.page(&a.url).await.ok()?;
+        let (row, wanted) = (a.clone(), query.clone());
+        let (mut page, mentions) = tokio::task::spawn_blocking(move || crate::research::judge(&row, &String::from_utf8_lossy(&html), &wanted)).await.ok()?;
+        if !mentions && !known {
+            return Some((a.clone(), false));
         }
-        None
-    }
-
-    /// Pages `pages` of every selected outlet (outlets concurrent, pages of one outlet in order;
-    /// an outlet stops at its first short page). Results are deduplicated and stored.
-    async fn collect_pages(&self, query: &str, sources: &[Source], pages: std::ops::RangeInclusive<u32>, cancel: Option<&AtomicBool>) -> SearchResult {
+        page.author = page.author.as_deref().and_then(crate::author::normalize_author);
+        let mut rows = [a.clone()];
         let now = now_ms();
-        let person = hygiene::looks_like_person(query);
-        let first = *pages.start();
-        let results = join_all(sources.iter().map(|&source| {
-            let pages = pages.clone();
-            async move {
-                let mut all: Vec<Article> = Vec::new();
-                let mut more = false;
-                let mut answered = false;
-                for page in pages {
-                    if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
-                        break;
-                    }
-                    match self.search_one(source, query, page, now, person).await {
-                        None => break,
-                        Some(list) => {
-                            answered = true;
-                            more = list.len() >= 8;
-                            all.extend(list);
-                            if !more {
-                                break;
-                            }
-                        }
-                    }
-                }
-                (source, answered, more, all)
-            }
-        }))
-        .await;
-        let mut failed = Vec::new();
-        let mut with_more = Vec::new();
-        let mut all = Vec::new();
-        let mut counts = HashMap::new();
-        for (source, answered, more, list) in results {
-            if !answered {
-                failed.push(source);
-            }
-            let error = (!answered).then(|| "arhiva nu a răspuns".to_string());
-            self.health.record(source, Channel::Archive, list.len(), Route::primary("Căutare în arhivă"), error, now);
-            if more {
-                with_more.push(source);
-            }
-            all.extend(list);
-            counts.insert(source, 0);
-        }
-        let mut seen = HashSet::new();
-        all.retain(|a| seen.insert(a.id.clone()));
-        let _ = self.store.apply_authors(&mut all);
-        let _ = self.store.upsert_articles_at(&mut all, now);
-        for a in &all {
-            *counts.entry(a.source).or_insert(0) += 1;
-        }
-        let articles = search::sort_results(all, query, Sort::Relevance);
-        SearchResult { query: query.to_string(), page: first, failed, with_more, counts, articles }
-    }
-
-    /// Live archive search on every selected outlet (no date cutoff), one page at a time.
-    pub async fn search_archives(&self, query: &str, page: u32, sources: &[Source]) -> SearchResult {
-        let sources: Vec<Source> = if sources.is_empty() { Source::active() } else { sources.to_vec() };
-        let mut r = self.collect_pages(query, &sources, page..=page, None).await;
-        r.page = page;
-        r
-    }
-
-    /// First pass of an exhaustive keyword / author search: pages 1–3 of every outlet.
-    pub async fn search_initial(&self, query: &str, sources: &[Source]) -> SearchResult {
-        let sources: Vec<Source> = if sources.is_empty() { Source::active() } else { sources.to_vec() };
-        let mut r = self.collect_pages(query, &sources, 1..=INITIAL_PAGES, None).await;
-        r.page = INITIAL_PAGES;
-        r
-    }
-
-    /// "Scanează profund arhiva (toate paginile)": pages 4–15 of the outlets that still have more,
-    /// round by round with a live counter, until `cancel` is set ("Oprește scanarea").
-    pub async fn deep_scan<P>(&self, query: &str, sources: &[Source], cancel: &AtomicBool, mut on_progress: P) -> SearchResult
-    where
-        P: FnMut(ScanProgress),
-    {
-        let mut active: Vec<Source> = if sources.is_empty() { Source::active() } else { sources.to_vec() };
-        let mut merged = SearchResult { query: query.to_string(), page: INITIAL_PAGES, failed: Vec::new(), with_more: Vec::new(), counts: HashMap::new(), articles: Vec::new() };
-        let mut seen: HashSet<String> = HashSet::new();
-        let mut cancelled = false;
-        for page in (INITIAL_PAGES + 1)..=DEEP_MAX_PAGES {
-            if cancel.load(Ordering::SeqCst) || self.is_paused() {
-                cancelled = true;
-                break;
-            }
-            if active.is_empty() {
-                break;
-            }
-            let round = self.collect_pages(query, &active, page..=page, Some(cancel)).await;
-            for a in round.articles {
-                if seen.insert(a.id.clone()) {
-                    *merged.counts.entry(a.source).or_insert(0) += 1;
-                    merged.articles.push(a);
-                }
-            }
-            merged.page = page;
-            active = round.with_more;
-            on_progress(ScanProgress { page, max_pages: DEEP_MAX_PAGES, found: merged.articles.len(), done: false, cancelled: false });
-        }
-        merged.with_more = active;
-        on_progress(ScanProgress { page: merged.page, max_pages: DEEP_MAX_PAGES, found: merged.articles.len(), done: true, cancelled });
-        merged
+        let _ = self.store.upsert_articles_at(&mut rows, now);
+        let stored = self.store.record_page(&a.id, &page, now).ok().flatten();
+        let [row] = rows;
+        Some((stored.unwrap_or(row), true))
     }
 
     pub fn detect_date(query: &str) -> Option<DateQuery> {
@@ -833,11 +697,16 @@ impl Engine {
                 return Some(c.2.clone());
             }
         }
-        let mut data = self.net_bytes(url, false, &[], 40 << 20).await?;
-        if archive::is_gzip(&data) {
-            data = archive::gunzip(&data, 80 << 20)?;
-        }
-        let entries = tokio::task::spawn_blocking(move || archive::sitemap_entries(&data)).await.ok()?;
+        // Days open much faster from a copy on disk; Știrile ProTV's months carry nothing it loses.
+        let entries = if let Some(closed_since) = archive::closed_protv_month(url, now_ms()) {
+            self.reader.sitemap(url, Some(closed_since), now_ms()).await.ok()?
+        } else {
+            let mut data = self.net_bytes(url, false, &[], 40 << 20).await?;
+            if archive::is_gzip(&data) {
+                data = archive::gunzip(&data, 80 << 20)?;
+            }
+            tokio::task::spawn_blocking(move || archive::sitemap_entries(&data)).await.ok()?
+        };
         if entries.is_empty() {
             return None;
         }
@@ -1030,6 +899,8 @@ impl Engine {
             title: meta.title.clone(),
             summary: meta.summary.clone(),
             image: meta.image.clone(),
+            has_video: Some(content.video.is_some()),
+            video_duration: meta.video_duration,
         }
     }
 
@@ -1307,7 +1178,7 @@ impl Engine {
         .await
         .ok()?;
         let author = meta.author.as_deref().and_then(crate::author::normalize_author);
-        let page = crate::store::Hydrated { author, published: meta.published, modified: meta.modified, title: meta.title.clone(), summary: meta.summary.clone(), image: meta.image.clone() };
+        let page = crate::store::Hydrated { author, published: meta.published, modified: meta.modified, title: meta.title.clone(), summary: meta.summary.clone(), image: meta.image.clone(), has_video: Some(meta.has_video), video_duration: meta.video_duration };
         let updated = self.store.record_page(&a.id, &page, now_ms()).ok().flatten();
         if let Some(t) = text.as_deref().filter(|t| t.split_whitespace().count() > 30) {
             let _ = self.store.store_body(&a.id, t, now_ms());

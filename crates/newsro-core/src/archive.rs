@@ -132,6 +132,13 @@ pub fn protv_sitemap_url(day: CalendarDay) -> String {
     format!("https://stirileprotv.ro/sitemap/{:04}.{:02}.xml", day.year, day.month)
 }
 
+/// When the month of a Știrile ProTV sitemap ended; None for other sitemaps and the current month.
+pub fn closed_protv_month(url: &str, now: i64) -> Option<i64> {
+    let (year, month) = url.strip_prefix("https://stirileprotv.ro/sitemap/")?.strip_suffix(".xml")?.split_once('.')?;
+    let first = CalendarDay::new(year.parse().ok()?, month.parse().ok()?, 1)?;
+    Some(first.last_of_month().next_start()).filter(|end| *end <= now)
+}
+
 pub const KANALD_NEWS_SITEMAP: &str = "https://www.kanald.ro/news-rss.xml";
 
 /// Yearly archive for past years; this year only the recent news sitemap and section sitemaps.
@@ -277,6 +284,31 @@ fn day_article(url: &str, title: String, image: Option<String>, published: i64, 
     // The day is verified (sitemap entry filtered to it); the exact time comes from hydration.
     a.precision = Some(Precision::Day);
     a
+}
+
+/// Page N of a section listing (`/politic/300`): its own stories, the links under
+/// `/<section>/YYYY/MM/DD/`. Bylines and times are only on the stories themselves.
+pub fn agerpres_listing(html: &str, section: &str) -> Vec<Article> {
+    static LINK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?s)<a\b[^>]*?href="([^"]+)"[^>]*>(.*?)</a>"#).unwrap());
+    // Today's stories stand above and beside every page, also past the last one.
+    let main = html.split_once("zone-category_left_top").map_or(html, |(_, rest)| rest.split("zone-category_right_top").next().unwrap_or(rest));
+    let mut seen = HashSet::new();
+    LINK.captures_iter(main)
+        .filter_map(|m| {
+            let url = crate::text::resolve_url(&m[1], "https://agerpres.ro/")?;
+            let parsed = url::Url::parse(&url).ok()?;
+            let is_own = parsed.host_str().is_some_and(|h| h == "agerpres.ro" || h.ends_with(".agerpres.ro")) && parsed.path().starts_with(&format!("/{section}/"));
+            let day = url_day(&url).filter(|_| is_own)?;
+            if !seen.insert(canonical(&url)) {
+                return None;
+            }
+            let anchor = plain_text(&m[2]);
+            let title = if anchor.chars().count() >= 15 && !normalize(&anchor).starts_with("citeste") { anchor } else { title_from_slug(&url) };
+            let mut a = day_article(&url, title, None, day.noon(), Source::Agerpres);
+            a.precision = Some(Precision::Day);
+            Some(a)
+        })
+        .collect()
 }
 
 /// Sitemaps also list sections, tags and static pages; keep article-looking URLs only.

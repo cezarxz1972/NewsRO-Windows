@@ -24,6 +24,23 @@ fn crawl_delay_ms(site: &str) -> Option<i64> {
     (site == "agerpres.ro").then_some(1_000)
 }
 
+/// What a long reading asks a site for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Lane {
+    Listings,
+    Stories,
+}
+
+/// After a first handful, which a search needs at once, pages of a long reading follow one per
+/// second. Asked for hundreds at once, sites answer with a check meant for a person (seen on
+/// stirileprotv.ro in Dec 2026 after some 60 pages in half a minute, and again after two deep
+/// searches in a row, so its pages are twice as far apart).
+const PACED_BURST: i64 = 12;
+
+fn paced_interval_ms(site: &str) -> i64 {
+    if site == "stirileprotv.ro" { 2_000 } else { 1_000 }
+}
+
 /// "foto.agerpres.ro" → "agerpres.ro": a site's subdomains share one block.
 fn site(url: &str) -> String {
     let host = url::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_lowercase)).unwrap_or_default();
@@ -48,6 +65,8 @@ struct Block {
 struct State {
     blocks: HashMap<String, Block>,
     next_slot: HashMap<String, i64>,
+    /// Per site: when the allowance of a long reading is full again.
+    full_at: HashMap<(String, Lane), i64>,
 }
 
 #[derive(Default)]
@@ -121,6 +140,23 @@ impl SiteGate {
         state.next_slot.insert(key, start + delay);
         Duration::from_millis((start - now) as u64)
     }
+
+    /// Takes the next free moment for a page of an archive being read through; returns how long to
+    /// wait for it. Articles the person opens do not go through here and never wait.
+    /// Listings and the pages of single results count apart, so neither holds the other up.
+    pub fn reserve_paced(&self, url: &str, lane: Lane, now: i64) -> Duration {
+        self.reserve_burst(url, lane, PACED_BURST, now)
+    }
+
+    fn reserve_burst(&self, url: &str, lane: Lane, burst: i64, now: i64) -> Duration {
+        let site = site(url);
+        let interval = paced_interval_ms(&site);
+        let key = (site, lane);
+        let mut state = self.state();
+        let full = now.max(state.full_at.get(&key).copied().unwrap_or(now)) + interval;
+        state.full_at.insert(key, full);
+        Duration::from_millis((full - now - burst * interval).max(0) as u64)
+    }
 }
 
 #[cfg(test)]
@@ -175,5 +211,17 @@ mod tests {
         assert_eq!(waits, [0, 1_000, 2_000, 0]);
         assert!(gate.reserve_slot(OTHER, T).is_zero() && gate.reserve_slot(OTHER, T).is_zero());
         assert!(asks_for_crawl_delay(PHOTO) && !asks_for_crawl_delay(OTHER));
+    }
+
+    #[test]
+    fn a_long_reading_is_spaced_out_after_the_first_pages_protvs_twice_as_far() {
+        let gate = SiteGate::default();
+        let page = "https://stirileprotv.ro/autor/sabrina-saghin/";
+        let waits = |url: &str| -> Vec<u128> { (0..5).map(|_| gate.reserve_burst(url, Lane::Listings, 3, T).as_millis()).collect() };
+        assert_eq!(waits(page), [0, 0, 0, 2_000, 4_000]);
+        assert_eq!(waits(OTHER), [0, 0, 0, 1_000, 2_000]);
+        assert!(gate.reserve_burst(page, Lane::Stories, 3, T).is_zero());
+        // The allowance fills up again.
+        assert!(gate.reserve_burst(page, Lane::Listings, 3, T + 60_000).is_zero());
     }
 }
