@@ -181,15 +181,6 @@ function openTimeline(article) {
   loadTimeline({ article });
 }
 
-/** "Listă | Cronologie" above the search results. */
-const searchLayout = () => `<div class="pills"><button class="pill ${search.timeline ? '' : 'active'}" data-layout="list">Listă</button>
-  <button class="pill ${search.timeline ? 'active' : ''}" data-layout="timeline">Cronologie</button><span id="search-dossier"></span></div>`;
-
-function showSearchTimeline() {
-  if (line.query === search.query && line.data) drawTimeline();
-  else { line.query = search.query; loadTimeline({ query: search.query }); }
-}
-
 // ---------- „Dosar: [Nume]" ----------
 
 const QUOTES_SHOWN = 5;
@@ -242,7 +233,6 @@ function bindEditorial() {
     } else if (d.compare) openComparison(d.compare);
     else if (d.dossier) openDossier(d.dossier);
     else if (d.order) { line.oldest = d.order === 'old'; drawTimeline(); }
-    else if (d.layout) { search.timeline = d.layout === 'timeline'; render(); }
     else if (d.quote) copyText(state.reader?.quotes?.quotes[d.quote].citation ?? '', 'Citatul a fost copiat');
     else switch (t.id) {
       case 'topic-clear': editorial.topic = null; render(); break;

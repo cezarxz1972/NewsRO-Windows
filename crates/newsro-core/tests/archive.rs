@@ -217,6 +217,7 @@ fn an_author_page_whose_menu_never_closes_shows_its_stories() {
     assert_eq!(found.len(), 8);
     assert!(found.iter().all(Article::has_verified_date));
     assert_eq!(found[0].published_at, at("2026-12-17T15:20:48+02:00"));
+    assert_eq!(found[0].title, "Taximetriștii nu vor mai avea voie să poarte trening. Primăria Capitalei pregătește reguli noi pentru șoferi", "no photo credit, no date");
     assert!(!found.iter().any(|a| a.title.contains("VEZI")), "the strip above every page is not the journalist's");
     assert_eq!(found.iter().filter(|a| a.has_video == Some(true)).count(), 2);
     assert_eq!(found.iter().filter(|a| a.has_video == Some(false)).count(), 6);

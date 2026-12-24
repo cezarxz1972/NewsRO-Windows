@@ -8,10 +8,12 @@ use newsro_core::entities::NamedEntity;
 use newsro_core::model::Article;
 use newsro_core::quality::Comparison;
 use newsro_core::quotes::{self, Quote};
+use newsro_core::store::Filter;
 use newsro_core::timeline::Timeline;
 use serde::Serialize;
 use tauri::State;
 
+use crate::research::QueryArg;
 use crate::AppState;
 
 type CmdResult<T> = Result<T, String>;
@@ -62,11 +64,15 @@ pub fn article_quotes(state: State<'_, AppState>, article: Article) -> QuotesVie
 
 /// "Evoluția subiectului" of an article, or the "Cronologie" of a typed search.
 #[tauri::command(async)]
-pub fn get_timeline(state: State<'_, AppState>, article: Option<Article>, query: Option<String>) -> CmdResult<Timeline> {
+pub fn get_timeline(state: State<'_, AppState>, article: Option<Article>, query: Option<QueryArg>) -> CmdResult<Timeline> {
     let store = state.engine.store();
     match article {
         Some(a) => store.topic_timeline(&a),
-        None => store.search_timeline(&query.unwrap_or_default()),
+        None => {
+            let query = query.unwrap_or_default().read();
+            let filter = Filter { mode: query.mode, sources: &query.sources, period: query.period, video_only: query.video_only };
+            store.search_timeline(&query.text, &filter)
+        }
     }
     .map_err(|e| e.to_string())
 }

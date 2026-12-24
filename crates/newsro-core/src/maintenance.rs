@@ -15,6 +15,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::service::{SITEMAP_FOLDER, THUMBNAIL_FOLDER};
 use crate::store::{IndexStats, Store};
 
 pub const KEY_INTERVAL: &str = "cleanupInterval";
@@ -232,6 +233,8 @@ pub struct StorageUsage {
     pub index: IndexStats,
     pub image_bytes: u64,
     pub web_bytes: u64,
+    /// Archive listings kept so that a repeated search asks the outlets less.
+    pub archive_bytes: u64,
     pub total_bytes: u64,
     pub last_cleanup: Option<i64>,
     pub limit_mb: u64,
@@ -254,14 +257,18 @@ pub struct CacheMaintenanceService {
     store: Arc<Store>,
     images: Option<PathBuf>,
     web: Vec<PathBuf>,
+    /// The app's cache folder; the thumbnails and the archive listings live inside it.
     cache_root: Option<PathBuf>,
-    keep_in_cache_root: Vec<&'static str>,
     running: AtomicBool,
 }
 
 impl CacheMaintenanceService {
     pub fn new(store: Arc<Store>, images: Option<PathBuf>, web: Vec<PathBuf>, cache_root: Option<PathBuf>) -> CacheMaintenanceService {
-        CacheMaintenanceService { store, images, web, cache_root, keep_in_cache_root: vec!["thumbs"], running: AtomicBool::new(false) }
+        CacheMaintenanceService { store, images, web, cache_root, running: AtomicBool::new(false) }
+    }
+
+    fn sitemaps(&self) -> Option<PathBuf> {
+        self.cache_root.as_ref().map(|root| root.join(SITEMAP_FOLDER))
     }
 
     pub fn interval(&self) -> AutoClearInterval {
@@ -276,11 +283,13 @@ impl CacheMaintenanceService {
         let index = self.store.index_stats();
         let image_bytes = self.images.as_deref().map(dir_bytes).unwrap_or(0);
         let web_bytes = self.web.iter().map(|d| dir_bytes(d)).sum();
+        let archive_bytes = self.sitemaps().as_deref().map(dir_bytes).unwrap_or(0);
         StorageUsage {
             database_bytes: index.file_bytes,
             image_bytes,
             web_bytes,
-            total_bytes: index.file_bytes + image_bytes + web_bytes,
+            archive_bytes,
+            total_bytes: index.file_bytes + image_bytes + web_bytes + archive_bytes,
             last_cleanup: self.store.meta_i64(KEY_LAST_RUN),
             limit_mb: self.limit().mb(),
             interval: self.interval(),
@@ -310,11 +319,18 @@ impl CacheMaintenanceService {
         }
         let budget = self.limit().budget();
         let mut report = MaintenanceReport { ran_at: now, bytes_before: self.usage().total_bytes, ..Default::default() };
+        let sitemaps = self.sitemaps();
+        if let Some(folder) = sitemaps.as_deref().filter(|_| clear_everything) {
+            clear_dir(folder);
+        }
         if let Some(images) = &self.images {
+            // Archive listings (bounded by their own cache) take their room from the pictures.
+            let room = budget.total_bytes - budget.database_bytes;
+            let image_budget = budget.image_bytes.min(room.saturating_sub(sitemaps.as_deref().map(dir_bytes).unwrap_or(0)));
             if clear_everything {
                 clear_dir(images);
             } else {
-                report.images_removed = evict_dir(images, budget.image_bytes, Some(IMAGE_TTL_MS), now);
+                report.images_removed = evict_dir(images, image_budget, Some(IMAGE_TTL_MS), now);
             }
         }
         // Transient WebView2 caches are worth nothing between sessions, but never under a playing video.
@@ -332,7 +348,7 @@ impl CacheMaintenanceService {
         // Last write of the pass, so the WAL is folded back and truncated to zero.
         self.store.compact();
         if let Some(root) = &self.cache_root {
-            report.stale_files_removed = remove_stale(root, &self.keep_in_cache_root, Duration::from_secs(24 * 3600).as_millis() as i64, now);
+            report.stale_files_removed = remove_stale(root, &[THUMBNAIL_FOLDER, SITEMAP_FOLDER], Duration::from_secs(24 * 3600).as_millis() as i64, now);
         }
         report.bytes_after = self.usage().total_bytes;
         self.running.store(false, Ordering::SeqCst);
@@ -405,6 +421,8 @@ mod tests {
         let (thumbs, web) = (root.join("thumbs"), root.join("web"));
         fs::create_dir_all(&thumbs).unwrap();
         fs::create_dir_all(&web).unwrap();
+        let sitemaps = root.join("sitemaps");
+        fs::create_dir_all(&sitemaps).unwrap();
         let now = 100 * DAY;
         let write = |dir: &Path, name: &str, bytes: usize, age_days: i64| {
             let path = dir.join(name);
@@ -415,6 +433,7 @@ mod tests {
         write(&thumbs, "old.jpg", 1000, 5);
         write(&thumbs, "fresh.jpg", 1000, 1);
         write(&web, "cache.bin", 5000, 0);
+        write(&sitemaps, "2019.xml", 300, 40);
         write(&root, "stale.tmp", 10, 3);
         write(&root, "recent.tmp", 10, 0);
 
@@ -426,7 +445,7 @@ mod tests {
         store.set_setting(KEY_LIMIT, "40").unwrap();
         let service = CacheMaintenanceService::new(store.clone(), Some(thumbs.clone()), vec![web.clone()], Some(root.clone()));
         let before = service.usage();
-        assert!(before.image_bytes == 2000 && before.web_bytes == 5000 && before.index.articles == 4000);
+        assert!(before.image_bytes == 2000 && before.web_bytes == 5000 && before.archive_bytes == 300 && before.index.articles == 4000);
 
         // A video is playing: the web cache must stay.
         let report = service.run_if_due(Trigger::Launch, false, true, now).expect("never ran, so due");
@@ -434,13 +453,14 @@ mod tests {
         assert!(thumbs.join("fresh.jpg").exists() && !thumbs.join("old.jpg").exists());
         assert!(web.join("cache.bin").exists(), "web cache kept while a video is active");
         assert!(!root.join("stale.tmp").exists() && root.join("recent.tmp").exists() && thumbs.exists());
+        assert!(sitemaps.join("2019.xml").exists(), "archive listings stay between cleanups");
         assert_eq!(store.meta_i64(KEY_LAST_RUN), Some(now));
         assert!(service.run_if_due(Trigger::Launch, false, false, now + DAY).is_none(), "not due again for 3 days");
 
         // Manual "Curăță cache-ul acum" empties images and web cache.
         let manual = service.run(true, false, now + DAY);
         assert!(manual.bytes_after <= manual.bytes_before);
-        assert_eq!(dir_bytes(&thumbs) + dir_bytes(&web), 0);
+        assert_eq!(dir_bytes(&thumbs) + dir_bytes(&web) + dir_bytes(&sitemaps), 0);
         // Protected data survives.
         assert!(store.get(&list[0].id).unwrap().is_some() && store.contains(Shelf::Saved, &list[0].id).unwrap());
         assert_eq!(store.setting("custom").unwrap().as_deref(), Some("kept"));

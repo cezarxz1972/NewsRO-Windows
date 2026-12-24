@@ -34,7 +34,7 @@ use crate::reader::{ArchiveReader, Fetch, Paced, State, Step};
 use crate::quality::{self, Comparison, Density};
 use crate::ranking::{rank, RankingConfig};
 use crate::rss::parse_rss;
-use crate::search::{self, latest_endpoint, merge_results, merge_wire, Format, MatchMode, Sort};
+use crate::search::{self, latest_endpoint, merge_results, merge_wire, Format, MatchMode};
 use crate::store::{Shelf, Store};
 use crate::text::{canonical, slug, truncate};
 use crate::trends::{self, BreakingSpike, TrendingTopic};
@@ -550,12 +550,6 @@ impl Engine {
     }
 
     // ---------- Search ----------
-
-    /// The local FTS5 archive (`LIMIT`/`OFFSET` paged in SQLite, never loaded whole into RAM).
-    pub fn search_local(&self, query: &str, mode: MatchMode, sources: &[Source], sort: Sort, offset: usize) -> Vec<Article> {
-        let found = self.store.search(query, mode, sources, 60, offset).unwrap_or_default();
-        search::sort_results(found, query, sort)
-    }
 
     /// One more page of an outlet's archive for this search.
     pub async fn archive_step(&self, source: Source, query: &Query, cursor: &Cursor, deep: bool, signed: &[String]) -> Step {

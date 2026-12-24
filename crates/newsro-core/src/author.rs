@@ -65,6 +65,10 @@ pub fn normalize_author(raw: &str) -> Option<String> {
     if name.split(' ').count() > 8 {
         return None;
     }
+    // "Data publicării: 01.09.2020 16:52" where older pages have no byline.
+    if name.chars().filter(char::is_ascii_digit).count() >= 6 || lower.starts_with("data public") || lower.starts_with("data actualiz") {
+        return None;
+    }
     if name.chars().all(|c| c.is_ascii_digit() || c.is_ascii_punctuation() || c.is_whitespace()) {
         return None;
     }
@@ -106,6 +110,13 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_printed_date_is_nobodys_name() {
+        assert_eq!(normalize_author("Data publicării: 01.09.2020 16:52"), None);
+        assert_eq!(normalize_author("Data publicării"), None);
+        assert_eq!(normalize_author("Redacția Digi24").as_deref(), Some("Redacția Digi24"));
+    }
 
     #[test]
     fn strips_prefixes_dates_and_separators() {

@@ -391,18 +391,24 @@ pub fn homepage_images(html: &str, source: Source, spans: &[Span]) -> HashMap<St
 
 static ANCHOR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?s)<a\b[^>]*href="([^"]+)"[^>]*>(.*?)</a>"#).unwrap());
 
-/// Longest anchor text per absolute URL, with its byte position.
+static LINK_HEADING: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)<h[1-4]\b[^>]*>(.*?)</h[1-4]>").unwrap());
+
+/// Longest anchor text per absolute URL, with its byte position. When a link wraps the whole card
+/// (Știrile ProTV archive pages), only the headline in it counts, not the photo credit or the date.
 pub fn anchor_titles(html: &str, source: Source) -> HashMap<String, (String, usize)> {
-    let mut out: HashMap<String, (String, usize)> = HashMap::new();
+    let mut best: HashMap<String, ((bool, usize), String, usize)> = HashMap::new();
     for m in ANCHOR.captures_iter(html) {
         let Some(url) = resolve_url(&m[1], source.home()) else { continue };
-        let text = plain_text(&m[2]);
-        if text.is_empty() || text.chars().count() <= out.get(&url).map(|t| t.0.chars().count()).unwrap_or(0) {
+        let headline = LINK_HEADING.captures(&m[2]).map(|h| plain_text(&h[1])).filter(|t| t.chars().count() >= 15);
+        let is_headline = headline.is_some();
+        let text = headline.unwrap_or_else(|| plain_text(&m[2]));
+        let rank = (is_headline, text.chars().count());
+        if text.is_empty() || best.get(&url).is_some_and(|b| rank <= b.0) {
             continue;
         }
-        out.insert(url, (text, m.get(0).unwrap().start()));
+        best.insert(url, (rank, text, m.get(0).unwrap().start()));
     }
-    out
+    best.into_iter().map(|(url, (_, text, at))| (url, (text, at))).collect()
 }
 
 static PARA: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)<p\b[^>]*>(.*?)</p>").unwrap());

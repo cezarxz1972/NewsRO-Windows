@@ -128,6 +128,6 @@ mod tests {
         assert_eq!(days, [("2026-12-20", 1, 1), ("2026-12-19", 2, 1), ("2026-12-18", 1, 1)]);
         assert_eq!(timeline.days[1].clusters[0][0].source, Source::Hotnews);
         assert_eq!(timeline.days[0].title, "Duminică, 20 decembrie 2026");
-        assert_eq!(store.search_timeline("meci cluj").unwrap().count, 1);
+        assert_eq!(store.search_timeline("meci cluj", &Default::default()).unwrap().count, 1);
     }
 }
