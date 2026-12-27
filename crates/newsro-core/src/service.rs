@@ -116,6 +116,9 @@ pub const SITEMAP_FOLDER: &str = "sitemaps";
 
 type SitemapCache = Vec<(String, Instant, Arc<Vec<SitemapEntry>>)>;
 
+/// Sitemap files by their number.
+type NumberedFiles = Vec<(u32, String)>;
+
 pub struct Engine {
     http: Http,
     /// The outlets' archives, listing by listing and sitemap by sitemap.
@@ -143,7 +146,7 @@ pub struct Engine {
     priority_active: AtomicUsize,
     paused: AtomicBool,
     sitemaps: tokio::sync::Mutex<SitemapCache>,
-    observator_files: tokio::sync::Mutex<Option<(Instant, Vec<(u32, String)>)>>,
+    observator_files: tokio::sync::Mutex<Option<(Instant, NumberedFiles)>>,
     observator_starts: Mutex<HashMap<String, i64>>,
     /// The last opened articles, the current one last.
     articles: Mutex<Vec<(String, Instant, Arc<ExtractedArticle>)>>,

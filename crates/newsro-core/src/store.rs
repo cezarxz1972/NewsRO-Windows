@@ -596,6 +596,7 @@ impl Store {
             outlet_updated_at: row.get(15)?,
             has_video: row.get(16)?,
             video_duration: row.get(17)?,
+            tagged_person: None,
         })
     }
 
@@ -740,6 +741,19 @@ impl Store {
     /// Some(Some(name)) known, Some(None) checked without result (negative cache), None never checked.
     pub fn author(&self, id: &str) -> Result<Option<Option<String>>> {
         Ok(self.conn().query_row("SELECT author FROM enriched_authors WHERE id = ?1", params![id], |r| r.get(0)).optional()?)
+    }
+
+    /// Which of these pages were read before, and the byline found on each.
+    pub fn known_authors(&self, ids: &[String]) -> Result<Vec<(String, Option<String>)>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare_cached("SELECT author FROM enriched_authors WHERE id = ?1 AND checked_at > 0")?;
+        let mut out = Vec::new();
+        for id in ids {
+            if let Some(author) = stmt.query_row(params![id], |r| r.get(0)).optional()? {
+                out.push((id.clone(), author));
+            }
+        }
+        Ok(out)
     }
 
     pub fn set_author(&self, id: &str, author: Option<&str>, now: i64) -> Result<()> {
@@ -1185,7 +1199,7 @@ mod tests {
             precision: None,
             previous_title: None,
             previous_summary: None,
-            content_updated_at: None, outlet_updated_at: None, has_video: None, video_duration: None,
+            content_updated_at: None, outlet_updated_at: None, has_video: None, video_duration: None, tagged_person: None,
         }
     }
 
@@ -1434,7 +1448,7 @@ mod tests {
         {
             let store = Store::open(&path).unwrap();
             let saved = article("a", "Un articol salvat", 5);
-            up(&store, &[saved.clone()]);
+            up(&store, std::slice::from_ref(&saved));
             store.add(Shelf::Saved, &saved, 7).unwrap();
             store.set_setting("theme", "dark").unwrap();
             store.compact();
@@ -1461,7 +1475,7 @@ mod tests {
         {
             let store = Store::open(&old).unwrap();
             let saved = article("a", "Un articol salvat", 5);
-            up(&store, &[saved.clone()]);
+            up(&store, std::slice::from_ref(&saved));
             store.add(Shelf::Saved, &saved, 7).unwrap();
             store.set_setting("theme", "dark").unwrap();
             store.conn().execute("INSERT INTO read_marks (id, read_at) VALUES ('x', 3)", []).unwrap();

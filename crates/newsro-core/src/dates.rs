@@ -528,6 +528,25 @@ mod tests {
     }
 
     #[test]
+    fn dates_as_old_pages_printed_them() {
+        let at = |d, h, mi| bucharest_time(2015, 11, d, h, mi, 0).unwrap();
+        for (text, expected) in [
+            ("03-11-2015 | 19:15", (at(3, 19, 15), Precision::Minute)),
+            ("Data publicării: 03 noiembrie 2015, ora 19:20", (at(3, 19, 20), Precision::Minute)),
+            ("Marţi, 3 Noiembrie 2015 | 19:20", (at(3, 19, 20), Precision::Minute)),
+            ("03.11.2015", (at(3, 12, 0), Precision::Day)),
+            ("3 nov. 2015", (at(3, 12, 0), Precision::Day)),
+            ("03/11/2015 - 08:05", (at(3, 8, 5), Precision::Minute)),
+        ] {
+            assert_eq!(parse_romanian_date(text), Some(expected), "{text}");
+        }
+        assert_eq!(parse_romanian_date("14 Mai 2012").map(|d| CalendarDay::containing(d.0)), CalendarDay::new(2012, 5, 14));
+        for text in ["31.02.2015", "acum 3 ore", "Actualizat", "2015"] {
+            assert_eq!(parse_romanian_date(text), None, "{text}");
+        }
+    }
+
+    #[test]
     fn feed_and_romanian_date_formats() {
         // Digi24 RFC 822 with +0200.
         assert_eq!(parse_feed_date("Sat, 12 Dec 2026 22:59:22 +0200"), Some(1_797_109_162_000));

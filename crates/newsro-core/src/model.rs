@@ -248,6 +248,11 @@ pub struct Article {
     /// Seconds, when the page states them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video_duration: Option<u32>,
+    /// The person whose topic page on the outlet's site lists this story. Not a byline: before
+    /// November 2020 Știrile ProTV signed everything "Redacția" and filed a reporter's stories
+    /// there. Known only while a search is open, never stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tagged_person: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub precision: Option<Precision>,
     /// Headline before the outlet edited it on the same URL ("ACTUALIZAT").
@@ -296,6 +301,7 @@ impl Article {
         self.video |= other.video;
         self.has_video = self.has_video.max(other.has_video);
         self.video_duration = self.video_duration.or(other.video_duration);
+        self.tagged_person = self.tagged_person.take().or_else(|| other.tagged_person.clone());
         self.previous_title = self.previous_title.take().or_else(|| other.previous_title.clone());
         self.previous_summary = self.previous_summary.take().or_else(|| other.previous_summary.clone());
         self.content_updated_at = self.content_updated_at.or(other.content_updated_at);
@@ -466,7 +472,7 @@ pub(crate) fn sample(title: &str, source: Source, published_at: i64) -> Article 
         previous_title: None,
         previous_summary: None,
         content_updated_at: None,
-        outlet_updated_at: None, has_video: None, video_duration: None,
+        outlet_updated_at: None, has_video: None, video_duration: None, tagged_person: None,
     }
 }
 

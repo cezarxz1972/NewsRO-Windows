@@ -1,6 +1,6 @@
 //! Thumbnail pipeline: never hand WebView2 a multi-megabyte original. Images are decoded with
 //! strict limits, downsampled in Rust to at most 640 px, re-encoded as JPEG and kept in a bounded
-//! in-memory LRU (15 MB) plus a bounded on-disk LRU (50 MB).
+//! in-memory LRU (15 MB) plus a bounded on-disk LRU (25 MB).
 
 use std::collections::{HashMap, VecDeque};
 use std::fs;

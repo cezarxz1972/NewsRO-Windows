@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::dates::{fold_keep_separators, month_token, parse_date_query, CalendarDay};
 
-/// The first year any outlet's public archive reaches (Digi24, Observator and Știrile ProTV topics
-/// go back to 2014, Știrile ProTV sitemaps to 2017).
+/// The first year any outlet's public archive reaches (Știrile ProTV's sections and clips; Digi24
+/// goes back to 2012, Observator's topics to 2014).
 pub const EARLIEST_YEAR: i32 = 2008;
 /// The years offered next to "Oricând".
 pub const RECENT_YEARS: i32 = 5;
@@ -43,6 +43,11 @@ impl Period {
             Period::Year { year } => CalendarDay::new(year, 12, 31),
             Period::Range { from, to } => Some(from.max(to)),
         }
+    }
+
+    /// A day, a week or a month: short enough to read every story of it.
+    pub fn is_about_a_month(self) -> bool {
+        self.start().zip(self.end()).is_some_and(|(start, end)| end - start <= 32 * 24 * 3_600_000)
     }
 
     /// Midnight that opens the period (None = no lower bound).

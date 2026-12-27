@@ -232,6 +232,7 @@ impl ArchiveReader {
                 Err(reason) => return failed(cursor, reason),
                 Ok(reading) => {
                     cursor.positions[index].found += reading.articles.len();
+                    cursor.positions[index].reads += 1;
                     // An address that does not exist is no result of its own: the next one is tried.
                     if reading.was_missing {
                         continue;
@@ -259,11 +260,11 @@ impl ArchiveReader {
 
     async fn read_listing(&self, listing: &Listing, route: &ArchiveRoute, source: Source, period: Period, position: &mut Position, now: i64) -> Result<Reading, String> {
         // Where the period starts, when the first pages are all newer.
-        if let Some(end) = period.end().filter(|_| !position.is_seeked && period.is_past(now)) {
+        if let Some(end) = route.before.or(period.end().filter(|_| period.is_past(now))).filter(|_| !position.is_seeked) {
             let fixed = position.endpoint;
             if !(listing.endpoints)(1).get(fixed.unwrap_or(0)).is_some_and(|e| e.is_date_filtered) {
                 let days = CalendarDay::containing(end).days_until(CalendarDay::containing(now));
-                let estimate = listing.pages_per_day.map(|pace| 1 + (days as f64 * pace) as u32);
+                let estimate = listing.estimate.as_ref().map(|page_of| page_of(end, now)).or(listing.pages_per_day.map(|pace| 1 + (days as f64 * pace) as u32));
                 let found = seek(end, estimate, |page| async move {
                     match self.load(page, listing, route, source, fixed, now).await {
                         Outcome::Missing => Probe::BeyondEnd,
@@ -284,23 +285,40 @@ impl ArchiveReader {
                 }
             }
         }
-        let page = position.page;
-        match self.load(page, listing, route, source, position.endpoint, now).await {
-            Outcome::Failed(reason) => Err(reason),
-            Outcome::Missing => {
-                position.is_done = true;
-                Ok(Reading { was_missing: page == 1, ..Default::default() })
+        let first = position.page;
+        let mut articles = Vec::new();
+        for _ in 0..listing.pages_per_step {
+            if position.is_done {
+                break;
             }
-            Outcome::Page(loaded) => {
-                position.endpoint = Some(loaded.endpoint);
-                position.page = page + 1;
-                // Everything from here on is older than the period.
-                let is_past_period = period.start().zip(loaded.oldest()).is_some_and(|(start, newest_left)| newest_left < start);
-                position.is_done = !loaded.has_more || is_past_period;
-                let articles = loaded.articles.into_iter().filter(|a| in_period(a, period)).collect();
-                Ok(Reading { articles, note: Some(format!("pagina {page}")), was_missing: false })
+            let page = position.page;
+            match self.load(page, listing, route, source, position.endpoint, now).await {
+                // What the earlier pages of this step gave is kept; this one is asked for again.
+                Outcome::Failed(reason) => {
+                    if page == first {
+                        return Err(reason);
+                    }
+                    break;
+                }
+                Outcome::Missing => {
+                    position.is_done = true;
+                    if page == 1 {
+                        return Ok(Reading { was_missing: true, ..Default::default() });
+                    }
+                }
+                Outcome::Page(loaded) => {
+                    position.endpoint = Some(loaded.endpoint);
+                    position.page = page + 1;
+                    // Everything from here on is older than the period.
+                    let is_past_period = period.start().zip(loaded.oldest()).is_some_and(|(start, newest_left)| newest_left < start);
+                    position.is_done = !loaded.has_more || is_past_period;
+                    articles.extend(loaded.articles.into_iter().filter(|a| in_period(a, period)));
+                }
             }
         }
+        let last = position.page.saturating_sub(1).max(first);
+        let pages = if last > first { format!("{first}–{last}") } else { last.to_string() };
+        Ok(Reading { articles, note: Some(format!("{} {pages}", route.label)), was_missing: false })
     }
 
     /// One page of a listing: the first of its addresses that answers.
@@ -399,34 +417,43 @@ impl ArchiveReader {
     #[allow(clippy::too_many_arguments)]
     async fn read_sitemaps(&self, volumes: &[Volume], per_page: usize, route: &ArchiveRoute, source: Source, period: Period, position: &mut Position, now: i64) -> Result<Reading, String> {
         let from = (position.page as usize - 1) * per_page;
-        let batch = &volumes[from.min(volumes.len())..(from + per_page).min(volumes.len())];
-        let (Some(newest), Some(oldest)) = (batch.first(), batch.last()) else {
+        let is_second_pass = from >= volumes.len();
+        let batch: Vec<usize> = if is_second_pass { position.missed.iter().copied().take(per_page).collect() } else { (from..(from + per_page).min(volumes.len())).collect() };
+        let (Some(newest), Some(oldest)) = (batch.first().map(|i| volumes[*i].last), batch.last().map(|i| volumes[*i].first)) else {
             position.is_done = true;
             return Ok(Reading { was_missing: true, ..Default::default() });
         };
-        let jobs: Vec<(Volume, String)> = batch.iter().flat_map(|v| v.urls.iter().map(|u| (v.clone(), u.clone()))).collect();
-        let results: Vec<Result<Vec<Article>, Refusal>> = futures::stream::iter(jobs.into_iter().map(|(volume, url)| {
+        let jobs: Vec<(usize, Volume, String)> = batch.iter().flat_map(|&i| volumes[i].urls.iter().map(move |u| (i, volumes[i].clone(), u.clone()))).collect();
+        let results: Vec<(usize, Result<Vec<Article>, Refusal>)> = futures::stream::iter(jobs.into_iter().map(|(index, volume, url)| {
             let words = route.words.clone();
             async move {
-                let mut entries = self.sitemap(&url, volume.closed_since(now), now).await?;
-                tokio::task::spawn_blocking(move || {
-                    entries.retain(|e| Volume::matches(e, &words));
-                    volume.articles(&entries, source)
-                })
-                .await
-                .map_err(|_| Refusal::NoAnswer)
+                let found = async {
+                    let mut entries = self.sitemap(&url, volume.closed_since(now), now).await?;
+                    tokio::task::spawn_blocking(move || {
+                        entries.retain(|e| Volume::matches(e, &words));
+                        volume.articles(&entries, source)
+                    })
+                    .await
+                    .map_err(|_| Refusal::NoAnswer)
+                };
+                (index, found.await)
             }
         }))
         .buffered(4)
         .collect()
         .await;
-        if results.iter().all(Result::is_err) {
-            return Err(reason(results.into_iter().find_map(Result::err).unwrap_or(Refusal::NoAnswer)));
+        let failed: Vec<usize> = batch.iter().copied().filter(|i| results.iter().any(|(r, answer)| r == i && answer.is_err())).collect();
+        if results.iter().all(|(_, answer)| answer.is_err()) {
+            return Err(reason(results.into_iter().find_map(|(_, answer)| answer.err()).unwrap_or(Refusal::NoAnswer)));
         }
-        position.page += 1;
-        position.is_done = from + per_page >= volumes.len();
-        let articles = results.into_iter().flatten().flatten().filter(|a| in_period(a, period)).collect();
-        Ok(Reading { articles, note: Some(format!("arhiva {}", span(oldest.first, newest.last))), was_missing: false })
+        // A file that did not answer is a hole in the results: it is read again at the end, and
+        // the outlet is not "read to the end" before that.
+        position.missed.retain(|i| !batch.contains(i));
+        position.missed.extend(failed);
+        position.page += u32::from(!is_second_pass);
+        position.is_done = (position.page as usize - 1) * per_page >= volumes.len() && position.missed.is_empty();
+        let articles = results.into_iter().filter_map(|(_, answer)| answer.ok()).flatten().filter(|a| in_period(a, period)).collect();
+        Ok(Reading { articles, note: Some(format!("arhiva {}", span(oldest, newest))), was_missing: false })
     }
 
     /// Observator's files hold 10,000 stories each in the order of their ids. What each covers is
@@ -472,7 +499,8 @@ impl ArchiveReader {
             *read = Instant::now();
             return Ok(plan.clone());
         }
-        let lookups = if query.mode == MatchMode::Author { self.look_up(source, query.text.trim(), signed, now).await? } else { Lookups::default() };
+        let is_author = query.mode == MatchMode::Author;
+        let lookups = if is_author || source == Source::Protv { self.look_up(source, query.text.trim(), is_author, signed, now).await? } else { Lookups::default() };
         let plan = Arc::new(plan::plan(source, query, &lookups, now));
         let mut plans = lock(&self.plans);
         plans.retain(|(k, ..)| *k != key);
@@ -483,7 +511,7 @@ impl ArchiveReader {
         Ok(plan)
     }
 
-    async fn look_up(&self, source: Source, name: &str, signed: &[String], now: i64) -> Result<Lookups, Refusal> {
+    async fn look_up(&self, source: Source, name: &str, is_author: bool, signed: &[String], now: i64) -> Result<Lookups, Refusal> {
         let mut lookups = Lookups::default();
         let e = encode(name);
         match source {
@@ -491,8 +519,24 @@ impl ArchiveReader {
                 let json = self.fetch.page(&format!("https://hotnews.ro/wp-json/wp/v2/posts?search={e}&per_page=30&_fields=id,autori,parsely")).await?;
                 lookups.hotnews_author = hotnews_term(&json, name);
             }
-            // Finds people by surname alone; full names work without it, so a failure is no obstacle.
             Source::Protv => {
+                // The topic list changes little: read once a month. Without it the words typed are
+                // tried as they are.
+                if let Ok(list) = self.sitemap(protv::TOPIC_LIST, Some(protv::first_sitemap_day().start()), now).await {
+                    let words = terms(name);
+                    let mut topics = protv::topics(&protv::topic_slugs(&list), &words);
+                    // Not every topic is on the list.
+                    let typed = words.join("-");
+                    if !topics.whole.contains(&typed) {
+                        topics.whole.insert(0, typed);
+                    }
+                    lookups.topics = Some(topics);
+                }
+                if !is_author {
+                    return Ok(lookups);
+                }
+                // Finds people by surname alone; full names work without it, so a failure is no
+                // obstacle.
                 let entries = self.sitemap(protv::AUTHOR_LIST, None, now).await.unwrap_or_default();
                 lookups.known_slugs = resolver::known_slugs(&protv::author_slugs(&entries), name);
             }
@@ -584,6 +628,7 @@ fn parse(data: &[u8], page: u32, listing: &Listing, endpoint: &Endpoint, route: 
             }
             match listing.agerpres_section {
                 Some(section) => archive::agerpres_listing(&text, section),
+                None if listing.is_video_archive => protv::video_archive_articles(&text, now),
                 None => {
                     let own: Vec<Article> = search_listing_items(&text, source).iter().map(|i| article_from_listing(i, source, now)).collect();
                     if own.is_empty() {
@@ -613,6 +658,9 @@ fn parse(data: &[u8], page: u32, listing: &Listing, endpoint: &Endpoint, route: 
     }
     if let Some(name) = credited {
         resolver::attribute(&mut articles, &name);
+    }
+    if route.tagged_person.is_some() {
+        articles.iter_mut().for_each(|a| a.tagged_person.clone_from(&route.tagged_person));
     }
     let full_page = if endpoint.format == Format::Rss { 8 } else { listing.full_page };
     Some(Loaded { articles, has_more: has_more.unwrap_or(on_page >= full_page), last_page, endpoint: 0, dates })

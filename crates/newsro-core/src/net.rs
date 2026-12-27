@@ -53,8 +53,11 @@ impl NetError {
 /// Only for sites that really say when a page changed; packed, and few.
 #[derive(Default)]
 struct Copies {
-    list: Mutex<VecDeque<(String, Validators, Arc<Vec<u8>>)>>,
+    list: Mutex<VecDeque<PackedCopy>>,
 }
+
+/// Address, what the site said about its version, and the packed text.
+type PackedCopy = (String, Validators, Arc<Vec<u8>>);
 
 impl Copies {
     const MOST: usize = 24;

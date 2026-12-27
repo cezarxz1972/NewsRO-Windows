@@ -537,8 +537,16 @@ pub fn extract_page_meta(html: &str, url: &str) -> PageMeta {
         .filter(|d| d.1 > crate::model::Precision::Day)
         .map(|d| d.0)
         .next();
-    let title = meta(&doc, "og:title").map(|t| clean_title(&t)).or(sd.headline.clone()).map(|t| decode_entities(&t).trim().to_string()).filter(|t| !t.is_empty());
-    let summary = meta(&doc, "og:description").or_else(|| meta(&doc, "description")).map(|t| plain_text(&t)).filter(|t| !t.is_empty());
+    let title = meta(&doc, "og:title")
+        .map(|t| clean_title(&t))
+        .or(sd.headline.clone())
+        .map(|t| crate::protv::headline(decode_entities(&t).trim(), url).to_string())
+        .filter(|t| !t.is_empty());
+    // Clip pages all carry the same slogan as description.
+    let summary = meta(&doc, "og:description")
+        .or_else(|| meta(&doc, "description"))
+        .map(|t| plain_text(&t))
+        .filter(|t| !t.is_empty() && !crate::protv::is_video_page(url));
     let image = crate::picture::of_page(&doc, sd.image.as_deref(), url).or_else(|| first_story_image(&doc, Source::of_url(url), url));
     PageMeta { author, published, modified, title, summary, image, has_video, video_duration }
 }
@@ -574,7 +582,7 @@ pub fn extract_article(html: &str, url: &str, fallback_title: &str, fallback_sum
     let title = [meta(&doc, "og:title").map(|t| clean_title(&t)), sd.headline.clone(), h1]
         .into_iter()
         .flatten()
-        .map(|t| decode_entities(&t).trim().to_string())
+        .map(|t| crate::protv::headline(decode_entities(&t).trim(), url).to_string())
         .find(|t| !t.is_empty())
         .unwrap_or_else(|| fallback_title.to_string());
     let lead_image = crate::picture::of_page(&doc, sd.image.as_deref(), url);

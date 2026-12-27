@@ -61,6 +61,9 @@ impl Endpoint {
 /// Alternative addresses of page N, best first. The one that answers for the first page is kept.
 pub type Pages = Arc<dyn Fn(u32) -> Vec<Endpoint> + Send + Sync>;
 
+/// About the page where an instant is, as things stand now: `(at, now)`.
+pub type Estimate = Arc<dyn Fn(i64, i64) -> u32 + Send + Sync>;
+
 #[derive(Clone)]
 pub struct Listing {
     pub endpoints: Pages,
@@ -71,8 +74,14 @@ pub struct Listing {
     pub full_page: usize,
     /// Pages per day, for a first guess on listings that do not say how long they are.
     pub pages_per_day: Option<f64>,
+    /// A closer first guess of the page where a day is, for listings measured beforehand.
+    pub estimate: Option<Estimate>,
     /// Agerpres section, read by its own parser.
     pub agerpres_section: Option<&'static str>,
+    /// Știrile ProTV's video archive, read by its own parser.
+    pub is_video_archive: bool,
+    /// Pages read in one step (listings whose pages rarely hold a match).
+    pub pages_per_step: u32,
     /// The page is only right when its heading names the journalist (sites that answer an unknown
     /// address with some other page).
     pub checks_heading: bool,
@@ -95,6 +104,8 @@ pub enum Kind {
 /// One way through an outlet's archive for one search: an author page, a topic, its sitemaps.
 #[derive(Clone)]
 pub struct ArchiveRoute {
+    /// Named in the progress line when it is no plain page ("arhiva video").
+    pub label: &'static str,
     pub kind: Kind,
     /// The listing is this journalist's own page: its stories carry their name.
     pub author: Option<String>,
@@ -106,13 +117,20 @@ pub struct ArchiveRoute {
     pub group: Option<u32>,
     /// Pause between two pages (Kanal D's robots.txt asks for 10 seconds between requests).
     pub pause: Option<Duration>,
+    /// Starts at this instant even when no period was chosen (the older part of a long listing).
+    pub before: Option<i64>,
+    /// Steps this route gets for every one of the others, when routes take turns.
+    pub turns: u32,
+    /// The route is this person's topic page (see [`crate::model::Article::tagged_person`]).
+    pub tagged_person: Option<String>,
 }
 
 /// Every route of one outlet for one search.
 #[derive(Clone, Default)]
 pub struct Plan {
     pub routes: Vec<ArchiveRoute>,
-    /// The routes are parallel lists (Agerpres sections): one page of each in turn.
+    /// The routes are parallel lists (Agerpres sections; Știrile ProTV's topics, sitemaps and
+    /// videos): they are read in turns.
     pub is_interleaved: bool,
 }
 
@@ -120,17 +138,21 @@ pub struct Plan {
 pub struct Position {
     pub page: u32,
     pub is_done: bool,
+    /// Steps spent on this route.
+    pub reads: u32,
     /// Stories this route gave so far.
     pub found: usize,
     /// The page where the period starts was already looked up.
     pub is_seeked: bool,
     /// Which of the route's alternative addresses answers.
     pub endpoint: Option<usize>,
+    /// Sitemap files that did not answer: asked for again once the others are read.
+    pub missed: Vec<usize>,
 }
 
 impl Default for Position {
     fn default() -> Position {
-        Position { page: 1, is_done: false, found: 0, is_seeked: false, endpoint: None }
+        Position { page: 1, is_done: false, reads: 0, found: 0, is_seeked: false, endpoint: None, missed: Vec::new() }
     }
 }
 
@@ -153,14 +175,17 @@ impl Cursor {
             .collect();
         let quick: Vec<usize> = open.iter().copied().filter(|&i| !plan.routes[i].is_deep).collect();
         let found_quickly = (0..plan.routes.len()).any(|i| !plan.routes[i].is_deep && position(i).found > 0);
-        let candidates = if !quick.is_empty() {
+        let candidates = if plan.is_interleaved && deep {
+            open
+        } else if !quick.is_empty() {
             quick
         } else if deep || !found_quickly {
             open
         } else {
             Vec::new()
         };
-        if plan.is_interleaved { candidates.into_iter().min_by_key(|&i| (position(i).page, i)) } else { candidates.first().copied() }
+        let turn = |i: usize| position(i).reads / plan.routes[i].turns.max(1);
+        if plan.is_interleaved { candidates.into_iter().min_by_key(|&i| (turn(i), i)) } else { candidates.first().copied() }
     }
 }
 
@@ -174,6 +199,8 @@ pub struct Lookups {
     pub observator_page: Option<String>,
     /// Author slugs of the outlet's own list that fit the name.
     pub known_slugs: Vec<String>,
+    /// Știrile ProTV topics that answer the words; None when the list could not be read.
+    pub topics: Option<protv::Topics>,
 }
 
 const QUERY: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'_').remove(b'.').remove(b'~');
@@ -213,7 +240,10 @@ fn listing(endpoints: Pages, pager: Option<(&'static str, &str)>, full_page: usi
         pager: pager.map(|(parameter, path)| (parameter, path.to_string())),
         full_page,
         pages_per_day: None,
+        estimate: None,
         agerpres_section: None,
+        is_video_archive: false,
+        pages_per_step: 1,
         checks_heading: false,
         is_search: false,
         subject: String::new(),
@@ -221,7 +251,94 @@ fn listing(endpoints: Pages, pager: Option<(&'static str, &str)>, full_page: usi
 }
 
 fn route(kind: Kind) -> ArchiveRoute {
-    ArchiveRoute { kind, author: None, words: Vec::new(), is_deep: false, group: None, pause: None }
+    ArchiveRoute { label: "pagina", kind, author: None, words: Vec::new(), is_deep: false, group: None, pause: None, before: None, turns: 1, tagged_person: None }
+}
+
+/// Every story of a Știrile ProTV section, from any year.
+fn protv_section(section: &'static str, pages: u32, per_step: u32) -> ArchiveRoute {
+    route(Kind::Listing(Listing {
+        estimate: Some(Arc::new(move |at, now| protv::section_page(at, pages, now))),
+        pages_per_step: per_step,
+        ..listing(html(move |page| protv::section_url(section, page)), Some(("page", section)), 40)
+    }))
+}
+
+/// The routes of Știrile ProTV, read in turns. `routes` holds the author pages already found.
+fn protv_routes(mut routes: Vec<ArchiveRoute>, words: Vec<String>, is_author: bool, period: Period, lookups: &Lookups, now: i64) -> Vec<ArchiveRoute> {
+    routes.iter_mut().for_each(|r| r.turns = 3);
+    let turn = protv::first_sitemap_day().start();
+    let is_old = period.start().is_some_and(|s| s < turn);
+    // The words as typed stay when the topic list could not be read.
+    let topics = lookups.topics.clone().unwrap_or(protv::Topics { whole: vec![words.join("-")], is_listed: true, partial: Vec::new() });
+    let topic = |slug: &String| {
+        let own = slug.clone();
+        listing(html(move |page| protv::topic_url(&own, page)), Some(("page", slug)), 40)
+    };
+    for (index, slug) in topics.whole.iter().enumerate() {
+        routes.push(ArchiveRoute {
+            is_deep: is_author || index > 0,
+            turns: if index == 0 { 3 } else { 1 },
+            // Stories from before the author pages, filed by the site under the reporter's name.
+            tagged_person: is_author.then(|| resolver::name_from_slug(slug)).flatten(),
+            ..route(Kind::Listing(topic(slug)))
+        });
+    }
+    if !is_author {
+        routes.extend(topics.partial.iter().map(|slug| ArchiveRoute {
+            words: words.clone(),
+            is_deep: topics.is_listed,
+            turns: 3,
+            ..route(Kind::Listing(Listing { pages_per_step: 2, ..topic(slug) }))
+        }));
+        // The sitemaps begin in 2017; before that the sections hold every headline. They are long
+        // (100 pages a year) and the site asks for a browser check after too many pages, so they
+        // are read only for words that no topic covers.
+        if !topics.is_listed && topics.partial.is_empty() && (is_old || period.is_all()) {
+            routes.extend(protv::SECTIONS.iter().map(|&(section, pages)| ArchiveRoute {
+                words: words.clone(),
+                is_deep: true,
+                before: (!is_old).then_some(turn),
+                ..protv_section(section, pages, 4)
+            }));
+        }
+    }
+    let volumes = protv::sitemap_volumes(period, now);
+    // A reporter or presenter is often named only inside the story. With a period chosen, every
+    // story of it is listed and its page read for the credit (`signoff`). A year is some 35,000
+    // pages, so this is done for a month at most.
+    if is_author && period.is_about_a_month() {
+        let mut everything = Vec::new();
+        if !volumes.is_empty() {
+            everything.push(route(Kind::Sitemaps { volumes: volumes.clone(), per_page: 1 }));
+        }
+        if is_old {
+            // One step reads the month to its first day (some 8 pages).
+            everything.extend(protv::ALL_SECTIONS.iter().map(|&(section, pages)| protv_section(section, pages, 16)));
+        }
+        routes.splice(0..0, everything);
+    }
+    // Headlines never carry the reporter's name, so sitemaps only serve subjects.
+    if !is_author && !volumes.is_empty() {
+        // One small file holds a month of headlines, so a year is read in one step, early.
+        routes.push(ArchiveRoute { words: words.clone(), ..route(Kind::Sitemaps { volumes, per_page: 12 }) });
+    }
+    // Every clip since 2008, matched by its headline. With no period chosen it is read from both
+    // ends of what the sitemaps cover: today's clips, and those from before 2017.
+    let videos = ArchiveRoute {
+        label: "arhiva video, pagina",
+        words,
+        ..route(Kind::Listing(Listing {
+            estimate: Some(Arc::new(protv::video_archive_page)),
+            is_video_archive: true,
+            pages_per_step: 3,
+            ..listing(html(protv::video_archive_url), Some(("page", "arhiva")), 20)
+        }))
+    };
+    routes.push(videos.clone());
+    if period.is_all() {
+        routes.push(ArchiveRoute { before: Some(turn), is_deep: true, ..videos });
+    }
+    routes
 }
 
 /// The outlet answers a live search; others are searched in the local index only, never reported
@@ -269,15 +386,8 @@ pub fn plan(source: Source, query: &Query, lookups: &Lookups, now: i64) -> Plan 
             plan.routes.push(search(endpoints, None, 100));
         }
         Source::Protv => {
-            let slug = words.join("-");
-            let topic = slug.clone();
-            let kind = Kind::Listing(Listing { subject, ..listing(html(move |page| protv::topic_url(&topic, page)), Some(("page", &slug)), 40) });
-            plan.routes.push(ArchiveRoute { is_deep: is_author, ..route(kind) });
-            // Headlines never carry the reporter's name, so sitemaps only serve subjects.
-            if !is_author {
-                let kind = Kind::Sitemaps { volumes: protv::sitemap_volumes(query.period, now), per_page: 4 };
-                plan.routes.push(ArchiveRoute { words, is_deep: true, ..route(kind) });
-            }
+            plan.is_interleaved = true;
+            plan.routes = protv_routes(std::mem::take(&mut plan.routes), words, is_author, query.period, lookups, now);
         }
         Source::Observator => {
             let slug = words.join("+");
@@ -443,9 +553,36 @@ mod tests {
     #[test]
     fn protv_reads_the_topic_then_the_sitemaps_and_author_pages_in_both_name_orders() {
         let topic = first_urls(Source::Protv, &query("Știri Iași", MatchMode::All, Period::Year { year: 2019 }), &Lookups::default());
-        assert_eq!(topic, ["https://stirileprotv.ro/stiri-despre/stiri-iasi/?page=2", "https://stirileprotv.ro/sitemap/2019.12.xml"]);
+        assert_eq!(topic, ["https://stirileprotv.ro/stiri-despre/stiri-iasi/?page=2", "https://stirileprotv.ro/sitemap/2019.12.xml", "https://stirileprotv.ro/video/arhiva/?page=2"]);
         let author = first_urls(Source::Protv, &query("NĂSTASE Rareș", MatchMode::Author, Period::All), &Lookups::default());
         assert_eq!(author[..2], ["https://stirileprotv.ro/autor/nastase-rares/?page=2", "https://stirileprotv.ro/autor/rares-nastase/?page=2"]);
+    }
+
+    #[test]
+    fn protv_routes_take_turns_and_reach_the_years_before_the_sitemaps() {
+        let known = |whole: &[&str], is_listed, partial: &[&str]| {
+            let list = |v: &[&str]| v.iter().map(|s| s.to_string()).collect();
+            Lookups { topics: Some(protv::Topics { whole: list(whole), is_listed, partial: list(partial) }), ..Default::default() }
+        };
+        // Words the site has a topic for: the topic three times for every turn of the others.
+        let p = plan(Source::Protv, &query("cutremur", MatchMode::All, Period::All), &known(&["cutremur", "cutremur-vrancea"], true, &[]), NOW);
+        assert_eq!(p.routes.len(), 5, "two topics, the sitemaps, today's clips and those from before 2017");
+        let mut cursor = Cursor { positions: vec![Position::default(); 5] };
+        let mut order = Vec::new();
+        for _ in 0..7 {
+            let next = cursor.next(&p, true).unwrap();
+            cursor.positions[next].reads += 1;
+            order.push(next);
+        }
+        assert_eq!(order, [0, 0, 0, 1, 2, 3, 4]);
+        // Words no topic covers, in a year without sitemaps: the sections hold every headline.
+        let old = first_urls(Source::Protv, &query("ghiozdan furat", MatchMode::Title, Period::Year { year: 2012 }), &known(&["ghiozdan-furat"], false, &[]));
+        assert_eq!(old, ["stiri-despre/ghiozdan-furat", "stiri/actualitate", "stiri/international", "stiri/politic", "video/arhiva"].map(|p| format!("https://stirileprotv.ro/{p}/?page=2")));
+        // A reporter in one month: every story of that month is listed first.
+        let month = Period::Range { from: CalendarDay::new(2012, 5, 1).unwrap(), to: CalendarDay::new(2012, 5, 31).unwrap() };
+        let credits = first_urls(Source::Protv, &query("Paula Herlo", MatchMode::Author, month), &Lookups::default());
+        assert_eq!(credits[..6].iter().map(|u| u.split('/').nth(4).unwrap()).collect::<Vec<_>>(), ["actualitate", "international", "politic", "social", "financiar", "sport"]);
+        assert!(credits.contains(&"https://stirileprotv.ro/autor/paula-herlo/?page=2".to_string()) && !credits.iter().any(|u| u.contains("sitemap")));
     }
 
     #[test]
@@ -466,7 +603,7 @@ mod tests {
 
     #[test]
     fn deep_routes_wait_unless_nothing_quick_found_anything() {
-        let p = plan(Source::Protv, &query("buget", MatchMode::All, Period::All), &Lookups::default(), NOW);
+        let p = plan(Source::Observator, &query("buget", MatchMode::All, Period::All), &Lookups::default(), NOW);
         let mut cursor = Cursor::default();
         assert_eq!(cursor.next(&p, false), Some(0));
         cursor.positions = vec![Position { is_done: true, found: 12, ..Default::default() }];
