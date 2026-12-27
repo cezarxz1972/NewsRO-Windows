@@ -107,7 +107,7 @@ function applyHydrated(article) {
     if (el.classList.contains('wire-time')) {
       el.innerHTML = wireTime(a);
     } else {
-      el.innerHTML = a.precision === 'unknown' ? '<span class="verifying">Se verifică data…</span>' : exactView() ? esc(exactWhen(a)) : a.precision === 'day' ? esc(monthShort.format(a.publishedAt)) : esc(ago(a.publishedAt));
+      el.innerHTML = a.precision === 'unknown' ? '<span class="verifying">Se verifică data…</span>' : exactView() ? esc(exactWhen(a)) : a.precision === 'day' ? esc(shortFmt.format(a.publishedAt)) : esc(ago(a.publishedAt));
     }
   });
   $$(`[data-wire-meta="${aid}"]`).forEach((el) => { el.innerHTML = wireMeta(row ?? a); });
@@ -275,7 +275,7 @@ async function openContextMenu(id, x, y) {
     { label: state.read.has(id) ? 'Marchează ca necitit' : 'Marchează ca citit', run: () => markRead(id, !state.read.has(id)) },
     { label: saved ? 'Elimină din salvate' : 'Salvează', run: () => toggleSaved(a) },
     '-',
-    ...(outlets > 1 ? [{ label: `Compară relatările: ${outlets} surse`, run: () => openComparison(id) }] : []),
+    ...(outlets > 1 ? [{ label: `Compară relatările: ${counted(outlets, 'sursă', 'surse')}`, run: () => openComparison(id) }] : []),
     { label: 'Evoluția subiectului', run: () => openTimeline(a) },
     '-',
     { label: 'Copiază citarea', run: () => copyCitation('reference', a) },
@@ -498,7 +498,7 @@ async function renderSettings() {
       ${bar('Cache WebView2', u.webBytes)}
       <div class="stor-row total"><span>Total</span><span>${mb(u.totalBytes)} din ${u.limitMb} MB</span></div>
       <div class="stor-meter"><span style="width:${Math.min(100, (u.totalBytes / (u.limitMb * 1048576)) * 100).toFixed(1)}%"></span></div>
-      <p class="notice">${u.index.articles} articole indexate · ${u.index.withBody} cu text integral · ${u.index.saved} salvate (nu se șterg niciodată)</p>
+      <p class="notice">${counted(u.index.articles, 'articol', 'articole')} în index · ${u.index.withBody} cu text integral · ${u.index.saved} salvate (nu se șterg niciodată)</p>
       <div class="status-notes">${perSource}</div>
     </div>
     <h2 class="section-title">Curățare automată</h2>

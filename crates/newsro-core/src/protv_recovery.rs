@@ -93,41 +93,66 @@ impl Recovery {
         let mut candidates: Vec<Capture> = page.captures.into_iter().zip(&ids).filter(|(_, id)| !skipped.contains(*id)).map(|(c, _)| c).collect();
         candidates.sort_by(|a, b| a.timestamp.cmp(&b.timestamp));
         report.candidates = candidates.len();
-        let mut stories = futures::stream::iter(candidates.into_iter().take(limit).map(|capture| self.story(capture, first, last, now))).buffer_unordered(CONCURRENT);
-        while let Some(story) = stories.next().await {
+        let open = |capture| look(&*self.pages, Some(&*self.wayback), capture, first, last, now);
+        let mut looks = futures::stream::iter(candidates.into_iter().take(limit).map(open)).buffer_unordered(CONCURRENT);
+        while let Some(look) = looks.next().await {
             report.checked += 1;
-            if let Some(story) = story {
+            if let Look::Story(story) = look {
                 if story.archived_copy_url.is_none() {
                     report.live += 1;
                 } else {
                     report.copies += 1;
                 }
-                on_story(story);
+                on_story(*story);
             }
         }
         report
     }
 
-    /// The story behind one saved address, None when its own page is not from the period.
-    async fn story(&self, capture: Capture, first: CalendarDay, last: CalendarDay, now: i64) -> Option<Article> {
-        match self.pages.page(&capture.url).await {
-            Ok(data) => {
-                let html = String::from_utf8_lossy(&data).into_owned();
-                if !is_elsewhere(&html) {
-                    // The site may file it under another address by now; the lists use that one.
-                    let url = canonical_link(&html).filter(|u| protv::is_story(u)).unwrap_or_else(|| capture.url.clone());
-                    return read(html, url, capture, first, last, now, false).await;
-                }
-            }
-            // Gone from the site.
-            Err(Refusal::Status(404 | 410)) => {}
-            // Unreachable is not gone: nothing is claimed about it.
-            Err(_) => return None,
-        }
-        let data = self.wayback.page(&capture.copy_url()).await.ok()?;
-        let (html, url) = (String::from_utf8_lossy(&data).into_owned(), capture.url.clone());
-        read(html, url, capture, first, last, now, true).await
+    /// Where the archive's copies are read; None while it is left alone.
+    pub fn wayback(&self, now: i64) -> Option<&dyn Fetch> {
+        (now >= *self.paused_until.lock().unwrap_or_else(|e| e.into_inner())).then_some(&*self.wayback)
     }
+}
+
+/// What an address turned out to be.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Look {
+    Story(Box<Article>),
+    /// The page is there, but says no date of the period.
+    Undated,
+    /// The site has no such page, and no copy of it could be read.
+    Gone,
+    /// Unreachable is not gone: nothing is claimed about it.
+    Unanswered,
+}
+
+/// An address the site's month file names and its list does not (see `ProTvArchive::settle`).
+/// `edited` is the time the file gives, never before the story appeared.
+pub async fn look_at(pages: &dyn Fetch, wayback: Option<&dyn Fetch>, url: &str, edited: i64, now: i64) -> Look {
+    let capture = Capture { url: url.to_string(), original: url.to_string(), timestamp: wayback_list::timestamp(edited), saved_at: edited };
+    look(pages, wayback, capture, protv::first_day(), CalendarDay::containing(now), now).await
+}
+
+/// The site's page first; the saved copy only when the site has none.
+async fn look(pages: &dyn Fetch, wayback: Option<&dyn Fetch>, capture: Capture, first: CalendarDay, last: CalendarDay, now: i64) -> Look {
+    match pages.page(&capture.url).await {
+        Ok(data) => {
+            let html = String::from_utf8_lossy(&data).into_owned();
+            if !is_elsewhere(&html) {
+                // The site may file it under another address by now; the lists use that one.
+                let url = canonical_link(&html).filter(|u| protv::is_story(u)).unwrap_or_else(|| capture.url.clone());
+                return read(html, url, capture, first, last, now, false).await.map_or(Look::Undated, |a| Look::Story(Box::new(a)));
+            }
+        }
+        // Gone from the site.
+        Err(Refusal::Status(404 | 410)) => {}
+        Err(_) => return Look::Unanswered,
+    }
+    let Some(wayback) = wayback else { return Look::Gone };
+    let Ok(data) = wayback.page(&capture.copy_url()).await else { return Look::Gone };
+    let (html, url) = (String::from_utf8_lossy(&data).into_owned(), capture.url.clone());
+    read(html, url, capture, first, last, now, true).await.map_or(Look::Gone, |a| Look::Story(Box::new(a)))
 }
 
 async fn read(html: String, url: String, capture: Capture, first: CalendarDay, last: CalendarDay, now: i64, is_copy: bool) -> Option<Article> {

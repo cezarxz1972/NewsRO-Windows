@@ -101,28 +101,30 @@ function ago(ms) {
   return shortFmt.format(ms);
 }
 
-const monthShort = fmt({ day: 'numeric', month: 'short', year: 'numeric' });
 /** Exact Romanian stamp: "13 dec. 2026 · 21:37" (date only when the outlet gave no time). */
 function exactWhen(a) {
   if (a.precision === 'unknown') return '';
-  const day = monthShort.format(a.publishedAt);
+  const day = shortFmt.format(a.publishedAt);
   return a.precision === 'day' ? day : `${day} · ${timeFmt.format(a.publishedAt)}`;
 }
 /** The outlet's hour of publication is known (not just the day, or nothing). */
 const hasTime = (a) => a.precision !== 'unknown' && a.precision !== 'day';
-/** "14:09" today, "23 dec., 14:09" earlier. */
+/** "14:09" today, "23 dec., 14:09" earlier, "23 dec. 2014, 14:09" in another year. */
 const stampDay = fmt({ day: 'numeric', month: 'short' });
-const stamp = (ms) => (isoDay(ms) === isoDay(Date.now()) ? timeFmt.format(ms) : `${stampDay.format(ms)}, ${timeFmt.format(ms)}`);
+function stamp(ms) {
+  const [day, today] = [isoDay(ms), isoDay(Date.now())];
+  return day === today ? timeFmt.format(ms) : `${(day.slice(0, 4) === today.slice(0, 4) ? stampDay : shortFmt).format(ms)}, ${timeFmt.format(ms)}`;
+}
 /** When the outlet itself last edited the story (changes in the first five minutes are still publishing). */
 const outletEdit = (a) => (a.outletUpdatedAt && a.precision !== 'unknown' && a.outletUpdatedAt - a.publishedAt >= 300000 ? a.outletUpdatedAt : null);
-const timesTooltip = (a) => [hasTime(a) ? `Publicat: ${stamp(a.publishedAt)}` : '', outletEdit(a) ? `Actualizat de redacție: ${stamp(outletEdit(a))}` : ''].filter(Boolean).join(' · ');
+const timesTooltip = (a) => [`Publicat: ${hasTime(a) ? stamp(a.publishedAt) : exactWhen(a) || 'dată necunoscută'}`, outletEdit(a) ? `Actualizat de redacție: ${stamp(outletEdit(a))}` : ''].filter(Boolean).join(' · ');
 const exactView = () => state.view === 'search' || state.view === 'date';
 /** Never prints a fake "chiar acum": unverified dates say so, day-only dates stay dates. */
 function whenHtml(a) {
   let text;
   if (a.precision === 'unknown') text = '<span class="verifying">Se verifică data…</span>';
   else if (exactView()) text = esc(exactWhen(a));
-  else if (a.precision === 'day') text = esc(monthShort.format(a.publishedAt));
+  else if (a.precision === 'day') text = esc(shortFmt.format(a.publishedAt));
   else text = esc(ago(a.publishedAt));
   return `<span data-when="${esc(a.id)}">${text}</span>`;
 }
@@ -148,7 +150,7 @@ const mark = (source) => {
 function coverage(story) {
   if (!story || story.sourceCount < 2) return '';
   const sources = [...new Set([story.lead, ...story.related].map((a) => a.source))].slice(0, 6);
-  return `<span class="coverage"><span class="stack">${sources.map(mark).join('')}</span>${story.sourceCount} surse</span>`;
+  return `<span class="coverage"><span class="stack">${sources.map(mark).join('')}</span>${counted(story.sourceCount, 'sursă', 'surse')}</span>`;
 }
 
 const authorSpan = (a, after = false) => {
@@ -615,7 +617,7 @@ async function openArticle(id) {
     const opened = await invoke('get_article', { url: article.url, title: article.title, summary: article.summary });
     if (state.reader?.article.id !== article.id) return;
     const content = opened.content;
-    Object.assign(state.reader, { content, offline: opened.offline });
+    Object.assign(state.reader, { content, offline: opened.offline, archived: opened.archived });
     if (opened.updated) Object.assign(article, opened.updated);
     if (content.author && !article.author) applyAuthor(article.id, content.author);
   } catch (e) {

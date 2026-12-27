@@ -428,7 +428,7 @@ impl DailyBriefing {
                 lines.push(line);
                 let mut meta = vec![item.sources.iter().map(|s| s.display_name()).collect::<Vec<_>>().join(", ")];
                 if item.source_count > 1 {
-                    meta.push(format!("{} surse", item.source_count));
+                    meta.push(counted(item.source_count, "sursă", "surse"));
                 }
                 if let Some(a) = &item.article.author {
                     meta.push(a.clone());

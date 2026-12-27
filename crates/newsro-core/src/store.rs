@@ -435,6 +435,7 @@ impl Store {
         }
         if from < 9 {
             Self::add_archive_columns(&tx)?;
+            Self::set_aside_mistaken(&tx)?;
         }
         tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
         tx.commit()?;
@@ -511,6 +512,13 @@ impl Store {
                 a.previous_summary = old.previous_summary.clone().or(a.previous_summary.take());
                 a.content_updated_at = old.content_updated_at.or(a.content_updated_at);
                 let placeholder = old.is_bare();
+                // Once found on the outlet's own lists it is not gone; but a month's file, which
+                // gives no headline, still names what the site dropped.
+                if a.is_bare() {
+                    a.archived_copy_url.clone_from(&old.archived_copy_url);
+                } else if !placeholder && old.archived_copy_url.is_none() {
+                    a.archived_copy_url = None;
+                }
                 a.take_headline(old);
                 if !placeholder && is_meaningful_title_change(&old.title, &a.title) {
                     a.previous_title = Some(old.title.clone());
@@ -530,8 +538,6 @@ impl Store {
                     a.summary.clone_from(&old.summary);
                 }
                 a.settle_date(old.published_at, old.precision, old.outlet_updated_at);
-                // Once found on the outlet's own lists, it is not gone.
-                a.archived_copy_url = a.archived_copy_url.take().filter(|_| old.archived_copy_url.is_some());
                 if a.author.is_none() {
                     a.author.clone_from(&old.author);
                 }
@@ -828,6 +834,36 @@ impl Store {
         Ok(())
     }
 
+    /// What older versions had taken for a name, a date or a picture. Only that is removed, here and
+    /// in the saved copies; the story's own page gives the real one.
+    fn set_aside_mistaken(tx: &Connection) -> Result<()> {
+        // "Data publicării: 26.05.2014 23:48" stands where Digi24's pages until 2020 have no reporter.
+        const LABEL: &str = "LIKE 'Data publi%' OR author LIKE 'Data actuali%'";
+        let signed: Vec<i64> = tx.prepare(&format!("SELECT rowid FROM articles WHERE author {LABEL}"))?.query_map([], |r| r.get(0))?.flatten().collect();
+        for rowid in signed {
+            tx.execute("UPDATE articles SET author = NULL WHERE rowid = ?1", params![rowid])?;
+            Self::reindex(tx, rowid)?;
+        }
+        tx.execute_batch(&format!(
+            "DELETE FROM enriched_authors WHERE author {LABEL};
+             UPDATE library SET json = json_set(json, '$.author', NULL)
+                WHERE json_extract(json, '$.author') LIKE 'Data publi%' OR json_extract(json, '$.author') LIKE 'Data actuali%';"
+        ))?;
+        // Kanal D's files gave the day of the last edit, for half of the stories another day.
+        tx.execute_batch(
+            "UPDATE articles SET precision = 0 WHERE source = 'kanald' AND precision = 1;
+             UPDATE library SET json = json_set(json, '$.precision', 'unknown')
+                WHERE json_extract(json, '$.source') = 'kanald' AND json_extract(json, '$.precision') = 'day';",
+        )?;
+        // The card HotNews shares for a story without a picture.
+        tx.execute_batch(
+            "UPDATE articles SET image_url = NULL WHERE source = 'hotnews' AND image_url LIKE '%/1200x630.%';
+             UPDATE library SET json = json_set(json, '$.imageUrl', NULL)
+                WHERE json_extract(json, '$.source') = 'hotnews' AND json_extract(json, '$.imageUrl') LIKE '%/1200x630.%';",
+        )?;
+        Ok(())
+    }
+
     /// Stories of one outlet on one Bucharest day, newest first.
     pub fn articles_on(&self, day: CalendarDay, source: Source) -> Result<Vec<Article>> {
         self.between(day.start(), day.next_start(), &[source])
@@ -852,6 +888,13 @@ impl Store {
         if count > 0 {
             self.conn().execute("INSERT OR REPLACE INTO archive_days (day, outlet, stories, read) VALUES (?1, ?2, ?3, ?4)", params![day.iso(), source.id(), count as i64, now])?;
         }
+        Ok(())
+    }
+
+    /// The day an indexed story was given turned out not to be known: it stays findable by its
+    /// words, and leaves the day. An exact time is never touched.
+    pub fn forget_day(&self, id: &str) -> Result<()> {
+        self.conn().execute("UPDATE articles SET precision = 0 WHERE id = ?1 AND precision = 1", params![id])?;
         Ok(())
     }
 
@@ -1311,11 +1354,11 @@ impl Store {
             return Ok(Some(content));
         }
         let row = conn
-            .query_row("SELECT title, author, image_url, body_text FROM articles WHERE id = ?1 AND body_text IS NOT NULL", params![id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, String>(3)?))
+            .query_row("SELECT title, author, image_url, body_text, archived_copy_url FROM articles WHERE id = ?1 AND body_text IS NOT NULL", params![id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, String>(3)?, r.get::<_, Option<String>>(4)?))
             })
             .optional()?;
-        Ok(row.map(|(title, author, lead_image, body)| ExtractedArticle {
+        Ok(row.map(|(title, author, lead_image, body, archived_copy_url)| ExtractedArticle {
             title,
             author,
             published_at: None,
@@ -1325,7 +1368,7 @@ impl Store {
             video: None,
             method: ExtractionMethod::SourceRules,
             published_precision: None,
-            archived_copy_url: None,
+            archived_copy_url,
         }))
     }
 

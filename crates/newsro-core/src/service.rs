@@ -30,7 +30,7 @@ use crate::parse::{article_from_listing, article_spans, articles_from_items, edi
 use crate::pictures::{is_refusal, Pictures};
 use crate::plan::{Cursor, Query};
 use crate::protv_archive::ProTvArchive;
-use crate::protv_recovery::Recovery;
+use crate::protv_recovery::{is_elsewhere, Recovery};
 use crate::quality::{self, Comparison, Density};
 use crate::ranking::{rank, RankingConfig};
 use crate::reader::{ArchiveReader, Fetch, Paced, State, Step};
@@ -74,6 +74,13 @@ pub struct OpenedArticle {
     pub offline: bool,
 }
 
+impl OpenedArticle {
+    /// A text from web.archive.org says so itself, whether or not the site answers.
+    fn kept(content: Arc<ExtractedArticle>) -> OpenedArticle {
+        OpenedArticle { offline: content.archived_copy_url.is_none(), content, updated: None }
+    }
+}
+
 pub struct EngineConfig {
     /// Per-request and per-source budget (5–8 s).
     pub source_budget: Duration,
@@ -108,6 +115,8 @@ pub struct Engine {
     pub(crate) days: DayArchive,
     /// Pages of single search results.
     stories: Arc<dyn Fetch>,
+    /// Saved copies of pages an outlet lost.
+    copies: Arc<dyn Fetch>,
     pub(crate) store: Arc<Store>,
     budget: Duration,
     /// At most 4 concurrent page / feed / sitemap fetches (battery- and socket-friendly).
@@ -210,12 +219,13 @@ impl Engine {
     pub fn with_fetch(store: Arc<Store>, cache_dir: Option<&Path>, config: EngineConfig, http: Http, fetch: Fetchers) -> Engine {
         let Fetchers { listings, stories, copies } = fetch;
         let reader = Arc::new(ArchiveReader::new(listings.clone(), cache_dir.map(|d| d.join(SITEMAP_FOLDER))));
-        let protv = ProTvArchive::new(listings.clone(), reader.clone(), Some(store.clone()), Some(Recovery::new(listings.clone(), copies)));
+        let protv = ProTvArchive::new(listings.clone(), reader.clone(), Some(store.clone()), Some(Recovery::new(listings.clone(), copies.clone())));
         Engine {
             http,
             days: DayArchive::new(listings, store.clone(), protv, config.source_budget * 3),
             reader,
             stories,
+            copies,
             store,
             budget: config.source_budget,
             net: Arc::new(Semaphore::new(config.enrichment_concurrency.max(1))),
@@ -625,23 +635,30 @@ impl Engine {
             return Ok(OpenedArticle { content: content.clone(), updated: None, offline: false });
         }
         self.http.wait_turn(url).await;
-        let answer = within(self.budget + Duration::from_secs(1), self.http.get_text(url, false))
-            .await
-            .ok_or_else(|| "Articolul nu a putut fi încărcat (timp depășit).".to_string())
-            .and_then(|r| r.map_err(|e| format!("Articolul nu a putut fi încărcat: {e}")));
+        let answer = match within(self.budget + Duration::from_secs(1), self.http.get_text(url, false)).await {
+            // A story the site dropped is answered with its homepage or a section.
+            Some(Ok(html)) if Source::of_url(url) == Some(Source::Protv) && is_elsewhere(&html) => Err((true, "pagina nu mai există pe site".to_string())),
+            Some(Ok(html)) => Ok(html),
+            Some(Err(e)) => Err((matches!(e, NetError::Status(404 | 410)), e.to_string())),
+            None => Err((false, "timp depășit".to_string())),
+        };
         let html = match (answer, hit) {
             (Ok(html), _) => html,
             // The outlet does not answer now: the copy read earlier is still good.
-            (Err(_), Some((_, content))) => return Ok(OpenedArticle { content, updated: None, offline: true }),
-            // Neither now nor in this session: the copy kept on this computer, if there is one.
-            (Err(e), None) => match copy() {
-                Some(content) => {
+            (Err(_), Some((_, content))) => return Ok(OpenedArticle::kept(content)),
+            // Neither now nor in this session: the copy kept on this computer, else the one the
+            // story was found by.
+            (Err((is_gone, reason)), None) => {
+                if let Some(content) = copy() {
                     let content = Arc::new(content);
                     self.keep_open(url, content.clone(), true);
-                    return Ok(OpenedArticle { content, updated: None, offline: true });
+                    return Ok(OpenedArticle::kept(content));
                 }
-                None => return Err(e),
-            },
+                return match if is_gone { self.saved_copy(&id).await } else { None } {
+                    Some(content) => Ok(OpenedArticle::kept(content)),
+                    None => Err(format!("Articolul nu a putut fi încărcat: {reason}")),
+                };
+            }
         };
         let (content, meta) = Self::extract(html, url, fallback_title, fallback_summary).await?;
         let page = Self::page_facts(&content, &meta);
@@ -659,6 +676,23 @@ impl Engine {
         if full != id && self.store.get(&full).ok().flatten().is_some() { full } else { id }
     }
 
+    /// The text of a story its site lost, from the copy on web.archive.org it was found by. The
+    /// facts of the story are known since then.
+    pub async fn saved_copy(&self, id: &str) -> Option<Arc<ExtractedArticle>> {
+        let story = self.store.get(id).ok().flatten()?;
+        let copy = story.archived_copy_url.as_deref().filter(|copy| wayback::from_copy_url(copy).is_some())?;
+        let page = self.copies.page(copy).await.ok()?;
+        let (mut content, _) = Self::extract(String::from_utf8_lossy(&page).into_owned(), &story.url, &story.title, &story.summary).await.ok()?;
+        if content.method == ExtractionMethod::FeedSummary {
+            return None;
+        }
+        content.archived_copy_url = Some(copy.to_string());
+        self.keep_text(id, &content);
+        let content = Arc::new(content);
+        self.keep_open(&story.url, content.clone(), false);
+        Some(content)
+    }
+
     async fn extract(html: String, url: &str, title: &str, summary: &str) -> Result<(ExtractedArticle, PageMeta), String> {
         let (u, t, s) = (url.to_string(), title.to_string(), summary.to_string());
         tokio::task::spawn_blocking(move || (extract_article(&html, &u, &t, &s), extract_page_meta(&html, &u))).await.map_err(|e| e.to_string())
@@ -667,7 +701,7 @@ impl Engine {
     fn page_facts(content: &ExtractedArticle, meta: &PageMeta) -> crate::store::Hydrated {
         crate::store::Hydrated {
             author: content.author.clone().or(meta.author.clone()),
-            published: meta.published.or_else(|| content.published_at.map(|p| (p, Precision::Minute))),
+            published: meta.published.or_else(|| content.published_at.map(|p| (p, content.published_precision.unwrap_or(Precision::Minute)))),
             modified: meta.modified,
             title: meta.title.clone(),
             summary: meta.summary.clone(),

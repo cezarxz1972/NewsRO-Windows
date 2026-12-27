@@ -147,6 +147,8 @@ const PROMO_FRAGMENTS: &[&str] = &[
     "google-play", "googleplay", "google_play", "play-store", "playstore", "play_store", "app-store", "app_store", "appstore",
     "apple-store", "applestore", "get-it-on", "getiton", "get_it_on", "appgallery", "app-gallery", "badge", "placeholder", "sprite",
     "favicon", "store-btn", "download-app", "descarca-aplicatia", "no-image", "noimage", "no_image", "default-image", "default_image",
+    // HotNews's card for a story without a picture: a file named only after its size.
+    "/1200x630.",
 ];
 const PROMO_TOKENS: &[&str] = &["logo", "logos", "avatar", "avatars", "icon", "icons", "ico", "huawei", "spacer"];
 const STORE_STEMS: &[&str] = &["google", "apple", "huawei", "android", "ios"];
@@ -237,6 +239,7 @@ mod tests {
             "https://cdn.x.ro/img/logo.png",
             "https://cdn.x.ro/avatar/ion.jpg",
             "https://cdn.x.ro/img/placeholder.jpg",
+            "https://hotnews.ro/wp-content/uploads/2024/06/1200x630.png",
             "data:image/gif;base64,AAAA",
         ] {
             assert!(is_promo_image(bad), "{bad}");

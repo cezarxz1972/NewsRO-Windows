@@ -45,6 +45,11 @@ pub struct Page {
     pub resume_key: Option<String>,
 }
 
+/// `YYYYMMDDhhmmss`, UTC: the archive answers with the copy nearest to it.
+pub fn timestamp(at: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(at).unwrap_or_default().format("%Y%m%d%H%M%S").to_string()
+}
+
 const LIST: &str = "https://web.archive.org/cdx/search/cdx";
 const WANTED: &str = "&fl=original,timestamp&collapse=urlkey&filter=statuscode:200&filter=mimetype:text/html";
 

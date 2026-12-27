@@ -46,6 +46,44 @@ fn between(id: i64, known: &[(i64, i64)], day: CalendarDay) -> i64 {
     if day.contains(at) { at } else { day.noon() }
 }
 
+/// Kanal D's files (`cdn.knd.ro`) list a story under its last edit: half of the 17,936 stories in
+/// the file of 2022 were published on another day, many of them years before.
+pub fn lists_last_edits(file: &str) -> bool {
+    Source::of_url(file) == Some(Source::Kanald) || file.starts_with("https://cdn.knd.ro/")
+}
+
+/// Takes the date from the entries of such a file whose date is not that of the publication.
+///
+/// Ids are given in order: a story existed before every story with a higher id, and cannot be newer
+/// than the oldest date among those. When that is the day of the entry, the date stands. When it is
+/// an earlier day, the story was either edited later or written earlier and published later (both
+/// are common) and only its page knows.
+pub fn settle_last_edits(entries: &mut [SitemapEntry]) {
+    let mut listed: Vec<(i64, i64, usize)> =
+        entries.iter().enumerate().filter(|(_, e)| !e.is_publication).filter_map(|(i, e)| Some((story_id(&e.url)?, e.date?, i))).collect();
+    let Some(opening) = listed.iter().map(|l| l.1).min().map(CalendarDay::containing) else { return };
+    listed.sort_unstable_by(|a, b| b.cmp(a));
+    let (mut oldest, mut oldest_day) = (i64::MAX, opening);
+    // The file starts with the edits of its first day, among them stories of earlier years: nothing
+    // older is there to compare them with, only the ids of the day itself.
+    let mut first: Vec<(i64, usize)> = Vec::new();
+    for &(id, date, index) in &listed {
+        if date < oldest {
+            (oldest, oldest_day) = (date, CalendarDay::containing(date));
+        } else if !oldest_day.contains(date) {
+            entries[index].date = None;
+        }
+        if opening.contains(date) {
+            first.push((id, index));
+        }
+    }
+    if let Some((low, high)) = band(&first.iter().map(|f| f.0).collect::<Vec<_>>()) {
+        for (_, index) in first.into_iter().filter(|(id, _)| !(low..=high).contains(id)) {
+            entries[index].date = None;
+        }
+    }
+}
+
 fn article(entry: &SitemapEntry, published: i64, precision: Precision, source: Source) -> Article {
     let mut a = day_article(&entry.url, entry.title.clone().unwrap_or_else(|| title_from_slug(&entry.url)), entry.image_url.clone(), published, source);
     a.precision = Some(precision);
@@ -107,6 +145,32 @@ mod tests {
         assert_eq!(story_id("https://stirileprotv.ro/stiri/social/un-titlu.html"), None);
         assert_eq!(band(&[1, 2, 3, 4]), None);
         assert_eq!(band(&[1_200_000, 2_600_100, 2_600_110, 2_600_120, 2_600_130, 2_600_140]), Some((2_600_100, 2_600_140)));
+    }
+
+    #[test]
+    fn a_file_of_last_edits_keeps_only_the_dates_its_ids_confirm() {
+        let day = |d: u32| CalendarDay::new(2022, 3, d).unwrap();
+        let entry = |id: i64, date: i64| SitemapEntry { url: format!("https://www.kanald.ro/o-stire-despre-ceva-{id}"), date: Some(date), is_publication: false, title: None, image_url: None };
+        // The first day: a run of ids, and two stories of earlier years edited then.
+        let mut file: Vec<SitemapEntry> = (0..8).map(|i| entry(20_100_000 + i * 10, day(1).at_hour(8 + i as u32))).collect();
+        file.extend([entry(18_000_000, day(1).at_hour(9)), entry(19_000_000, day(1).at_hour(20))]);
+        // The days after.
+        file.extend((0..8).map(|i| entry(20_101_000 + i * 10, day(2).at_hour(8 + i as u32))));
+        file.extend((0..8).map(|i| entry(20_102_000 + i * 10, day(3).at_hour(8 + i as u32))));
+        // Edited two days later, and written before midnight but published after it.
+        file.push(entry(20_100_035, day(3).at_hour(12)));
+        file.push(entry(20_100_999, day(2).at_hour(0)));
+        let whole = file.clone();
+        settle_last_edits(&mut file);
+        let undated: Vec<i64> = file.iter().filter(|e| e.date.is_none()).filter_map(|e| story_id(&e.url)).collect();
+        assert_eq!(undated, [18_000_000, 19_000_000, 20_100_035]);
+        assert!(file.iter().zip(&whole).all(|(a, b)| a.date.is_none() || a == b));
+        // Once more changes nothing.
+        let again = &mut file.clone()[..];
+        settle_last_edits(again);
+        assert_eq!(again, &file[..]);
+        assert!(lists_last_edits("https://cdn.knd.ro/media/sitemaps/kanald.ro/sitemap_2022.xml.gz"));
+        assert!(!lists_last_edits("https://www.digi24.ro/sitemaps/sitemap-articles-2014-05.xml"));
     }
 
     #[test]

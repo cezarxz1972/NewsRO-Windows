@@ -5,7 +5,7 @@ use crate::author::normalize_author;
 use crate::briefing::clean_headline;
 use crate::dates::to_local;
 use crate::model::{Article, Block, ExtractedArticle};
-use crate::text::collapse_whitespace;
+use crate::text::{collapse_whitespace, counted};
 
 /// "13.12.2026 14:05" in Europe/Bucharest.
 pub fn numeric_stamp(ms: i64) -> String {
@@ -102,8 +102,7 @@ pub struct ExportEntry {
 /// A structured `.md` document: per article title, source, author, exact date, summary, URL.
 pub fn collection(title: &str, entries: &[ExportEntry], date_label: &str, now: i64) -> String {
     let mut lines = vec![format!("# {}", escape_markdown(title)), String::new()];
-    let count = if entries.len() == 1 { "1 articol".to_string() } else { format!("{} articole", entries.len()) };
-    lines.push(format!("_Exportat din NewsRO la {} · {count}_", numeric_stamp(now)));
+    lines.push(format!("_Exportat din NewsRO la {} · {}_", numeric_stamp(now), counted(entries.len(), "articol", "articole")));
     for e in entries {
         let a = &e.article;
         lines.extend([String::new(), format!("## {}", escape_markdown(&collapse_whitespace(&a.title))), String::new()]);

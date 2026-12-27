@@ -16,6 +16,7 @@ use crate::archive::{self, SitemapEntry};
 use crate::author::best_author;
 use crate::dates::CalendarDay;
 use crate::feed::{feed_articles, parse_feed};
+use crate::id_range;
 use crate::model::{Article, Source};
 use crate::net::{Http, NetError, MAX_TEXT, NOTICEABLE_WAIT};
 use crate::parse::{article_from_listing, search_listing_items, wordpress_articles};
@@ -437,6 +438,19 @@ impl ArchiveReader {
     /// A sitemap's stories: from the copy on disk while it is good, else asked for again. A copy
     /// that is too old still beats no answer.
     pub async fn sitemap(&self, url: &str, closed_since: Option<i64>, now: i64) -> Result<Vec<SitemapEntry>, Refusal> {
+        let mut entries = self.listed(url, closed_since, now).await?;
+        if !id_range::lists_last_edits(url) {
+            return Ok(entries);
+        }
+        tokio::task::spawn_blocking(move || {
+            id_range::settle_last_edits(&mut entries);
+            entries
+        })
+        .await
+        .map_err(|_| Refusal::NoAnswer)
+    }
+
+    async fn listed(&self, url: &str, closed_since: Option<i64>, now: i64) -> Result<Vec<SitemapEntry>, Refusal> {
         let (cache, address) = (self.sitemaps.clone(), url.to_string());
         let known = tokio::task::spawn_blocking(move || cache.read(&address)).await.ok().flatten();
         if let Some(copy) = known.as_ref().filter(|k| k.is_fresh(closed_since, now)) {

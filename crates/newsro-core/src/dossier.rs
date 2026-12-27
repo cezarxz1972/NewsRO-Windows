@@ -278,7 +278,7 @@ impl Dossier {
             out += &format!("- [{}]({}) · {}\n", escape(&a.title), a.url, a.source.display_name());
         }
         if self.total > self.articles.len() {
-            out += &format!("\n_Sunt afișate cele mai noi {} din {} articole._\n", self.articles.len(), self.total);
+            out += &format!("\n_Sunt afișate cele mai noi {} din {}._\n", self.articles.len(), counted(self.total, "articol", "articole"));
         }
         out
     }

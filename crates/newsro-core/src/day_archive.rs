@@ -447,9 +447,14 @@ impl DayArchive {
         let (entries, validators) = match self.fetch.if_changed(url, &validators).await.ok()? {
             None => known.map(|k| (k.1, k.2))?,
             Some((data, validators)) => {
+                let holds_edits = id_range::lists_last_edits(url);
                 let entries = tokio::task::spawn_blocking(move || {
                     let data = if archive::is_gzip(&data) { archive::gunzip(&data, 80 << 20)? } else { data };
-                    Some(archive::sitemap_entries(&data)).filter(|e| !e.is_empty())
+                    let mut entries = archive::sitemap_entries(&data);
+                    if holds_edits {
+                        id_range::settle_last_edits(&mut entries);
+                    }
+                    Some(entries).filter(|e| !e.is_empty())
                 });
                 (Arc::new(entries.await.ok().flatten()?), validators)
             }

@@ -68,6 +68,22 @@ pub fn from_copy_url(copy: &str) -> Option<(String, String)> {
     (is_timestamp(timestamp) && original.starts_with("http")).then(|| (timestamp.to_string(), original.to_string()))
 }
 
+impl Snapshot {
+    /// The copy a story was read from, for the note above its text.
+    pub fn of_copy(copy: &str) -> Option<Snapshot> {
+        let (timestamp, original) = from_copy_url(copy)?;
+        let day = saved_day(&timestamp)?;
+        Some(Snapshot { url: format!("https://web.archive.org/web/{timestamp}/{original}"), timestamp, day })
+    }
+}
+
+/// "19 Sep 2013"
+fn saved_day(timestamp: &str) -> Option<String> {
+    let t = to_local(parse_timestamp(timestamp)?);
+    let month = t.format("%m").to_string().parse::<usize>().ok()?;
+    Some(format!("{} {} {}", t.format("%d"), MONTHS[month - 1], t.format("%Y")))
+}
+
 /// The closest capture; `Ok(None)` when the page was never archived, or only as an error page.
 pub fn parse(json: &str) -> Result<Option<Snapshot>, String> {
     let answer: Answer = serde_json::from_str(json).map_err(|_| "Răspunsul Wayback Machine nu a putut fi citit.".to_string())?;
@@ -80,10 +96,7 @@ pub fn parse(json: &str) -> Result<Option<Snapshot>, String> {
         // The answer has http:// links; the archive serves everything over HTTPS.
         let url = c.url?.replacen("http://", "https://", 1);
         Url::parse(&url).ok().filter(|u| u.host_str() == Some("web.archive.org"))?;
-        let t = to_local(parse_timestamp(&timestamp)?);
-        let month = t.format("%m").to_string().parse::<usize>().ok()?;
-        let day = format!("{} {} {}", t.format("%d"), MONTHS[month - 1], t.format("%Y"));
-        Some(Snapshot { url, timestamp, day })
+        Some(Snapshot { url, day: saved_day(&timestamp)?, timestamp })
     });
     Ok(found)
 }
@@ -107,6 +120,7 @@ mod tests {
         assert!(!is_timestamp("20131340000000") && !is_timestamp("2013"));
         let copy = raw_url("20130919044612", "http://www.a.ro:80/x?b=1");
         assert_eq!(from_copy_url(&copy), Some(("20130919044612".into(), "http://www.a.ro:80/x?b=1".into())));
+        assert_eq!(Snapshot::of_copy(&copy).map(|s| (s.url, s.day)), Some(("https://web.archive.org/web/20130919044612/http://www.a.ro:80/x?b=1".into(), "19 Sep 2013".into())));
         assert_eq!(from_copy_url("https://a.ro/web/20130919044612/http://a.ro/"), None);
         assert_eq!(from_copy_url("https://web.archive.org/web/2013/http://a.ro/"), None);
     }

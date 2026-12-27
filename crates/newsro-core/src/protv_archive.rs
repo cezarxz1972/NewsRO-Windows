@@ -5,7 +5,9 @@
 //!    disk): addresses and days.
 //! 3. **"Ultimele știri"** ([`crate::protv_list`]): the list of everything the site published, with
 //!    headline, exact time, picture and video mark. Opened at the right page, a day is two to five
-//!    pages, in any year. Read beside the monthly file, so whichever answers first is shown.
+//!    pages, in any year. Read beside the monthly file, so whichever answers first is shown. What the
+//!    file has and the list does not is then opened to learn when it appeared: the file gives the
+//!    time of the last edit, and still names stories the site dropped (`settle`).
 //! 4. **Saved copies** ([`crate::protv_recovery`]): only for days up to 2019 or days that look thin.
 //!
 //! What is found is given at once ([`Progress`]); dropping the reading ends it. Whatever the
@@ -14,13 +16,15 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
+use futures::{FutureExt, StreamExt};
+
 use crate::dates::CalendarDay;
-use crate::model::{Article, Source};
+use crate::model::{Article, Precision, Source};
 use crate::net::NetError;
 use crate::period::Period;
 use crate::protv;
 use crate::protv_list::{cards, Failure, Timeline};
-use crate::protv_recovery::{self, Recovery};
+use crate::protv_recovery::{self, Look, Recovery};
 use crate::reader::{ArchiveReader, Fetch, Refusal, NO_ANSWER};
 use crate::resolver::{self, ListingPager};
 use crate::search::{self, terms, MatchMode};
@@ -91,7 +95,7 @@ impl Wanted {
 pub struct Progress {
     pub articles: Vec<Article>,
     pub day: Option<CalendarDay>,
-    /// "pagina 10118", "copii din Wayback Machine".
+    /// "pagina 10118", "data exactă a 3 știri", "copii din Wayback Machine".
     pub note: Option<String>,
     /// The site's lists were read to the end; only copies of lost pages are still looked for.
     pub is_listed: bool,
@@ -115,6 +119,9 @@ const SPARSE_DAY: usize = 12;
 /// Saved addresses opened for a day the lists cover, and for one they do not.
 const COMPLETE_LIMIT: usize = 8;
 const SPARSE_LIMIT: usize = 24;
+/// Stories only the month's file names that are opened in one search.
+const SETTLED_LIMIT: usize = 12;
+const SETTLED_AT_ONCE: usize = 4;
 /// Saved addresses opened in one search, however long its period.
 pub const RECOVERY_BUDGET: usize = 48;
 /// Up to this year stories were dropped from the site now and then.
@@ -132,6 +139,8 @@ pub struct ProTvArchive {
     recovery: Option<Recovery>,
     /// Days whose saved copies were already looked through.
     recovered: Mutex<HashSet<CalendarDay>>,
+    /// Addresses the site no longer has a story at, or not under that address.
+    gone: Mutex<HashSet<String>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -142,7 +151,7 @@ impl ProTvArchive {
     /// Without `recovery` the Wayback Machine is left out; without a `store` nothing known is shown
     /// first.
     pub fn new(fetch: Arc<dyn Fetch>, reader: Arc<ArchiveReader>, store: Option<Arc<Store>>, recovery: Option<Recovery>) -> ProTvArchive {
-        ProTvArchive { timeline: Timeline::new(fetch.clone()), fetch, reader, store, recovery, recovered: Mutex::default() }
+        ProTvArchive { timeline: Timeline::new(fetch.clone()), fetch, reader, store, recovery, recovered: Mutex::default(), gone: Mutex::default() }
     }
 
     /// Every story of the period that fits, newest first. `on_update` is called with everything
@@ -178,11 +187,14 @@ impl ProTvArchive {
             Err(Failure::Refused(Refusal::BrowserCheck)) => outcome.failure = Some(NetError::BrowserCheck.to_string()),
             Err(_) => outcome.failure = Some(NO_ANSWER.into()),
         }
+        if outcome.is_complete && last >= protv::first_sitemap_day() {
+            self.settle(&found, now).await;
+        }
         outcome.is_complete |= is_filed;
 
         // 4. What the lists no longer show.
         if let Some(recovery) = &self.recovery {
-            found.finish_lists(outcome.is_complete);
+            found.finish_lists(outcome.is_complete, COPIES_NOTE.into());
             let mut budget = RECOVERY_BUDGET;
             for day in newest_first() {
                 let Some(limit) = self.recovery_limit(day, first == last, &found, now).map(|limit| limit.min(budget)).filter(|limit| *limit > 0) else { continue };
@@ -233,6 +245,64 @@ impl ProTvArchive {
             found.add(volume.articles(&entries, Source::Protv), Tier::Sitemap, None, None);
         }
         read == volumes.len() && first >= protv::first_sitemap_day()
+    }
+
+    /// The list of the period was read whole, so a story only the month's file has appeared on
+    /// another day and was edited on this one, was moved to another address, or is no longer on the
+    /// site. Its page tells which: it gets its own time, or it leaves the period.
+    async fn settle(&self, found: &Collector<'_>, now: i64) {
+        let mut doubtful = found.unlisted();
+        // Pages opened before.
+        if let Some(store) = self.store.as_ref().filter(|_| !doubtful.is_empty()) {
+            let _ = store.apply_known(&mut doubtful);
+            let known: Vec<Article> = doubtful.extract_if(.., |a| a.has_exact_time()).collect();
+            found.add(known, Tier::Local, None, None);
+        }
+        for story in doubtful.extract_if(.., |a| lock(&self.gone).contains(&a.id)) {
+            found.remove(&story.id);
+        }
+        // Advertising last.
+        doubtful.sort_by_key(|a| a.is_noise);
+        doubtful.truncate(SETTLED_LIMIT);
+        if doubtful.is_empty() {
+            return;
+        }
+        found.finish_lists(true, if doubtful.len() == 1 { "data exactă a unei știri".into() } else { format!("data exactă a {} știri", doubtful.len()) });
+        let wayback = self.recovery.as_ref().and_then(|r| r.wayback(now));
+        let looks = doubtful.into_iter().map(|story| {
+            async move {
+                let look = protv_recovery::look_at(&*self.fetch, wayback, &story.url, story.published_at, now).await;
+                (story.id, look)
+            }
+            .boxed()
+        });
+        let mut looks = futures::stream::iter(looks).buffer_unordered(SETTLED_AT_ONCE);
+        while let Some((id, look)) = looks.next().await {
+            let is_gone = match look {
+                Look::Undated | Look::Unanswered => continue,
+                Look::Gone => {
+                    found.remove(&id);
+                    true
+                }
+                // Its own page says everything; under another address it is a story the list may have.
+                Look::Story(story) => {
+                    found.remove(&id);
+                    let (tier, is_moved) = (if story.archived_copy_url.is_some() { Tier::Copies } else { Tier::Sitemap }, story.id != id);
+                    let mut story = [*story];
+                    if let Some(store) = &self.store {
+                        let _ = store.upsert_articles_at(&mut story, now);
+                    }
+                    found.add(story.into(), tier, None, None);
+                    is_moved
+                }
+            };
+            if is_gone {
+                if let Some(store) = &self.store {
+                    let _ = store.forget_day(&id);
+                }
+                lock(&self.gone).insert(id);
+            }
+        }
     }
 
     // ---------- Journalists ----------
@@ -292,6 +362,8 @@ impl ProTvArchive {
 struct Found {
     by_id: HashMap<String, Article>,
     per_day: HashMap<CalendarDay, usize>,
+    /// Ids the site's own list showed.
+    listed: HashSet<String>,
     tiers: BTreeSet<Tier>,
     is_listed: bool,
 }
@@ -309,6 +381,9 @@ impl Collector<'_> {
         let progress = {
             let mut inner = lock(&self.inner);
             let mut is_changed = false;
+            if tier == Tier::List {
+                inner.listed.extend(batch.iter().map(|a| a.id.clone()));
+            }
             for article in batch.into_iter().filter(|a| a.source == Source::Protv) {
                 if self.filter.accepts(&article) {
                     inner.tiers.insert(tier);
@@ -318,6 +393,10 @@ impl Collector<'_> {
                     Some(known) => {
                         let mut merged = known.clone();
                         merged.merge(&article);
+                        // The month's file still names what the site dropped.
+                        if tier == Tier::Sitemap {
+                            merged.archived_copy_url.clone_from(&known.archived_copy_url);
+                        }
                         is_changed |= merged != *known;
                         *known = merged;
                     }
@@ -337,13 +416,25 @@ impl Collector<'_> {
         }
     }
 
-    fn finish_lists(&self, is_complete: bool) {
+    fn finish_lists(&self, is_complete: bool, note: String) {
         let progress = {
             let mut inner = lock(&self.inner);
             inner.is_listed = is_complete;
-            Progress { articles: self.accepted(&inner), day: None, note: Some(COPIES_NOTE.into()), is_listed: is_complete }
+            Progress { articles: self.accepted(&inner), day: None, note: Some(note), is_listed: is_complete }
         };
         (self.on_update)(progress);
+    }
+
+    /// Stories that fit, dated to the day by the month's file alone.
+    fn unlisted(&self) -> Vec<Article> {
+        let inner = lock(&self.inner);
+        let mut stories = self.accepted(&inner);
+        stories.retain(|a| a.precision == Some(Precision::Day) && !inner.listed.contains(&a.id) && CalendarDay::containing(a.published_at) >= protv::first_sitemap_day());
+        stories
+    }
+
+    fn remove(&self, id: &str) {
+        lock(&self.inner).by_id.remove(id);
     }
 
     fn accepted(&self, inner: &Found) -> Vec<Article> {

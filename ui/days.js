@@ -241,7 +241,7 @@ function briefingHtml(found) {
     remember(it.article);
     return `<button class="brief-item ${state.read.has(it.article.id) ? 'read' : ''}" data-id="${esc(it.article.id)}"><span class="brief-time">${esc(it.time ?? '—')}</span>
       <span><strong>${esc(it.headline)}</strong>${it.summary ? `<span class="brief-sum">${esc(it.summary)}</span>` : ''}
-      <span class="brief-src">${it.sources.map(mark).join('')}${it.sourceCount > 1 ? `${it.sourceCount} surse` : esc(SOURCES[it.sources[0]]?.name ?? '')}${partTag(it.article)}</span></span></button>`;
+      <span class="brief-src">${it.sources.map(mark).join('')}${it.sourceCount > 1 ? counted(it.sourceCount, 'sursă', 'surse') : esc(SOURCES[it.sources[0]]?.name ?? '')}${partTag(it.article)}</span></span></button>`;
   }).join('')}</div>`).join('');
 }
 

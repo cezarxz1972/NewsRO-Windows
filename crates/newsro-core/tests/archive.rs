@@ -11,7 +11,7 @@ use newsro_core::author::is_desk;
 use newsro_core::dates::{now_ms, parse_romanian_date, CalendarDay};
 use newsro_core::extract::{duration_seconds, extract_article, extract_page_meta};
 use newsro_core::hygiene::main_content;
-use newsro_core::model::{Article, Precision, Source};
+use newsro_core::model::{Article, ExtractionMethod, Precision, Source};
 use newsro_core::net::Http;
 use newsro_core::parse::{article_from_listing, make_article, search_listing_items, ArticleInput};
 use newsro_core::period::{older_years, recent_years, Period, PeriodQuery};
@@ -25,7 +25,7 @@ use newsro_core::seeker::{seek, Probe};
 use newsro_core::service::{Engine, EngineConfig, Fetchers};
 use newsro_core::signoff::journalist;
 use newsro_core::sitemap_cache::Validators;
-use newsro_core::store::{Filter, Hydrated, Store};
+use newsro_core::store::{Filter, Hydrated, Shelf, Store};
 
 fn at(text: &str) -> i64 {
     parse_romanian_date(text).unwrap().0
@@ -357,6 +357,50 @@ fn an_older_database_keeps_every_story_and_finds_videos_again() {
     assert_eq!(found.iter().map(|a| (a.id.clone(), a.video_duration)).collect::<Vec<_>>(), [(clip.id, Some(165))]);
     let filter = Filter { period: Period::Year { year: 2019 }, ..Default::default() };
     assert!(store.search_filtered("bugetul", &filter, 10, 0).unwrap().is_empty());
+    drop(store);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn what_older_versions_had_mistaken_is_set_aside_once_and_nothing_else() {
+    let dir = std::env::temp_dir().join(format!("newsro-archive-labels-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("t.sqlite");
+    let may = at("2014-05-26T23:48:00+03:00");
+    let labelled = story("cu-data-in-loc-de-nume", Source::Digi24, Some("Ana Ionescu"), may, Precision::Second);
+    let signed = story("semnata-de-un-reporter", Source::Digi24, Some("Dataru Ion"), may, Precision::Second);
+    let edited = story("editata-in-2022", Source::Kanald, None, may, Precision::Day);
+    let exact = story("cu-ora-ei", Source::Kanald, None, may, Precision::Second);
+    let mut card = story("cu-poza-redactiei", Source::Hotnews, Some("Ion Pop"), may, Precision::Second);
+    card.image_url = Some("https://hotnews.ro/wp-content/uploads/2024/06/poza.jpg".into());
+    let store = Store::open(&file).unwrap();
+    store.upsert_articles(&mut [labelled.clone(), signed.clone(), edited.clone(), exact.clone(), card.clone()]).unwrap();
+    for a in [&labelled, &edited, &card] {
+        store.add(Shelf::Saved, a, now()).unwrap();
+    }
+    store.set_author(&labelled.id, Some("Ana Ionescu"), now()).unwrap();
+    drop(store);
+    rusqlite::Connection::open(&file)
+        .unwrap()
+        .execute_batch(
+            "UPDATE articles SET author = 'Data publicării' WHERE author = 'Ana Ionescu';
+             UPDATE enriched_authors SET author = 'Data publicării' WHERE author = 'Ana Ionescu';
+             UPDATE library SET json = replace(replace(json, 'Ana Ionescu', 'Data publicării'), 'poza.jpg', '1200x630.png');
+             UPDATE articles SET image_url = replace(image_url, 'poza.jpg', '1200x630.png');
+             PRAGMA user_version = 8;",
+        )
+        .unwrap();
+    let store = Store::open(&file).unwrap();
+    let get = |a: &Article| store.get(&a.id).unwrap().unwrap();
+    assert_eq!((get(&labelled).author, get(&signed).author.as_deref()), (None, Some("Dataru Ion")));
+    assert_eq!(get(&labelled).published_at, may);
+    assert!(store.author(&labelled.id).unwrap().is_none(), "its page is read again for the name");
+    assert_eq!((get(&edited).precision, get(&exact).precision), (Some(Precision::Unknown), Some(Precision::Second)));
+    assert_eq!((get(&card).image_url, get(&card).author.as_deref()), (None, Some("Ion Pop")));
+    let saved = store.list(Shelf::Saved).unwrap();
+    assert_eq!(saved.len(), 3);
+    let kept = |a: &Article| saved.iter().find(|s| s.id == a.id).unwrap();
+    assert_eq!((kept(&labelled).author.as_deref(), kept(&edited).precision, kept(&card).image_url.as_deref()), (None, Some(Precision::Unknown), None));
     drop(store);
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -836,5 +880,27 @@ fn hidden_rows_of_a_site_without_room_wait_for_older_and_hold_nobody_up() {
         search.commands.send(Command::Older).unwrap();
         let found = search.until("the video", |s| s.found == 1).await;
         assert_eq!(found.articles[0].url, bear);
+    });
+}
+
+#[test]
+fn a_story_the_site_lost_is_read_from_the_copy_it_was_found_by() {
+    block_on(async {
+        let stub = Arc::new(Stub::default());
+        let engine = engine(stub.clone());
+        let mut lost = story("inundatii-in-moldova-dupa-ploile-de-ieri", Source::Protv, None, at("2010-06-30T10:00:00+03:00"), Precision::Day);
+        assert!(engine.saved_copy(&lost.id).await.is_none(), "unknown");
+        let copy = format!("https://web.archive.org/web/20100701120000id_/{}", lost.url);
+        lost.archived_copy_url = Some(copy.clone());
+        engine.store().upsert_articles(&mut [lost.clone()]).unwrap();
+        assert!(engine.saved_copy(&lost.id).await.is_none(), "the archive does not answer");
+        stub.set(copy.clone(), 200, fixture("protv-archive/protv_archive_2012_1.html"));
+        let content = engine.saved_copy(&lost.id).await.expect("the copy");
+        assert!(content.method != ExtractionMethod::FeedSummary && content.word_count() > 30, "{content:?}");
+        assert_eq!(content.archived_copy_url.as_deref(), Some(copy.as_str()));
+        // Kept on this computer, still as a copy; the date of the story stays its own.
+        let kept = engine.store().offline_copy(&lost.id).unwrap().expect("kept");
+        assert_eq!(kept.archived_copy_url, Some(copy));
+        assert_eq!(engine.store().get(&lost.id).unwrap().unwrap().published_at, lost.published_at);
     });
 }

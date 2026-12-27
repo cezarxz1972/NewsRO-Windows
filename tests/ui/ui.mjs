@@ -305,6 +305,25 @@ await check('Two versions side by side', async (page) => {
   await page.waitForSelector('#reader', { state: 'hidden' });
 });
 
+await check('A copy from the archive says that it is one, and dates of other years show their year', async (page) => {
+  await page.evaluate(() => {
+    const real = window.__TAURI__.core.invoke;
+    window.__TAURI__.core.invoke = async (name, args) => {
+      const answer = await real(name, args);
+      return name === 'get_article' ? { ...answer, archived: { url: 'https://web.archive.org/web/20120514210000/http://www.stirileprotv.ro/x.html', timestamp: '20120514210000', day: '15 mai 2012' } } : answer;
+    };
+  });
+  await openStory(page, 0);
+  await page.waitForSelector('#wayback-site');
+  need(/Copie arhivată din Wayback Machine · 15 mai 2012/i.test(await page.innerText('#reader')), 'the copy is not named');
+  await shot(page, 'copie-arhivata');
+  const read = await page.evaluate(() => {
+    const at = Date.parse('2014-05-26T23:48:00+03:00');
+    return [stamp(at), timesTooltip({ publishedAt: at, precision: 'day' }), timesTooltip({ publishedAt: at, precision: 'unknown' }), /^\d\d:\d\d$/.test(stamp(Date.now()))];
+  });
+  same(read, ['26 mai 2014, 23:48', 'Publicat: 26 mai 2014', 'Publicat: dată necunoscută', true], 'dates');
+});
+
 await check('The Reader menu', async (page) => {
   await openStory(page, 0);
   await choose(page, '#reader-more', 'Font cu serife');

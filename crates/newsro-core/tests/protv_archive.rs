@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use futures::future::BoxFuture;
 use newsro_core::dates::{parse_romanian_date, to_local, CalendarDay};
-use newsro_core::model::{Article, Source};
+use newsro_core::model::{Article, Precision, Source};
 use newsro_core::protv;
 use newsro_core::protv_archive::{ProTvArchive, Progress, Tier, Wanted};
 use newsro_core::protv_recovery::Recovery;
@@ -261,8 +261,72 @@ async fn from_2017_the_months_file_fills_in_and_a_list_that_breaks_off_does_not_
 
     let site = Site::default();
     let both = archive(Stub::with(Some(site), month), None, None).read(&Wanted::days(on, on), now(), |_| {}).await;
-    assert_eq!(both.tiers, BTreeSet::from([Tier::Sitemap, Tier::List]));
-    assert_eq!(both.articles.len(), site.all(on, on).len() + 3);
+    // The list was read whole, and the site has none of the three any more.
+    assert!(both.is_complete);
+    assert_eq!(ids(&both.articles), site.all(on, on));
+}
+
+/// A page of today's site, as its metadata dates it.
+fn page(title: &str, published: &str, address: &str) -> Vec<u8> {
+    format!(
+        "<html><head><title>{title}</title><link rel=\"canonical\" href=\"{address}\"><meta property=\"og:title\" content=\"{title}\">\
+         <meta property=\"article:published_time\" content=\"{published}\"></head><body><h1>{title}</h1><p>Textul știrii.</p></body></html>"
+    )
+    .into_bytes()
+}
+
+#[tokio::test]
+async fn a_story_only_the_months_file_has_on_a_day_is_dated_by_its_own_page() {
+    const BASE: &str = "https://stirileprotv.ro/stiri/social/";
+    const MOVED: &str = "https://stirileprotv.ro/stiri/actualitate/mutata-la-alta-sectiune.html";
+    let (on, site) = (day(2023, 5, 14), Site::default());
+    let names = ["publicata-in-ziua-ceruta", "publicata-cu-o-zi-inainte", "mutata-la-alta-sectiune", "trimisa-la-prima-pagina", "scoasa-dar-salvata", "site-ul-nu-raspunde"];
+    let file: String = names.iter().map(|n| format!("<url><loc>{BASE}{n}.html</loc><lastmod>2023-05-14T10:53:44+03:00</lastmod></url>")).collect();
+    let stub = Stub::with(Some(site), move |url| match url {
+        u if u.ends_with("/sitemap/2023.05.xml") => Ok(format!("<?xml version=\"1.0\"?><urlset>{file}</urlset>").into_bytes()),
+        u if u.contains(names[0]) => Ok(page("O știre publicată în ziua cerută", "2023-05-14T09:12:00+03:00", u)),
+        u if u.contains(names[1]) => Ok(page("O știre publicată cu o zi înainte", "2023-05-13T21:29:00+03:00", u)),
+        u if u.contains(names[2]) => Ok(page("O știre mutată la altă secțiune", "2023-05-14T08:00:00+03:00", MOVED)),
+        u if u.contains(names[3]) => Ok(b"<html><head><link rel=\"canonical\" href=\"https://stirileprotv.ro/\"></head><body><h1>Stirile ProTV</h1></body></html>".to_vec()),
+        u if u.contains(names[5]) => Err(Refusal::Status(503)),
+        _ => Err(Refusal::Status(404)),
+    });
+    let wayback = Stub::with(None, |url| {
+        if url == format!("https://web.archive.org/web/20230514075344id_/{BASE}scoasa-dar-salvata.html") {
+            return Ok(old_page("O știre scoasă, dar salvată", "14 mai 2023, 07:05"));
+        }
+        Err(Refusal::NoAnswer)
+    });
+    // A search had read the month's file before.
+    let store = Arc::new(Store::in_memory().unwrap());
+    let volume = protv::Volume { urls: Vec::new(), first: on, last: on };
+    let entries: Vec<_> = names.iter().map(|n| newsro_core::archive::SitemapEntry { url: format!("{BASE}{n}.html"), date: Some(on.start() + 39_224_000), is_publication: false, title: None, image_url: None }).collect();
+    store.upsert_articles_at(&mut volume.articles(&entries, Source::Protv), now()).unwrap();
+
+    let archive = archive(stub.clone(), Some(store.clone()), Some(wayback));
+    let read = || async { archive.read(&Wanted::days(on, on), now(), |_| {}).await.articles };
+    let (found, listed) = (read().await, site.all(on, on));
+    let extra: Vec<&Article> = found.iter().filter(|a| !listed.contains(&a.id)).collect();
+    let of = |name: &str| extra.iter().find(|a| a.url.contains(name)).copied();
+    assert_eq!(extra.len(), 4, "{:?}", extra.iter().map(|a| &a.url).collect::<Vec<_>>());
+    let own_time = of(names[0]).unwrap();
+    assert_eq!((printed(own_time.published_at).as_str(), own_time.title.as_str()), ("2023-05-14 09:12", "O știre publicată în ziua cerută"));
+    assert_eq!(of(names[2]).unwrap().url, MOVED);
+    assert!(of(names[4]).unwrap().archived_copy_url.is_some());
+    assert_eq!(of(names[5]).unwrap().precision, Some(Precision::Day));
+    // The index knows it too, so the day is not filled with them again.
+    let slugs = |day| store.articles_on(day, Source::Protv).unwrap().iter().map(|a| newsro_core::text::slug(&a.url)).collect::<Vec<_>>();
+    assert_eq!(slugs(day(2023, 5, 13)), [names[1]]);
+    let mut kept = slugs(on);
+    kept.sort();
+    assert_eq!(kept, ["mutata-la-alta-sectiune", "publicata-in-ziua-ceruta", "scoasa-dar-salvata", "site-ul-nu-raspunde"]);
+    assert_eq!(store.get(&canonical(&format!("{BASE}{}.html", names[3]))).unwrap().unwrap().precision, Some(Precision::Unknown));
+    // Asked once: only the one that did not answer is tried again.
+    let asked = names.map(|n| stub.asked(n).len());
+    let again = read().await;
+    assert_eq!(ids(&again), ids(&found));
+    assert_eq!(again.iter().filter(|a| a.archived_copy_url.is_some()).count(), 1);
+    assert_eq!(names.map(|n| stub.asked(n).len()).iter().zip(asked).map(|(now, then)| now - then).collect::<Vec<_>>(), [0, 0, 0, 0, 0, 1]);
 }
 
 #[tokio::test]

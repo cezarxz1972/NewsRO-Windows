@@ -14,6 +14,7 @@ use newsro_core::model::{Article, ArticleVideo, ExtractedArticle, Source, VideoK
 use newsro_core::service::{Engine, FeedResult, LatestResult};
 use newsro_core::store::Shelf;
 use newsro_core::video::{is_hls, observator};
+use newsro_core::wayback::Snapshot;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 
@@ -112,6 +113,8 @@ pub struct OpenedPayload {
     pub updated: Option<Article>,
     pub saved: bool,
     pub offline: bool,
+    /// The copy on web.archive.org the text was read from, when the site no longer has the page.
+    pub archived: Option<Snapshot>,
 }
 
 #[tauri::command]
@@ -121,7 +124,8 @@ pub async fn get_article(app: AppHandle, state: State<'_, AppState>, url: String
         let _ = app.emit("hydrated", a);
     }
     let saved = opened.updated.as_ref().map(|a| state.engine.store().contains(Shelf::Saved, &a.id).unwrap_or(false)).unwrap_or(false);
-    Ok(OpenedPayload { content: opened.content.as_ref().clone(), updated: opened.updated, saved, offline: opened.offline })
+    let archived = opened.content.archived_copy_url.as_deref().and_then(Snapshot::of_copy);
+    Ok(OpenedPayload { content: opened.content.as_ref().clone(), updated: opened.updated, saved, offline: opened.offline, archived })
 }
 
 #[tauri::command]
