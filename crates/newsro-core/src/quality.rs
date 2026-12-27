@@ -157,7 +157,13 @@ impl Density {
 
 pub fn density(content: &ExtractedArticle) -> Density {
     // A caption is not the outlet's reporting.
-    let texts: Vec<&str> = content.blocks.iter().filter_map(Block::text).collect();
+    let texts: Vec<&str> = content
+        .blocks
+        .iter()
+        // A caption or somebody else's post is not the outlet's reporting.
+        .filter(|b| !matches!(b, Block::Image { .. } | Block::EmbedCard { .. }))
+        .flat_map(Block::text_parts)
+        .collect();
     text_density(&texts.join("\n"), quotes::extract(&content.blocks).len())
 }
 

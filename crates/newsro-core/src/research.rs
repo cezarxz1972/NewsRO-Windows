@@ -27,7 +27,6 @@ use crate::dates::{now_ms, CalendarDay};
 use crate::extract::{extract_article, extract_page_meta};
 use crate::hygiene::main_content;
 use crate::model::{Article, ExtractionMethod, Source};
-use crate::period::Period;
 use crate::plan::{Cursor, Query};
 use crate::protv::is_video_page;
 use crate::reader::{State, Step, NO_ANSWER};
@@ -856,7 +855,7 @@ impl Search {
 async fn local_page(engine: &Arc<Engine>, query: &Query, offset: usize) -> Vec<Article> {
     let (store, query) = (engine.store().clone(), query.clone());
     let work = move || {
-        let filter = Filter { mode: query.mode, sources: &[], period: query.period, video_only: query.video_only };
+        let filter = Filter { mode: query.mode, sources: &[], period: query.period, video_only: query.video_only, subsites: query.subsites.clone(), is_browsing: query.is_browsing };
         store.search_filtered(&query.text, &filter, LOCAL_PAGE, offset).unwrap_or_default()
     };
     tokio::task::spawn_blocking(work).await.unwrap_or_default()
@@ -883,7 +882,7 @@ async fn read_lane(engine: &Arc<Engine>, query: &Query, rows: Vec<(Article, bool
 async fn harvest(engine: &Arc<Engine>, query: &Query, source: Source, mut cursor: Cursor, pages: u32, is_deep: bool, run: u64, events: &UnboundedSender<Event>) {
     // Observator's author pages can only be reached from a story they signed.
     let signed: Vec<String> = if query.mode == MatchMode::Author && source == Source::Observator {
-        let filter = Filter { mode: MatchMode::Author, sources: &[source], period: Period::All, video_only: false };
+        let filter = Filter { mode: MatchMode::Author, sources: &[source], ..Default::default() };
         engine.store().search_filtered(&query.text, &filter, 3, 0).unwrap_or_default().into_iter().map(|a| a.url).collect()
     } else {
         Vec::new()

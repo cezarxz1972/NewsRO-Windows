@@ -381,7 +381,7 @@ function closeFind() {
 }
 
 function segElement(seg) {
-  const key = seg.kind === 'title' ? 't' : seg.kind === 'lead' ? 'l' : `b${seg.index}`;
+  const key = seg.kind === 'title' ? 't' : seg.kind === 'lead' ? 'l' : `b${[seg.index].flat().join('.')}`;
   return $(`#reader-body [data-seg="${key}"]`);
 }
 

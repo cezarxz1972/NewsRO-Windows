@@ -124,6 +124,15 @@ pub fn wordpress_day_url(home: &str, day: CalendarDay, page: u32, per_page: u32)
     )
 }
 
+/// The first month Digi24 has a sitemap for (2012-03 answers 404).
+pub fn digi24_first_day() -> CalendarDay {
+    CalendarDay::new(2012, 6, 1).unwrap()
+}
+
+pub fn kanald_first_day() -> CalendarDay {
+    CalendarDay::new(2017, 1, 1).unwrap()
+}
+
 pub fn digi24_sitemap_url(day: CalendarDay) -> String {
     format!("https://www.digi24.ro/sitemaps/sitemap-articles-{:04}-{:02}.xml", day.year, day.month)
 }
@@ -314,6 +323,9 @@ pub fn agerpres_listing(html: &str, section: &str) -> Vec<Article> {
 /// Sitemaps also list sections, tags and static pages; keep article-looking URLs only.
 pub fn is_article_url(url: &str, source: Source) -> bool {
     static NUM_TAIL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"-\d{4,}/?$").unwrap());
+    if source == Source::Protv {
+        return crate::protv::is_story(url);
+    }
     let Ok(parsed) = url::Url::parse(url) else { return false };
     let path = parsed.path();
     if path.len() <= 12 {
@@ -322,8 +334,7 @@ pub fn is_article_url(url: &str, source: Source) -> bool {
     match source {
         Source::Observator => path.ends_with(".html"),
         Source::Digi24 | Source::Kanald => NUM_TAIL.is_match(path),
-        Source::Protv => path.split('/').filter(|p| !p.is_empty()).count() >= 2 && !path.starts_with("/video/") && !path.starts_with("/stiri-despre/"),
-        Source::Agerpres | Source::Hotnews | Source::Custom(_) | Source::Web(_) => true,
+        Source::Protv | Source::Agerpres | Source::Hotnews | Source::Custom(_) | Source::Web(_) => true,
     }
 }
 

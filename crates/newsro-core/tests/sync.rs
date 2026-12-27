@@ -61,6 +61,7 @@ fn article(n: u32) -> Article {
         has_video: None,
         video_duration: None,
         tagged_person: None,
+        archived_copy_url: None,
     }
 }
 
@@ -73,7 +74,7 @@ fn text(line: &str) -> ExtractedArticle {
         blocks: vec![Block::Paragraph { text: line.into() }],
         gallery: vec![],
         video: None,
-        method: ExtractionMethod::SourceRules,
+        method: ExtractionMethod::SourceRules, published_precision: None, archived_copy_url: None,
     }
 }
 
@@ -113,6 +114,8 @@ fn two_computers_meet_and_the_third_run_writes_nothing() {
     a.set_setting("readerSize", "22").unwrap();
     a.set_setting("quickFilters", r#"{"hardNews":true,"clickbait":true}"#).unwrap();
     b.add(Shelf::Saved, &article(4), now - 30).unwrap();
+    // Later, and about another filter: the choice made on the first computer stays.
+    std::thread::sleep(std::time::Duration::from_millis(5));
     b.set_setting("quickFilters", r#"{"hideRead":true}"#).unwrap();
 
     let first = run(&a, &dir.0);
@@ -267,7 +270,7 @@ fn a_file_from_the_mac_is_taken_over_and_goes_back_untouched() {
     let saved = &s.list(Shelf::Saved).unwrap()[0];
     assert_eq!((saved.published_at, saved.precision, saved.video_duration, saved.category.id()), (788_000_000_500 + 978_307_200_000, Some(Precision::Minute), Some(93), "economie"));
     let copy = s.offline_copy(&saved.id).unwrap().unwrap();
-    assert_eq!(copy.blocks.iter().filter_map(Block::text).collect::<Vec<_>>(), ["Un paragraf despre pensii.", "An | Sumă", "2026 | 10", "De știut", "Pe scurt."]);
+    assert_eq!(copy.blocks.iter().flat_map(Block::text_parts).collect::<Vec<_>>(), ["Un paragraf despre pensii.", "An", "Sumă", "2026", "10", "De știut", "Pe scurt.", "Foto"]);
     assert_eq!(copy.video.unwrap().url, "https://v.ro/a.mp4");
     assert!(ids(&s, Shelf::History).is_empty(), "an old visit stays in the file");
     assert!(s.read_ids(10).unwrap().contains("https://digi24.ro/citit"));

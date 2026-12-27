@@ -195,6 +195,8 @@ pub struct FileBlock {
     pub lines: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub excerpt: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub platform: Option<String>,
 }
 
 impl FileBlock {
@@ -206,10 +208,20 @@ impl FileBlock {
             Block::Quote { text } => of("quote", text),
             Block::ListItem { text } => of("listItem", text),
             Block::Image { url, caption } => FileBlock { kind: "image".into(), url: Some(url.clone()), caption: caption.clone(), ..Default::default() },
+            Block::Table { headers, rows } => FileBlock { kind: "table".into(), headers: Some(headers.clone()), rows: Some(rows.clone()), ..Default::default() },
+            Block::Callout { title, lines } => FileBlock { kind: "callout".into(), title: title.clone(), lines: Some(lines.clone()), ..Default::default() },
+            Block::EmbedCard { platform, title, excerpt, url } => FileBlock {
+                kind: "embedCard".into(),
+                platform: serde_json::to_value(platform).ok().and_then(|v| v.as_str().map(str::to_string)),
+                title: Some(title.clone()),
+                excerpt: Some(excerpt.clone()),
+                url: Some(url.clone()),
+                ..Default::default()
+            },
         }
     }
 
-    /// Tables, boxes and embeds become plain lines: the words are kept.
+    /// A table without rows, an empty box or a post without an address is no block at all.
     pub(crate) fn blocks(self) -> Vec<Block> {
         let text = |t: String| if t.trim().is_empty() { None } else { Some(t) };
         match self.kind.as_str() {
@@ -219,16 +231,22 @@ impl FileBlock {
             "listItem" => self.text.and_then(text).map(|text| Block::ListItem { text }).into_iter().collect(),
             "image" => self.url.filter(|u| is_web(u)).map(|url| Block::Image { url, caption: self.caption }).into_iter().collect(),
             "table" => {
-                let rows = self.headers.into_iter().chain(self.rows.unwrap_or_default());
-                rows.map(|r| r.join(" | ")).filter_map(text).map(|text| Block::ListItem { text }).collect()
+                let mut rows = self.rows.unwrap_or_default();
+                let headers = self.headers.unwrap_or_default();
+                // Every row as wide as the widest: the Reader counts on it.
+                let width = rows.iter().map(Vec::len).chain([headers.len()]).max().unwrap_or(0);
+                rows.iter_mut().for_each(|r| r.resize(width, String::new()));
+                (width > 0 && !rows.is_empty()).then_some(Block::Table { headers, rows }).into_iter().collect()
             }
             "callout" => {
-                let title = self.title.and_then(text).map(|text| Block::Heading { text });
-                title.into_iter().chain(self.lines.unwrap_or_default().into_iter().filter_map(text).map(|text| Block::Paragraph { text })).collect()
+                let lines: Vec<String> = self.lines.unwrap_or_default().into_iter().filter_map(text).collect();
+                (!lines.is_empty()).then_some(Block::Callout { title: self.title.and_then(text), lines }).into_iter().collect()
             }
             "embedCard" => {
-                let words = [self.title, self.excerpt].into_iter().flatten().filter_map(text).collect::<Vec<_>>().join("\n");
-                text(words).map(|text| Block::Quote { text }).into_iter().collect()
+                let platform = self.platform.and_then(|p| serde_json::from_value(p.into()).ok());
+                let url = self.url.filter(|u| is_web(u));
+                let (title, excerpt) = (self.title.unwrap_or_default(), self.excerpt.unwrap_or_default());
+                platform.zip(url).map(|(platform, url)| Block::EmbedCard { platform, title, excerpt, url }).into_iter().collect()
             }
             _ => Vec::new(),
         }
@@ -269,7 +287,7 @@ impl SavedArticle {
             previous_title: None,
             previous_summary: None,
             content_updated_at: None,
-            outlet_updated_at: None, has_video: None, video_duration: None, tagged_person: None,
+            outlet_updated_at: None, has_video: None, video_duration: None, tagged_person: None, archived_copy_url: None,
         })
     }
 
@@ -286,7 +304,7 @@ impl SavedArticle {
             blocks,
             gallery: self.gallery.clone().unwrap_or_default().into_iter().filter(|u| is_web(u)).collect(),
             video: None,
-            method: ExtractionMethod::SourceRules,
+            method: ExtractionMethod::SourceRules, published_precision: None, archived_copy_url: None,
         })
     }
 }
@@ -441,7 +459,7 @@ impl Store {
                 has_verified_date: precision != Precision::Unknown,
                 date_precision: serde_json::to_value(precision)?.as_str().map(str::to_string),
                 saved_at: Date(at),
-                body_text: content.as_ref().map(|c| c.blocks.iter().filter_map(Block::text).collect::<Vec<_>>().join("\n")),
+                body_text: content.as_ref().map(|c| c.blocks.iter().flat_map(Block::text_parts).collect::<Vec<_>>().join("\n")),
                 blocks: content.as_ref().map(|c| c.blocks.iter().map(FileBlock::new).collect()),
                 lead_image_url: content.as_ref().and_then(|c| c.lead_image.clone()),
                 gallery: content.map(|c| c.gallery),
@@ -716,7 +734,8 @@ mod tests {
         assert_eq!(saved.iter().map(|a| (a.id.as_str(), a.source.id())).collect::<Vec<_>>(), [("https://nytimes.com/x?id=1", "web:nytimes.com"), ("https://alt.ro/a", "custom:alt-ro")]);
         assert_eq!(saved[0].precision, Some(Precision::Unknown));
         let copy = store.offline_copy("https://alt.ro/a").unwrap().unwrap();
-        assert_eq!(copy.blocks.iter().filter_map(Block::text).collect::<Vec<_>>(), ["Un paragraf despre pensii.", "An | Sumă", "2026 | 10"]);
+        let row = |a: &str, b: &str| vec![a.to_string(), b.to_string()];
+        assert_eq!(copy.blocks, [Block::Paragraph { text: "Un paragraf despre pensii.".into() }, Block::Table { headers: row("An", "Sumă"), rows: vec![row("2026", "10")] }]);
         assert_eq!(store.search("departe rand", Default::default(), &[], 10, 0).unwrap().len(), 1);
         let folder = &store.folders().unwrap()[0];
         assert_eq!(folder.sources, ["custom:alt-ro"]);
@@ -750,7 +769,7 @@ mod tests {
             blocks: vec![Block::Heading { text: "Titlu mic".into() }, Block::Paragraph { text: "Textul.".into() }, Block::Image { url: "https://a.ro/i.jpg".into(), caption: None }],
             gallery: vec![],
             video: None,
-            method: ExtractionMethod::SourceRules,
+            method: ExtractionMethod::SourceRules, published_precision: None, archived_copy_url: None,
         };
         a.save_content(&article.id, &content).unwrap();
         a.put_folder(Folder { query: "buget".into(), ..Default::default() }, 5).unwrap();

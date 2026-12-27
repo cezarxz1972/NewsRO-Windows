@@ -73,6 +73,12 @@ pub fn clean_text(a: &Article, author: Option<&str>, content: Option<&ExtractedA
             Block::Quote { text } => Some(format!("„{}”", collapse_whitespace(text))),
             Block::ListItem { text } => Some(format!("• {}", collapse_whitespace(text))),
             Block::Image { .. } => None,
+            Block::Table { headers, rows } => Some(std::iter::once(headers).filter(|h| !h.is_empty()).chain(rows).map(|r| r.join("\t")).collect::<Vec<_>>().join("\n")),
+            Block::Callout { title, lines } => Some(title.iter().chain(lines).map(String::as_str).collect::<Vec<_>>().join("\n")),
+            Block::EmbedCard { platform, title, excerpt, url } => {
+                let words: Vec<&str> = [title, excerpt, url].into_iter().map(String::as_str).filter(|w| !w.is_empty()).collect();
+                Some(format!("[{}] {}", platform.title(), words.join(" · ")))
+            }
         })
         .filter(|t| !t.is_empty())
         .collect();
@@ -151,7 +157,7 @@ mod tests {
             precision: Some(Precision::Minute),
             previous_title: None,
             previous_summary: None,
-            content_updated_at: None, outlet_updated_at: None, has_video: None, video_duration: None, tagged_person: None,
+            content_updated_at: None, outlet_updated_at: None, has_video: None, video_duration: None, tagged_person: None, archived_copy_url: None,
         }
     }
 
@@ -181,7 +187,7 @@ mod tests {
             ],
             gallery: vec![],
             video: None,
-            method: ExtractionMethod::SourceRules,
+            method: ExtractionMethod::SourceRules, published_precision: None, archived_copy_url: None,
         };
         let text = clean_text(&a, Some("Ion Popescu"), Some(&content));
         assert!(text.starts_with("Titlu\nIon Popescu, HotNews, 13.12.2026 14:05\nhttps://hotnews.ro/a-(1)\n\nPrimul paragraf.\n\nSUBTITLU\n\n„Citat”"));

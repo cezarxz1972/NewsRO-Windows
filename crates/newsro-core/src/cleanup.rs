@@ -14,12 +14,13 @@ use crate::model::Block;
 use crate::text::{collapse_whitespace, fold, plain_text};
 
 const RELATED_PREFIXES: &[&str] = &[
-    "citeste si", "citeste si despre", "citeste mai mult", "citeste mai multe", "vezi si", "vezi aici", "recomandari", "recomandarea noastra",
+    "citeste si", "cititi si", "citeste si despre", "citeste mai mult", "citeste mai multe", "vezi si", "vezi aici", "recomandari", "recomandarea noastra",
     "articole similare", "articole recomandate", "alte stiri", "mai mult despre", "nu rata", "te ar putea interesa",
-    "s ar putea sa te intereseze", "afla mai multe", "stiri similare", "pe aceeasi tema", "legaturi utile",
+    "s ar putea sa te intereseze", "afla mai multe", "stiri similare", "pe aceeasi tema", "legaturi utile", "adauga ne ca sursa", "adauga ca sursa",
+    "setarile tale privind cookie",
 ];
 const PROMO_CHANNELS: &[&str] = &[
-    "google news", "whatsapp", "telegram", "newsletter", "aplicatia", "aplicatie", "facebook", "instagram", "tiktok", "youtube", "canalul",
+    "google news", "google discover", "whatsapp", "telegram", "newsletter", "aplicatia", "aplicatie", "facebook", "instagram", "tiktok", "youtube", "canalul",
     "canal", "notificari", "podcast",
 ];
 const PROMO_VERBS: &[&str] = &[
@@ -40,6 +41,7 @@ const SHORT_PREFIXES: &[&str] = &[
 const FOOTER_MARKERS: &[&str] = &[
     "toate drepturile rezervate", "all rights reserved", "copyright", "preluarea integrala", "reproducerea integrala",
     "este interzisa preluarea", "fara acordul scris", "fara acordul prealabil", "orice reproducere",
+    "retransmisia integrala",
 ];
 const FILLER_WORDS: &[&str] = &[
     "foto", "video", "foto video", "video foto", "galerie", "galerie foto", "distribuie", "share", "sursa", "sursa foto", "publicitate",
@@ -138,6 +140,10 @@ pub fn clean_caption(caption: Option<&str>) -> Option<String> {
     if c.chars().count() <= 1 || is_orphan_filler(&c) {
         return None;
     }
+    // "G4Media" or "Digi24" under a photo names the outlet, not the picture.
+    if c.chars().count() < 25 && crate::author::is_desk(&c) {
+        return None;
+    }
     let f = fold(&c);
     if f.starts_with("sursa foto") || (f.starts_with("foto ") && f.chars().count() < 40) {
         return None;
@@ -155,13 +161,17 @@ fn same_image(a: &str, b: &str) -> bool {
     }
 }
 
-/// Cleans the extracted blocks in order. Never reorders; only drops or trims.
+/// Cleans the extracted blocks in order. Never reorders; only drops, trims or joins.
 pub fn clean_blocks(blocks: Vec<Block>) -> Vec<Block> {
+    let blocks = with_credits(blocks);
+    // A table of contents repeats the headings of the story as a list.
+    let headings: HashSet<String> = blocks.iter().filter_map(|b| if let Block::Heading { text } = b { Some(fold(text)) } else { None }).collect();
     let mut out = Vec::with_capacity(blocks.len());
     let mut seen: Vec<String> = Vec::new();
     for block in blocks {
         match block {
             Block::Paragraph { text } => out.extend(clean_text(&text).map(|text| Block::Paragraph { text })),
+            Block::ListItem { text } if headings.contains(&fold(&text)) => {}
             Block::ListItem { text } => out.extend(clean_text(&text).map(|text| Block::ListItem { text })),
             Block::Quote { text } => out.extend(clean_text(&text).map(|text| Block::Quote { text })),
             Block::Heading { text } => {
@@ -177,9 +187,82 @@ pub fn clean_blocks(blocks: Vec<Block>) -> Vec<Block> {
                 seen.push(url.clone());
                 out.push(Block::Image { url, caption: clean_caption(caption.as_deref()) });
             }
+            Block::Table { .. } | Block::Callout { .. } | Block::EmbedCard { .. } => out.push(block),
+        }
+    }
+    without_repeats(out)
+}
+
+/// A photo credit written as a paragraph of its own ("Zürich. Sursa foto: arhivă personală") belongs
+/// to the picture above it; without a picture it is a broken caption and goes.
+fn with_credits(blocks: Vec<Block>) -> Vec<Block> {
+    static CREDIT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)(?:surs[aă]\s+foto|foto|credit foto)\s*:\s*[^:]{2,80}$").unwrap());
+    let mut out: Vec<Block> = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        match (&block, out.last_mut()) {
+            (Block::Paragraph { text }, last) if text.chars().count() <= 220 && CREDIT.is_match(text) => {
+                if let Some(Block::Image { caption: caption @ None, .. }) = last {
+                    *caption = clean_caption(Some(text));
+                }
+            }
+            _ => out.push(block),
         }
     }
     out
+}
+
+/// The lead is often the first sentence of the text again, sometimes with a credit added: the longer
+/// of the two stays. Also drops a paragraph repeated right after itself.
+fn without_repeats(blocks: Vec<Block>) -> Vec<Block> {
+    let mut out: Vec<Block> = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        if let Block::Paragraph { text } = &block {
+            let count = out.len();
+            // Key points or a photo may stand between the lead and its repetition.
+            let places = [count.checked_sub(1), (2..=4).contains(&count).then_some(0)];
+            let earlier = places.into_iter().flatten().find(|&i| matches!(&out[i], Block::Paragraph { text: t } if is_repeat(t, text)));
+            if let Some(i) = earlier {
+                if let Block::Paragraph { text: t } = &out[i] {
+                    if text.chars().count() > t.chars().count() {
+                        out[i] = block;
+                    }
+                }
+                continue;
+            }
+        }
+        out.push(block);
+    }
+    out
+}
+
+fn is_repeat(a: &str, b: &str) -> bool {
+    let (a, b) = (fold(a), fold(b));
+    let (first, second): (Vec<&str>, Vec<&str>) = (a.split(' ').collect(), b.split(' ').collect());
+    let (short, long) = if first.len() <= second.len() { (&first, &second) } else { (&second, &first) };
+    if short.len() < 6 {
+        return first == second;
+    }
+    let words: HashSet<&str> = long.iter().copied().collect();
+    // "La Cluj vor fi 12 grade" after "La Iași vor fi 9 grade": same sentence, another fact.
+    if short.iter().any(|w| w.contains(char::is_numeric) && !words.contains(w)) {
+        return false;
+    }
+    let shared = short.iter().filter(|w| words.contains(*w)).count();
+    // Nearly every word of the shorter one, and no long new text in the longer one.
+    shared as f64 >= short.len() as f64 * 0.9 && long.len() as f64 <= short.len() as f64 * 1.5 + 4.0
+}
+
+/// Agerpres signs its texts inside the last paragraph: "… AGERPRES/(AS - redactor: …)".
+pub fn without_agency_credit(blocks: Vec<Block>) -> Vec<Block> {
+    static CREDIT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s*\(?AGERPRES\s*[/,]?\s*\((?:[^()]|\([^()]*\))*\)?\s*$").unwrap());
+    let cut = |block: Block| match block {
+        Block::Paragraph { text } => {
+            let kept = CREDIT.find(&text).map_or(text.as_str(), |m| &text[..m.start()]);
+            (kept.chars().count() > 1).then(|| Block::Paragraph { text: kept.to_string() })
+        }
+        other => Some(other),
+    };
+    blocks.into_iter().filter_map(cut).collect()
 }
 
 // ---------- Editorial image filter ----------
@@ -209,7 +292,9 @@ pub fn is_editorial_image(url: &str, width: Option<u32>, height: Option<u32>, at
     if [".svg", ".gif", ".ico"].iter().any(|e| path.ends_with(e)) {
         return false;
     }
-    let tokens: HashSet<&str> = path.split(|c: char| !c.is_alphanumeric()).filter(|t| !t.is_empty()).collect();
+    // Photos received over WhatsApp keep the app's file name ("WhatsApp-Image-2025-09-08…").
+    let name = path.replace("whatsapp-image", "photo");
+    let tokens: HashSet<&str> = name.split(|c: char| !c.is_alphanumeric()).filter(|t| !t.is_empty()).collect();
     if BLOCKED_TOKENS.iter().any(|t| tokens.contains(t)) {
         return false;
     }

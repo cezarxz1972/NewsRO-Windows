@@ -20,6 +20,9 @@ pub enum SegmentId {
     Lead,
     /// Index into `ExtractedArticle::blocks`.
     Block(usize),
+    /// A cell of a table, a line of a box or a side of a post: the block and the place in its
+    /// [`Block::text_parts`].
+    Part(usize, usize),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,12 +48,9 @@ pub fn segments(title: &str, lead: Option<&str>, blocks: &[Block]) -> Vec<Segmen
         out.push(Segment { id: SegmentId::Lead, text: lead.to_string() });
     }
     for (i, b) in blocks.iter().enumerate() {
-        let text = match b {
-            Block::Paragraph { text } | Block::Heading { text } | Block::Quote { text } | Block::ListItem { text } => Some(text.clone()),
-            Block::Image { caption, .. } => caption.clone().filter(|c| !c.is_empty()),
-        };
-        if let Some(text) = text {
-            out.push(Segment { id: SegmentId::Block(i), text });
+        let has_parts = matches!(b, Block::Table { .. } | Block::Callout { .. } | Block::EmbedCard { .. });
+        for (part, text) in b.text_parts().into_iter().enumerate().filter(|(_, t)| !t.is_empty()) {
+            out.push(Segment { id: if has_parts { SegmentId::Part(i, part) } else { SegmentId::Block(i) }, text: text.to_string() });
         }
     }
     out

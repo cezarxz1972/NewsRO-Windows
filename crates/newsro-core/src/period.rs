@@ -47,7 +47,11 @@ impl Period {
 
     /// A day, a week or a month: short enough to read every story of it.
     pub fn is_about_a_month(self) -> bool {
-        self.start().zip(self.end()).is_some_and(|(start, end)| end - start <= 32 * 24 * 3_600_000)
+        self.spans_at_most(32)
+    }
+
+    pub fn spans_at_most(self, days: i64) -> bool {
+        self.start().zip(self.end()).is_some_and(|(start, end)| end - start <= days * 24 * 3_600_000)
     }
 
     /// Midnight that opens the period (None = no lower bound).

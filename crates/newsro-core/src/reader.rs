@@ -3,6 +3,7 @@
 //! not print stay unknown (their own page decides), and a page that did not load is a failure that
 //! can be asked for again, never "no results".
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -16,7 +17,7 @@ use crate::author::best_author;
 use crate::dates::CalendarDay;
 use crate::feed::{feed_articles, parse_feed};
 use crate::model::{Article, Source};
-use crate::net::{Http, NetError, MAX_TEXT};
+use crate::net::{Http, NetError, MAX_TEXT, NOTICEABLE_WAIT};
 use crate::parse::{article_from_listing, search_listing_items, wordpress_articles};
 use crate::period::{Period, EARLIEST_YEAR};
 use crate::plan::{self, encode, ArchiveRoute, Cursor, Endpoint, Format, Kind, Listing, Lookups, Plan, Position, Query};
@@ -66,6 +67,10 @@ pub trait Fetch: Send + Sync {
     fn prefix<'a>(&'a self, url: &'a str, max: usize) -> Answer<'a, Vec<u8>>;
     /// None: the copy at hand is still good.
     fn if_changed<'a>(&'a self, url: &'a str, known: &'a Validators) -> Answer<'a, Option<(Vec<u8>, Validators)>>;
+    /// About how long before a request for this address may start.
+    fn expected_wait(&self, _url: &str) -> Duration {
+        Duration::ZERO
+    }
 }
 
 /// Pages of an archive leave spaced out (see [`Http::wait_paced`]); the wait does not count
@@ -73,6 +78,8 @@ pub trait Fetch: Send + Sync {
 pub struct Paced {
     pub http: Http,
     pub budget: Duration,
+    /// Pages of a site's allowance this reader leaves to others (see [`crate::gate::COURTESY`]).
+    pub spare: usize,
 }
 
 /// How long a page waits before it is asked for once more after "too many requests", a server out
@@ -88,7 +95,7 @@ impl Paced {
     {
         let mut is_first = true;
         loop {
-            self.http.wait_paced(url).await;
+            self.http.wait_paced(url, self.spare).await;
             let answer = tokio::time::timeout(limit, work()).await;
             let error = match answer {
                 Ok(Ok(found)) => return Ok(found),
@@ -116,6 +123,10 @@ impl Fetch for Paced {
 
     fn if_changed<'a>(&'a self, url: &'a str, known: &'a Validators) -> Answer<'a, Option<(Vec<u8>, Validators)>> {
         Box::pin(self.ask(url, Duration::from_secs(31), move || self.http.get_if_changed(url, known, MAX_SITEMAP)))
+    }
+
+    fn expected_wait(&self, url: &str) -> Duration {
+        self.http.gate().pause(url, self.spare, crate::dates::now_ms())
     }
 }
 
@@ -178,7 +189,7 @@ struct Reading {
     was_missing: bool,
 }
 
-type PlanKey = (Source, Vec<String>, MatchMode, Period, bool);
+type PlanKey = (Source, Vec<String>, MatchMode, Period, bool, BTreeSet<String>, bool);
 
 pub struct ArchiveReader {
     fetch: Arc<dyn Fetch>,
@@ -226,7 +237,7 @@ impl ArchiveReader {
         let state = |cursor: &Cursor| if cursor.next(&plan, true).is_some() { State::HasMore } else { State::Complete };
         let mut did_read = false;
         for _ in 0..MAX_ROUTES_PER_STEP {
-            let Some(index) = cursor.next(&plan, deep) else { break };
+            let Some(index) = cursor.next(&plan, deep).map(|next| self.ready(next, &cursor, &plan, deep)) else { break };
             did_read = true;
             match self.read(&plan.routes[index], source, query.period, &mut cursor.positions[index], now).await {
                 Err(reason) => return failed(cursor, reason),
@@ -242,6 +253,15 @@ impl ArchiveReader {
             }
         }
         Step { articles: Some(Vec::new()), state: state(&cursor), cursor, note: None, did_read }
+    }
+
+    /// While the site must be left alone for a while, a route that asks nothing of its pages (the
+    /// sitemaps, mostly on disk already) goes first, so the wait is not spent looking at nothing.
+    fn ready(&self, next: usize, cursor: &Cursor, plan: &Plan, deep: bool) -> usize {
+        let Kind::Listing(listing) = &plan.routes[next].kind else { return next };
+        let waits = (listing.endpoints)(1).first().is_some_and(|e| self.fetch.expected_wait(&e.url) > NOTICEABLE_WAIT);
+        let is_ready = |i: &usize| !cursor.positions[*i].is_done && (deep || !plan.routes[*i].is_deep) && matches!(plan.routes[*i].kind, Kind::Sitemaps { .. });
+        if waits { (0..plan.routes.len()).find(is_ready).unwrap_or(next) } else { next }
     }
 
     async fn read(&self, route: &ArchiveRoute, source: Source, period: Period, position: &mut Position, now: i64) -> Result<Reading, String> {
@@ -281,6 +301,7 @@ impl ArchiveReader {
                 position.page = position.page.max(found.page);
                 if !found.reaches_period {
                     position.is_done = true;
+                    position.is_missing = !found.exists;
                     return Ok(Reading::default());
                 }
             }
@@ -302,6 +323,7 @@ impl ArchiveReader {
                 }
                 Outcome::Missing => {
                     position.is_done = true;
+                    position.is_missing = page == 1;
                     if page == 1 {
                         return Ok(Reading { was_missing: true, ..Default::default() });
                     }
@@ -493,14 +515,14 @@ impl ArchiveReader {
     // ---------- Plans and lookups ----------
 
     async fn plan(&self, source: Source, query: &Query, signed: &[String], now: i64) -> Result<Arc<Plan>, Refusal> {
-        let key: PlanKey = (source, terms(&query.text), query.mode, query.period, query.sort == Sort::Relevance);
+        let key: PlanKey = (source, terms(&query.text), query.mode, query.period, query.sort == Sort::Relevance, query.subsites.clone(), query.is_browsing);
         // The routes must stay the same while a search goes on: a cursor counts them.
         if let Some((_, read, plan)) = lock(&self.plans).iter_mut().find(|(k, read, _)| *k == key && read.elapsed() < PLAN_FRESH) {
             *read = Instant::now();
             return Ok(plan.clone());
         }
         let is_author = query.mode == MatchMode::Author;
-        let lookups = if is_author || source == Source::Protv { self.look_up(source, query.text.trim(), is_author, signed, now).await? } else { Lookups::default() };
+        let lookups = if !query.is_browsing && (is_author || source == Source::Protv) { self.look_up(source, query.text.trim(), is_author, signed, now).await? } else { Lookups::default() };
         let plan = Arc::new(plan::plan(source, query, &lookups, now));
         let mut plans = lock(&self.plans);
         plans.retain(|(k, ..)| *k != key);

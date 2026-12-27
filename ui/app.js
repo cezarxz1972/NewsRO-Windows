@@ -636,6 +636,37 @@ async function toggleSaved(article) {
   } catch (e) { toast(String(e)); }
 }
 
+const PLATFORMS = { youtube: 'YouTube', facebook: 'Facebook', x: 'X (Twitter)', instagram: 'Instagram', tiktok: 'TikTok' };
+const FIGURE = /^[+\-−#]?\d[\d.,\s:/]*\s*(?:%|lei|euro|€|\$)?$/;
+/** A part of a table, box or post, numbered as `Block::text_parts` does: the find bar marks it. */
+const part = (i, n) => `data-seg="b${i}.${n}"`;
+
+function blockWords(b) {
+  const parts = b.type === 'image' ? [] : b.type === 'table' ? [...b.headers, ...b.rows.flat()] : b.type === 'callout' ? [b.title, ...b.lines] : b.type === 'embedCard' ? [b.title, b.excerpt] : [b.text];
+  return parts.reduce((n, t) => n + (t ? t.split(/\s+/).length : 0), 0);
+}
+
+function tableHtml({ headers, rows }, i) {
+  const width = rows[0].length;
+  // Columns of figures read best aligned to the right.
+  const isFigures = Array.from({ length: width }, (_, c) => {
+    const values = rows.map((r) => r[c]).filter(Boolean);
+    return values.length > 0 && values.filter((v) => FIGURE.test(v)).length * 5 >= values.length * 4;
+  });
+  const row = (cells, tag, first) => `<tr>${cells.map((t, c) => `<${tag}${isFigures[c] ? ' class="num"' : ''}${tag === 'th' ? ' scope="col"' : ''} ${part(i, first + c)}>${esc(t)}</${tag}>`).join('')}</tr>`;
+  const head = headers.length ? `<thead>${row(headers, 'th', 0)}</thead>` : '';
+  return `<div class="table-box" tabindex="0" role="region" aria-label="Tabel cu ${rows.length} rânduri și ${width} coloane"><table>${head}<tbody>${rows.map((r, n) => row(r, 'td', headers.length + n * width)).join('')}</tbody></table></div>`;
+}
+
+function calloutHtml({ title, lines }, i) {
+  return `<aside class="info">${title ? `<strong ${part(i, 0)}>${esc(title)}</strong>` : ''}${lines.map((l, n) => `<p ${part(i, n + (title ? 1 : 0))}>${esc(l)}</p>`).join('')}</aside>`;
+}
+
+/** Somebody else's post: a static card, nothing is loaded from the platform. */
+function postHtml({ platform, title, excerpt, url }, i) {
+  return `<div class="post"><span class="post-from">${esc(PLATFORMS[platform] ?? platform)}</span><strong ${part(i, 0)}>${esc(title)}</strong>${excerpt ? `<p ${part(i, 1)}>${esc(excerpt)}</p>` : ''}<button class="btn" data-out="${esc(url)}">Deschide pe ${esc(PLATFORMS[platform] ?? 'site')} ↗</button></div>`;
+}
+
 /** Headline, byline and text of an opened article: the Reader shows it, and so does the pane beside it. */
 function articleParts({ article, content }) {
   const loading = content == null;
@@ -662,11 +693,14 @@ function articleParts({ article, content }) {
         case 'quote': return `<blockquote data-seg="b${i}">${esc(b.text)}</blockquote>`;
         case 'listItem': return `<li data-seg="b${i}">${esc(b.text)}</li>`;
         case 'image': return `<figure><img src="${wideThumb(b.url)}" alt="" loading="lazy" decoding="async">${b.caption ? `<figcaption data-seg="b${i}">${esc(b.caption)}</figcaption>` : ''}</figure>`;
+        case 'table': return tableHtml(b, i);
+        case 'callout': return calloutHtml(b, i);
+        case 'embedCard': return postHtml(b, i);
         default: return '';
       }
     }).join('');
   }
-  const minutes = content?.blocks ? Math.max(1, Math.round(content.blocks.reduce((n, b) => n + (b.text ? b.text.split(/\s+/).length : 0), 0) / 220)) : 0;
+  const minutes = content?.blocks ? Math.max(1, Math.round(content.blocks.reduce((n, b) => n + blockWords(b), 0) / 220)) : 0;
   const edited = outletEdit(article);
   const head = `<h1 data-seg="t">${esc(content?.title || article.title)}</h1>
     <div class="byline">${author ? `<span class="author link" data-author="${esc(author)}" title="Toate articolele autorului">${esc(author)}</span><span>·</span>` : ''}<span title="${esc(timesTooltip(article))}">${esc(dateText)}</span>${edited ? `<span>· Actualizat ${esc(stamp(edited))}</span>` : ''}${minutes ? `<span>· ${minutes} min</span>` : ''}</div>`;
@@ -954,6 +988,8 @@ function bind() {
     hideMenu(e);
     const au = e.target.closest('[data-author]');
     if (au) { e.stopPropagation(); searchAuthor(au.dataset.author); return; }
+    const out = e.target.closest('[data-out]');
+    if (out) { openExternal(out.dataset.out); return; }
     const flt = e.target.closest('[data-filter]');
     if (flt) { toggleFilter(flt.dataset.filter); return; }
     const nav = e.target.closest('[data-view]');

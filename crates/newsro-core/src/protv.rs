@@ -1,13 +1,15 @@
 //! The all-time archive of Știrile ProTV (stirileprotv.ro), checked live in December 2026, and the
 //! sitemap volumes it shares with the other outlets.
 //!
+//! - **"Ultimele știri"** `/ultimele-stiri/?page=N`: every story back to July 2008, 48 a page; see
+//!   [`crate::protv_list`].
 //! - **Author pages** `/autor/<nume-prenume>/?page=N`: 48 stories per page, newest first, exact
 //!   times, back to November 2020 (older stories are signed only by the desk). Past the last page
 //!   the site answers 404.
 //! - **Topic pages** `/stiri-despre/<subiect>/?page=N`: same layout, back to 2008; the site's
 //!   20,000 topics are in `/sitemap-tags.xml`. Reporters often have one from before their author
 //!   page starts.
-//! - **Sections** `/stiri/<secțiune>/?page=N`: every story of a section, 48 a page, back to 2008.
+//! - **Parts of the site** `/stiri/<secțiune>/?page=N`: 48 a page; see [`crate::subsites`].
 //! - **Monthly sitemaps** `/sitemap/YYYY.MM.xml`, January 2017 to today: address and time only.
 //!   Words are matched in the address, which is the headline without diacritics.
 //! - **Author list** `/sitemap-authors.xml`: finds "Saghin" → `sabrina-saghin`.
@@ -15,7 +17,7 @@
 //! - `/cautare/…` is off limits to programs in the site's robots.txt, so it is not used.
 //!
 //! Its sister site in the Republic of Moldova (protv.md and everything under it) is another
-//! newsroom and never part of this archive; see [`is_foreign`].
+//! newsroom and never part of this archive; see [`is_foreign`] and [`crate::subsites::is_allowed`].
 
 use std::collections::HashSet;
 use std::sync::LazyLock;
@@ -23,6 +25,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use crate::archive::{is_article_url, protv_sitemap_url, SitemapEntry};
+use crate::subsites::is_allowed;
 use crate::dates::CalendarDay;
 use crate::model::{Article, Precision, Source};
 use crate::parse::{make_article, ArticleInput};
@@ -63,9 +66,75 @@ pub fn is_foreign(url: &str) -> bool {
     url.contains("protv.md") && parsed.query_pairs().any(|(_, value)| is_foreign_target(&value))
 }
 
+/// A story of Știrile ProTV itself.
+pub fn is_story(url: &str) -> bool {
+    is_allowed(url) && url::Url::parse(url).is_ok_and(|u| is_story_path(u.path()))
+}
+
+/// Pages of the site that hold lists or notices, never a story.
+const OTHER_PAGES: [&str; 12] = [
+    "/video/", "/stiri-despre/", "/autor/", "/autori/", "/cautare/", "/tag/", "/taguri/", "/ultimele-stiri/", "/sitemap", "/img/", "/build/", "/rss",
+];
+
+/// `/stiri/politic/titlul-stirii.html`, and `/titlul-stirii.html` for the stories published outside
+/// any section (some every year since 2009). Notices such as `/contact.html` have no headline in
+/// their address.
+pub fn is_story_path(path: &str) -> bool {
+    if !path.ends_with(".html") || OTHER_PAGES.iter().any(|p| path.starts_with(p)) {
+        return false;
+    }
+    let mut parts = path.split('/').filter(|p| !p.is_empty()).rev();
+    parts.next().is_some_and(|last| parts.next().is_some() || last.split('-').filter(|w| !w.is_empty()).count() >= 4)
+}
+
+// ---------- Dates ----------
+
+/// The first day the site's own lists reach. The handful of stories below it carry stand-ins
+/// ("2000-01-01", "2007-01-01").
+pub fn first_day() -> CalendarDay {
+    day(2008, 7, 28)
+}
+
+/// Until the end of 2010 the site kept only the day of a story: its time always reads 00:00, or
+/// 01:00 in 2008.
+pub fn first_exact_day() -> CalendarDay {
+    day(2011, 1, 1)
+}
+
+/// A date as the site gives it, with how much of it is real: "2010-05-14T00:00:00" is a day, not
+/// midnight, and a date from before the site's first story is none at all. Dates of other sites
+/// are returned as they are.
+pub fn settled(date: (i64, Precision), url: &str) -> Option<(i64, Precision)> {
+    let (at, precision) = date;
+    if at >= first_exact_day().start() || !is_allowed(url) {
+        return Some(date);
+    }
+    if at < first_day().start() {
+        return None;
+    }
+    let of = CalendarDay::containing(at);
+    let is_day_only = precision <= Precision::Day || matches!(at - of.start(), 0 | 3_600_000);
+    Some(if is_day_only { (of.noon(), Precision::Day) } else { date })
+}
+
+/// Until its author pages begin the site signed every story "Redacția Știrile ProTV": there is no
+/// byline to look for on its page.
+pub fn first_signed_day() -> CalendarDay {
+    day(2020, 11, 1)
+}
+
+pub fn is_unsigned(article: &Article) -> bool {
+    article.source == Source::Protv && article.has_verified_date() && article.published_at < first_signed_day().start()
+}
+
+/// Whether a story's page may say at what time it appeared, when only the day is known.
+pub fn may_tell_the_time(article: &Article) -> bool {
+    !(article.source == Source::Protv && article.has_verified_date() && article.published_at < first_exact_day().start())
+}
+
 // ---------- Addresses ----------
 
-fn paged(url: String, page: u32) -> String {
+pub(crate) fn paged(url: String, page: u32) -> String {
     if page > 1 { format!("{url}?page={page}") } else { url }
 }
 
@@ -75,11 +144,6 @@ pub fn author_url(slug: &str, page: u32) -> String {
 
 pub fn topic_url(slug: &str, page: u32) -> String {
     paged(format!("{HOME}/stiri-despre/{slug}/"), page)
-}
-
-/// `/stiri/politic/?page=N`: every story of a section, 48 a page, exact times, back to 2008.
-pub fn section_url(section: &str, page: u32) -> String {
-    paged(format!("{HOME}/stiri/{section}/"), page)
 }
 
 /// "Arhiva video": every clip the site ever published, 23 a page, newest first, back to 2008. Its
@@ -92,7 +156,7 @@ pub fn video_archive_url(page: u32) -> String {
 fn slugs_under(folder: &str, entries: &[SitemapEntry]) -> Vec<String> {
     entries
         .iter()
-        .filter(|e| !is_foreign(&e.url))
+        .filter(|e| is_allowed(&e.url))
         .filter_map(|e| {
             let parsed = url::Url::parse(&e.url).ok()?;
             let parts: Vec<&str> = parsed.path().split('/').filter(|p| !p.is_empty()).collect();
@@ -147,28 +211,12 @@ pub fn topics(known: &[String], words: &[String]) -> Topics {
 
 // ---------- Where a day is in the long listings ----------
 
-/// The sections that hold most of the stories from before the sitemaps, with their length in
-/// December 2026.
-pub const SECTIONS: [(&str, u32); 3] = [("actualitate", 3050), ("international", 2805), ("politic", 653)];
-/// Every section, for reading a whole month from before the sitemaps.
-pub const ALL_SECTIONS: [(&str, u32); 6] = [SECTIONS[0], SECTIONS[1], SECTIONS[2], ("social", 664), ("financiar", 494), ("sport", 206)];
-
 fn measured_day() -> i64 {
     day(2026, 12, 24).start()
 }
 
-/// About where an instant is in a section, so that finding it takes a few pages, not ten. Measured
-/// on "actualitate": December 2014 is on page 2400 of 3050, summer 2008 on the last one.
-pub fn section_page(at: i64, pages: u32, now: i64) -> u32 {
-    let (measured, middle, first) = (measured_day() as f64, day(2014, 12, 9).start() as f64, day(2008, 7, 1).start() as f64);
-    let (at, now, pages) = (at as f64, now as f64, f64::from(pages));
-    let share = if at >= middle { 0.787 * (measured - at) / (measured - middle) } else { 0.787 + 0.213 * (middle - at) / (middle - first) };
-    // New stories push every page further back.
-    let new_pages = pages * 0.787 * (now - measured) / (measured - middle);
-    ((pages * share.clamp(0.0, 1.0) + new_pages.max(0.0)) as u32).max(1)
-}
-
-/// The same for the video archive: 2017 begins about page 7020, and every earlier year takes 754.
+/// About where an instant is in the video archive, so that finding it takes a few pages, not ten:
+/// 2017 begins about page 7020, and every earlier year takes 754.
 pub fn video_archive_page(at: i64, now: i64) -> u32 {
     let turn = first_sitemap_day().start();
     let pace = 7020.0 / (measured_day() - turn) as f64;
@@ -181,13 +229,7 @@ pub fn video_archive_page(at: i64, now: i64) -> u32 {
 
 /// `https://stirileprotv.ro/video/play/<slug>/`
 pub fn is_video_page(url: &str) -> bool {
-    url::Url::parse(url).is_ok_and(|u| u.path().starts_with("/video/play/") && u.host_str().is_some_and(is_own_host)) && !is_foreign(url)
-}
-
-/// stirileprotv.ro itself or a site under it.
-pub fn is_own_host(host: &str) -> bool {
-    let host = host.trim_end_matches('.').to_ascii_lowercase();
-    host == "stirileprotv.ro" || host.ends_with(".stirileprotv.ro")
+    is_allowed(url) && url::Url::parse(url).is_ok_and(|u| u.path().starts_with("/video/play/"))
 }
 
 /// Clip pages print "Video - " before the headline.
@@ -238,13 +280,18 @@ pub fn upload_day(picture: &str) -> Option<CalendarDay> {
 
 /// The monthly sitemaps that overlap a period, newest first.
 pub fn sitemap_volumes(period: Period, now: i64) -> Vec<Volume> {
-    let (today, first) = (CalendarDay::containing(now), first_sitemap_day());
+    months(first_sitemap_day(), period, now, protv_sitemap_url)
+}
+
+/// One file per month of the period, newest first, from the `first` month there is.
+pub fn months(first: CalendarDay, period: Period, now: i64, url: impl Fn(CalendarDay) -> String) -> Vec<Volume> {
+    let today = CalendarDay::containing(now);
     let newest = period.last_day().map_or(today, |d| d.min(today));
     let oldest = period.first_day().map_or(first, |d| d.max(first));
     let mut out = Vec::new();
     let mut month = CalendarDay { day: 1, ..newest };
     while month.last_of_month() >= oldest {
-        out.push(Volume { urls: vec![protv_sitemap_url(month)], first: month, last: month.last_of_month() });
+        out.push(Volume { urls: vec![url(month)], first: month, last: month.last_of_month() });
         month = CalendarDay { day: 1, ..month.adding(-1) };
     }
     out
@@ -299,5 +346,46 @@ impl Volume {
                 a
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stories_are_told_from_lists_and_notices() {
+        for url in [
+            "https://stirileprotv.ro/stiri/politic/un-titlu.html", "https://stirileprotv.ro/ce-ar-putea-face-romania-cu-aurul.html",
+            "https://stirileprotv.ro/locale/29/autoturismele-second-hand.html", "http://www.stirileprotv.ro/exclusiv/stirile-tale/titlu.html",
+        ] {
+            assert!(is_story(url), "{url}");
+        }
+        for url in [
+            "https://stirileprotv.ro/contact.html", "https://stirileprotv.ro/termeni-si-conditii.html", "https://stirileprotv.ro/stiri/politic/",
+            "https://stirileprotv.ro/video/play/un-titlu-de-clip/", "https://stirileprotv.ro/autor/paula-herlo/", "https://stirileprotv.ro/ultimele-stiri/?page=4",
+            "https://protv.md/stiri/politic/un-titlu.html", "https://stirileprotv.ro/redirect/a-b-c-d.html?url=https://protv.md/a.html",
+            "https://adevarul.ro/stiri/politic/un-titlu.html", "https://cautare.stirileprotv.ro/stiri/politic/un-titlu.html",
+        ] {
+            assert!(!is_story(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn the_first_years_keep_only_the_day() {
+        let url = "https://stirileprotv.ro/stiri/social/un-titlu.html";
+        let read = |text: &str| settled(crate::dates::parse_romanian_date(text).unwrap(), url);
+        assert_eq!(read("2010-04-28T00:00:00+03:00"), Some((day(2010, 4, 28).noon(), Precision::Day)));
+        // The summer of 2008 reads 01:00 on every story.
+        assert_eq!(read("2008-09-02T01:00:00+03:00"), Some((day(2008, 9, 2).noon(), Precision::Day)));
+        // Stand-ins of the site, from before it had any news.
+        assert_eq!(read("2000-01-01T00:00:00+02:00"), None);
+        assert_eq!(read("2007-01-01T01:01:00+02:00"), None);
+        // Real times stay, and so does a real midnight later on.
+        let exact = read("2012-05-14T17:28:00+03:00").unwrap();
+        assert_eq!((exact.1, CalendarDay::containing(exact.0)), (Precision::Second, day(2012, 5, 14)));
+        assert_eq!(read("2015-04-28T00:00:00+03:00"), Some((day(2015, 4, 28).start(), Precision::Second)));
+        let elsewhere = (day(2010, 4, 28).start(), Precision::Second);
+        assert_eq!(settled(elsewhere, "https://www.digi24.ro/a"), Some(elsewhere));
     }
 }

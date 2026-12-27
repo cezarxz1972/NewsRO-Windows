@@ -58,7 +58,8 @@ pub fn extract(blocks: &[Block]) -> Vec<Quote> {
                     inner
                 }
             }
-            Block::Heading { .. } | Block::Image { .. } => Vec::new(),
+            Block::Callout { lines, .. } => lines.iter().flat_map(|l| from_text(l)).collect(),
+            _ => Vec::new(),
         };
         quotes.extend(found.into_iter().filter(|q| seen.insert(crate::revisions::key(&q.text))));
     }

@@ -225,6 +225,29 @@ await check('The Reader menu', async (page) => {
   await until(page, () => document.querySelector('#reader-save').classList.contains('on'));
 });
 
+await check('Tables, boxes and posts are part of the text', async (page) => {
+  await page.evaluate(() => {
+    const content = backend.answers.get_article({ url: backend.stories[0].lead.url }).content;
+    content.blocks.splice(1, 0,
+      { type: 'table', headers: ['Județ', 'Sumă'], rows: [['Cluj', '12,5 lei'], ['Iași <1>', '9 lei']] },
+      { type: 'callout', title: 'De știut', lines: ['Plata se face online.'] },
+      { type: 'embedCard', platform: 'x', title: 'Ion Pop (@ionpop)', excerpt: 'Un mesaj „public”.', url: 'https://x.com/ionpop/status/1' });
+    backend.answers.get_article = () => ({ content, updated: null, saved: false, offline: false });
+    backend.answers.find_in_article = () => [{ segment: { kind: 'part', index: [1, 4] }, start: 0, len: 4 }, { segment: { kind: 'part', index: [2, 1] }, start: 0, len: 5 }];
+  });
+  await openStory(page, 0);
+  same(await page.$$eval('#reader-body th, #reader-body td', (all) => all.map((c) => c.textContent)), ['Județ', 'Sumă', 'Cluj', '12,5 lei', 'Iași <1>', '9 lei'], 'cells');
+  same(await page.$$eval('#reader-body tr > .num', (all) => all.length), 3, 'the column of figures');
+  await page.keyboard.press('Control+f');
+  await page.fill('#find-input', 'iasi');
+  await until(page, () => document.querySelectorAll('#reader-body mark').length === 2);
+  same(await page.$$eval('#reader-body mark', (all) => all.map((m) => m.textContent)), ['Iași', 'Plata'], 'words found');
+  await page.locator('.post').scrollIntoViewIfNeeded();
+  await shot(page, 'tabel-si-postare');
+  await page.click('.post button');
+  same(await asked(page, 'open_external'), [{ url: 'https://x.com/ionpop/status/1' }], 'the post opens outside');
+});
+
 await check('Shortcuts move between pages', async (page) => {
   for (const [key, v] of [['2', 'briefing'], ['5', 'latest'], ['6', 'saved'], [',', 'settings'], ['1', 'today']]) {
     await page.keyboard.press(`Control+${key}`);

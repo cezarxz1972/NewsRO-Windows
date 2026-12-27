@@ -164,7 +164,7 @@ pub fn make_article(input: ArticleInput) -> Article {
         published_at: input.published_at,
         author: input.author,
         precision: None,
-        previous_title: None, previous_summary: None, content_updated_at: None, outlet_updated_at: None, has_video: None, video_duration: None, tagged_person: None,
+        previous_title: None, previous_summary: None, content_updated_at: None, outlet_updated_at: None, has_video: None, video_duration: None, tagged_person: None, archived_copy_url: None,
     }
 }
 
@@ -542,6 +542,13 @@ pub struct ListingItem {
 /// Search / author / topic result pages: sidebar widgets, navigation, footers and app-download
 /// banners are removed before any link is extracted (see [`crate::hygiene::main_content`]).
 pub fn search_listing_items(html: &str, source: Source) -> Vec<ListingItem> {
+    // Every list of Știrile ProTV is made of the same cards; its homepage is not.
+    if source == Source::Protv {
+        let cards = crate::protv_list::cards(html, now_ms());
+        if !cards.is_empty() {
+            return cards;
+        }
+    }
     let html = crate::hygiene::main_content(html);
     let spans = match source {
         Source::Digi24 => spans_of(&html, source, &DIGI24_ALL_SECTIONS),
@@ -555,6 +562,12 @@ pub fn search_listing_items(html: &str, source: Source) -> Vec<ListingItem> {
 
 /// Search-result and "latest" listing pages → items with dates and bylines where shown.
 pub fn listing_items(html: &str, source: Source) -> Vec<ListingItem> {
+    if source == Source::Protv {
+        let cards = crate::protv_list::cards(html, now_ms());
+        if !cards.is_empty() {
+            return cards;
+        }
+    }
     items_of(html, source, article_spans(html, source), false)
 }
 
@@ -563,7 +576,7 @@ fn items_of(html: &str, source: Source, spans: Vec<Span>, marks_videos: bool) ->
     let images = homepage_images(html, source, &spans);
     let mut seen = HashSet::new();
     let mut out = Vec::new();
-    for a in spans.iter().filter(|a| !crate::protv::is_foreign(&a.url)) {
+    for a in spans.iter().filter(|a| source != Source::Protv || crate::protv::is_story(&a.url)) {
         let Some((title, _)) = titles.get(&a.url) else { continue };
         let title = &crate::hygiene::clean_listing_title(title);
         if title.chars().count() < 15 || !seen.insert(canonical(&a.url)) {
@@ -571,7 +584,8 @@ fn items_of(html: &str, source: Source, spans: Vec<Span>, marks_videos: bool) ->
         }
         let ranges: Vec<_> = a.ranges.iter().take(2).copied().collect();
         let own: Vec<&str> = ranges.iter().map(|&(s, e)| cut(html, s, e)).collect();
-        let printed = |t: &str| listing_date(t, title).filter(|d| CalendarDay::containing(d.0) <= CalendarDay::containing(now_ms()));
+        let settled = |d| if source == Source::Protv { crate::protv::settled(d, &a.url) } else { Some(d) };
+        let printed = |t: &str| listing_date(t, title).and_then(settled).filter(|d| CalendarDay::containing(d.0) <= CalendarDay::containing(now_ms()));
         // Many cards print the date above the headline: look a little before the link too.
         let wide = |&(s, e): &(usize, usize)| {
             let start = s - before_link(html, s, 400).len();

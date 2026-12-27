@@ -10,6 +10,7 @@ use newsro_core::period::{older_years, recent_years, Period};
 use newsro_core::plan::Query;
 use newsro_core::research::{self, Command, Snapshot};
 use newsro_core::search::{MatchMode, Sort};
+use newsro_core::subsites;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
@@ -42,12 +43,18 @@ pub struct QueryArg {
     sort: Sort,
     sources: Vec<String>,
     video_only: bool,
+    /// Parts of the Știrile ProTV site; none means all of it.
+    subsites: Vec<String>,
 }
 
 impl QueryArg {
     pub fn read(self) -> Query {
+        let text: String = self.text.trim().chars().take(120).collect();
         Query {
-            text: self.text.trim().chars().take(120).collect(),
+            // Without words, everything published in the period is wanted.
+            is_browsing: text.is_empty() && !self.period.is_all(),
+            subsites: subsites::known(self.subsites),
+            text,
             mode: self.mode,
             period: self.period,
             sort: self.sort,
@@ -70,7 +77,7 @@ struct Update {
 pub fn research_start(app: AppHandle, state: State<'_, AppState>, token: u64, query: QueryArg, deep: Option<bool>) {
     let query = query.read();
     let mut slot = state.research.slot();
-    if query.text.is_empty() {
+    if query.text.is_empty() && !query.is_browsing {
         *slot = None;
         return;
     }

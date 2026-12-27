@@ -70,7 +70,14 @@ pub fn get_timeline(state: State<'_, AppState>, article: Option<Article>, query:
         Some(a) => store.topic_timeline(&a),
         None => {
             let query = query.unwrap_or_default().read();
-            let filter = Filter { mode: query.mode, sources: &query.sources, period: query.period, video_only: query.video_only };
+            let filter = Filter {
+                mode: query.mode,
+                sources: &query.sources,
+                period: query.period,
+                video_only: query.video_only,
+                subsites: query.subsites.clone(),
+                is_browsing: query.is_browsing,
+            };
             store.search_timeline(&query.text, &filter)
         }
     }

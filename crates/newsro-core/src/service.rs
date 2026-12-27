@@ -201,7 +201,7 @@ impl Engine {
     /// its `sitemaps`; without one nothing is kept on disk.
     pub fn new(store: Arc<Store>, cache_dir: Option<&Path>, config: EngineConfig) -> Engine {
         let http = Http::new(config.source_budget);
-        let paced = Arc::new(Paced { http: http.clone(), budget: config.source_budget });
+        let paced = Arc::new(Paced { http: http.clone(), budget: config.source_budget, spare: 0 });
         Engine::with_fetch(store, cache_dir, config, http, paced.clone(), paced)
     }
 

@@ -280,6 +280,18 @@ body.mica .reader { border-top-left-radius: 8px; }
 .reader-text figure { margin: 1.3em 0; }
 .reader-text figure img { width: 100%; height: auto; border-radius: 8px; background: var(--card-2); }
 .reader-text figcaption { font: 12.5px var(--font); color: var(--text-3); padding-top: 6px; }
+.table-box { overflow-x: auto; margin: 1.3em 0; border: 1px solid var(--sep); border-radius: 10px; background: var(--card); }
+.table-box table { width: 100%; border-collapse: collapse; font: 14px/1.45 var(--font); font-variant-numeric: tabular-nums; }
+.table-box th, .table-box td { min-width: 44px; max-width: 260px; padding: 8px 12px; text-align: left; vertical-align: top; border-top: 1px solid var(--sep); }
+.table-box thead th, .table-box tbody:first-child tr:first-child td { border-top: 0; }
+.table-box thead th { background: var(--card-2); font-weight: 650; }
+.table-box .num { text-align: right; }
+.reader-text .info, .reader-text .post { margin: 1.3em 0; padding: 14px 16px; border: 1px solid var(--sep); border-radius: 10px; background: var(--card); font: 15px/1.5 var(--font); }
+.reader-text .info { border-left: 3px solid var(--accent); }
+.reader-text .info strong, .reader-text .post strong { display: block; font-weight: 650; }
+.reader-text .info p, .reader-text .post p { margin: 6px 0 0; }
+.reader-text .post-from { display: block; margin-bottom: 4px; color: var(--text-3); font-size: 12px; }
+.reader-text .post .btn { margin-top: 10px; }
 .reader-links { display: flex; gap: 10px; padding: 8px 28px 0; }
 .coverage-list { margin: 30px 28px 0; }
 .coverage-list h3 { font: 700 12px var(--font); text-transform: uppercase; letter-spacing: 0.05em; color: var(--text-3); margin: 0 0 8px; }

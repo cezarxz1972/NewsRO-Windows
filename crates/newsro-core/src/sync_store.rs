@@ -110,7 +110,10 @@ pub(crate) fn write_shared_setting(conn: &Connection, key: &str, value: &str, no
     Store::write_setting(conn, key, value)?;
     let mut noted = false;
     for (name, value) in shared_settings(conn)? {
-        if !before.contains(&(name, value)) {
+        // The filters are saved together: a first save for another one leaves this one off, which is
+        // nobody's choice and must not undo the choice made on another computer.
+        let is_untouched = value == Value::Bool(false) && !before.iter().any(|b| b.0 == name);
+        if !is_untouched && !before.contains(&(name, value)) {
             note_change(conn, Kind::Setting, name, now)?;
             noted = true;
         }
@@ -164,6 +167,7 @@ fn article_from(v: &Value) -> Option<Article> {
     let date = |key: &str| v.get(key).and_then(date_from_mac);
     let (url, title) = (text("url").filter(|u| is_web(u))?, text("title")?);
     Some(Article {
+        archived_copy_url: None,
         id: text("id")?,
         source: Source::from_id(v.get("source")?.as_str()?)?,
         summary: text("summary").unwrap_or_default(),
@@ -193,6 +197,9 @@ fn block_value(block: &Block) -> Option<Value> {
         Block::Quote { text } => json!({ "quote": { "_0": text } }),
         Block::ListItem { text } => json!({ "listItem": { "_0": text } }),
         Block::Image { url, caption } => json!({ "image": object(vec![("_0", Some(address(url)?.into())), ("caption", caption.clone().map(Value::from))]) }),
+        Block::Table { headers, rows } => json!({ "table": { "headers": headers, "rows": rows } }),
+        Block::Callout { title, lines } => json!({ "callout": object(vec![("title", title.clone().map(Value::from)), ("lines", Some(json!(lines)))]) }),
+        Block::EmbedCard { platform, title, excerpt, url } => json!({ "embedCard": { "platform": platform, "title": title, "excerpt": excerpt, "url": address(url)? } }),
     })
 }
 
@@ -254,6 +261,8 @@ fn content_from(v: &Value) -> Option<ExtractedArticle> {
         gallery: v.get("gallery").and_then(Value::as_array).into_iter().flatten().filter_map(|u| u.as_str()).filter(|u| is_web(u)).map(str::to_string).collect(),
         video,
         method: v.get("method").and_then(|m| serde_json::from_value(m.clone()).ok()).unwrap_or(ExtractionMethod::SourceRules),
+        published_precision: None,
+        archived_copy_url: None,
     })
 }
 

@@ -584,10 +584,10 @@ fn a_topic_list_finds_the_right_topics() {
 
 #[test]
 fn where_a_year_begins_in_the_long_lists_measured_in_december_2026() {
-    let page_of = |y, m, d| protv::section_page(day(y, m, d).start(), 3050, day(2026, 12, 24).start());
-    assert_eq!(page_of(2014, 12, 9), 2400);
-    assert_eq!(page_of(2008, 7, 1), 3050);
-    assert_eq!(page_of(2026, 12, 24), 1);
+    let page_of = |y, m, d| newsro_core::protv_list::estimate(day(y, m, d).start(), day(2026, 12, 26).start());
+    assert!((10_110..=10_126).contains(&page_of(2012, 5, 15)), "{}", page_of(2012, 5, 15));
+    assert_eq!(page_of(2008, 7, 1), page_of(2008, 7, 28));
+    assert_eq!(page_of(2026, 12, 26), 1);
     let clips = |y| protv::video_archive_page(day(y, 1, 1).start(), day(2026, 12, 24).start());
     assert_eq!(clips(2017), 7020);
     assert!((9_000..9_600).contains(&clips(2014)), "{}", clips(2014));
