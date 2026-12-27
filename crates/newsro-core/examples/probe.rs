@@ -33,13 +33,29 @@ async fn main() {
     println!("{:?} feed {}", start.elapsed(), feed.stories.len());
     let latest = engine.load_latest().await;
     println!("{:?} latest {}", start.elapsed(), latest.items.len());
-    let pictures: Vec<(String, u32)> = latest.items.iter().filter_map(|a| a.image_url.clone()).map(|u| (u, 320)).collect();
-    println!("{} pictures", pictures.len());
-    if std::env::args().nth(1).is_some() { engine.prefetch_thumbnails(&pictures).await; }
-    println!("{:?} pictures done", start.elapsed());
+    // As in the app: cards on screen are read first, the rest in the background, and a new search
+    // calls off what is under way.
+    let items = latest.items.clone();
+    let digi: Vec<_> = items.iter().filter(|a| a.source == Source::Digi24).take(60).cloned().collect();
+    println!("{} of Digi24", digi.len());
+    let (e1, e2) = (engine.clone(), engine.clone());
+    let epoch = engine.begin_hydration();
+    let read = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (r1, r2) = (read.clone(), read.clone());
+    tokio::spawn(async move { e1.hydrate(items, None, epoch, move |_| { r1.fetch_add(1, std::sync::atomic::Ordering::SeqCst); }).await });
+    tokio::spawn(async move { e2.sweep_authors(120, move |_| { r2.fetch_add(1, std::sync::atomic::Ordering::SeqCst); }).await });
+    for a in digi.iter().take(8) {
+        let t = Instant::now();
+        let ok = engine.article(&a.url, "", "").await.is_ok();
+        println!("article {ok} {} ms", t.elapsed().as_millis());
+    }
+    tokio::time::sleep(Duration::from_secs(25)).await;
+    println!("{:?} pages read {}", start.elapsed(), read.load(std::sync::atomic::Ordering::SeqCst));
+    engine.begin_hydration();
     for (text, mode, period) in [("guvern", MatchMode::All, Period::All), ("guvern", MatchMode::All, Period::Year { year: 2019 }), ("Paula Herlo", MatchMode::Author, Period::All)] {
         println!("--- {text} {period:?}");
         let q = Query { text: text.into(), mode, period, sort: Default::default(), sources: vec![], video_only: false };
+        engine.begin_hydration();
         let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let last = Arc::new(std::sync::Mutex::new(String::new()));
         let l = last.clone();
@@ -49,5 +65,4 @@ async fn main() {
         let _ = tokio::time::timeout(Duration::from_secs(25), run).await;
         println!("{:?} {}", start.elapsed(), last.lock().unwrap());
     }
-    let _ = Source::Digi24;
 }
