@@ -34,6 +34,7 @@ pub mod entities;
 pub mod extract;
 pub mod hygiene;
 pub mod id_range;
+pub mod image_identity;
 pub mod images;
 pub mod model;
 pub mod names;

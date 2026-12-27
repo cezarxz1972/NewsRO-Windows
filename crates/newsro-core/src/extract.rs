@@ -10,6 +10,7 @@ use serde_json::Value;
 
 use crate::blocks;
 use crate::dates::parse_romanian_date;
+use crate::image_identity;
 use crate::model::{ArticleVideo, Block, ExtractedArticle, ExtractionMethod, Source, VideoKind};
 use crate::text::{collapse_whitespace, decode_entities, plain_text};
 use crate::video::{is_stream, is_video_embed, normalize_video_url, observator};
@@ -40,8 +41,8 @@ fn rules(source: Option<Source>) -> Rules {
             body: &["article.cnt", ".center-cnt"],
             author: &[".article-autor a", ".headline-link"],
             remove: &[
-                ".lista-linkuri-in-article", ".linkuri-in-article", ".small-news", ".share-nav", ".space-all", ".header-cnt", ".headline-author",
-                "[class*=autor-item]", "[class*=autor-info]",
+                ".lista-linkuri-in-article", ".linkuri-in-article", ".small-news", ".menu-summary", ".image-name", ".share-nav", ".space-all",
+                ".header-cnt", ".headline-author", "[class*=autor-item]", "[class*=autor-info]",
             ],
         },
         Some(Source::Agerpres) => Rules {
@@ -315,6 +316,13 @@ fn is_short_story(blocks: &[Block], lead: &str, has_video: bool) -> bool {
     has_text && words(lead) + blocks.iter().map(Block::word_count).sum::<usize>() >= if has_video { 8 } else { 35 }
 }
 
+/// In characters: less than this in a page's container is a note, not a story.
+const SHORTEST_STORY: usize = 80;
+
+fn text_length(blocks: &[Block]) -> usize {
+    blocks.iter().filter_map(|b| if let Block::Paragraph { text } = b { Some(text.chars().count()) } else { None }).sum()
+}
+
 /// Runs of four or more photos in a row without captions.
 fn gallery_runs(blocks: &[Block]) -> Vec<std::ops::Range<usize>> {
     let mut runs = Vec::new();
@@ -347,16 +355,6 @@ fn densest_block(doc: &Html) -> Option<ElementRef<'_>> {
 
 fn clean_title(t: &str) -> String {
     TITLE_SUFFIXES.iter().find_map(|s| t.strip_suffix(s)).unwrap_or(t).to_string()
-}
-
-fn same_image(a: &str, b: &str) -> bool {
-    let last = |u: &str| {
-        url::Url::parse(u)
-            .ok()
-            .and_then(|p| p.path().rsplit('/').next().map(|s| s.rsplit_once('.').map(|x| x.0).unwrap_or(s).to_string()))
-            .unwrap_or_default()
-    };
-    a == b || (!last(a).is_empty() && last(a) == last(b))
 }
 
 fn story_author(doc: &Html, ld: &[Value], sd: &Structured, url: &str) -> Option<String> {
@@ -468,6 +466,8 @@ pub fn extract_article(html: &str, url: &str, fallback_title: &str, fallback_sum
     let mut blocks: Vec<Block> = Vec::new();
     let mut method = ExtractionMethod::SourceRules;
     let mut found = false;
+    // The outlet's own container with too little in it to be sure of.
+    let mut brief: Option<Vec<Block>> = None;
     for name in r.body {
         let Some(el) = sel(name).and_then(|s| doc.select(&s).next()) else { continue };
         let candidate = blocks::read(el, &marks, url);
@@ -477,6 +477,9 @@ pub fn extract_article(html: &str, url: &str, fallback_title: &str, fallback_sum
             blocks = candidate;
             found = true;
             break;
+        }
+        if !is_guess && brief.is_none() && candidate.iter().any(|b| matches!(b, Block::Paragraph { .. })) {
+            brief = Some(candidate);
         }
     }
     if !found {
@@ -493,9 +496,13 @@ pub fn extract_article(html: &str, url: &str, fallback_title: &str, fallback_sum
     }
     if !found && !is_substantial(&blocks) {
         let summary = fallback_summary.trim();
-        let blocks = if summary.is_empty() { Vec::new() } else { vec![Block::Paragraph { text: summary.to_string() }] };
-        let method = ExtractionMethod::FeedSummary;
-        return ExtractedArticle { title, author, published_at, published_precision, lead_image, blocks, gallery: Vec::new(), video, method, archived_copy_url: None };
+        // Two sentences are the whole of some stories: shown when they say more than the summary.
+        let Some(whole) = brief.filter(|b| text_length(b) > summary.chars().count().max(SHORTEST_STORY)) else {
+            let blocks = if summary.is_empty() { Vec::new() } else { vec![Block::Paragraph { text: summary.to_string() }] };
+            let method = ExtractionMethod::FeedSummary;
+            return ExtractedArticle { title, author, published_at, published_precision, lead_image, blocks, gallery: Vec::new(), video, method, archived_copy_url: None };
+        };
+        (blocks, method) = (whole, ExtractionMethod::SourceRules);
     }
     if !lead_text.is_empty() && !blocks.iter().any(|b| matches!(b, Block::Paragraph { text } if *text == lead_text)) {
         blocks.insert(0, Block::Paragraph { text: lead_text });
@@ -508,10 +515,10 @@ pub fn extract_article(html: &str, url: &str, fallback_title: &str, fallback_sum
     let mut gallery: Vec<String> = Vec::new();
     blocks.retain(|b| match b {
         Block::Image { url: img, .. } => {
-            if lead_image.as_deref().is_some_and(|l| same_image(img, l)) {
+            if lead_image.as_deref().is_some_and(|l| image_identity::same(img, l)) {
                 return false;
             }
-            if !gallery.iter().any(|g| same_image(g, img)) {
+            if !gallery.iter().any(|g| image_identity::same(g, img)) {
                 gallery.push(img.clone());
             }
             true

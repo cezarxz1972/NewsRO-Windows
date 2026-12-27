@@ -24,7 +24,7 @@ const THEIR_OUTLET: &str = r"(?:\s+(?:al\s+)?(?:Știrile|Știrilor|Stirile|Stiri
 /// Words that make a capitalised pair an organisation, not a person.
 const ORGANISATIONS: &[&str] = &[
     "press", "news", "agency", "times", "post", "media", "television", "journal", "stirile", "pro", "agerpres", "romania", "echipa",
-    "institutul", "ministerul", "politia", "universitatea", "domnule", "doamna", "domnul", "buna",
+    "institutul", "editura", "ministerul", "politia", "universitatea", "domnule", "doamna", "domnul", "buna",
 ];
 
 /// Each pattern, and whether the name must end the phrase (punctuation or the end of the line).
@@ -40,6 +40,8 @@ static REPORTERS: LazyLock<Vec<Pattern>> = LazyLock::new(|| {
         (format!(r"(?:Corespondent|Corespondentă|Corespondenta|Reporter|Reporteri){OUTLET}\s*:\s*({NAME})"), true),
         (format!(r"\b(?:[Rr]eportaj|[Mm]aterial)(?:ul)?(?:\s+(?:realizat|semnat|făcut|video))*\s+de\s+({NAME})\b"), false),
         (format!(r"(?m)^\s*[Dd]e\s+({NAME})\s*$"), false),
+        // The last line of a Digi24 story before 2020: "Redactor: Ion Pop", "Editor web: Ion Pop".
+        (format!(r"(?m)\b(?:Redactor|Redactare|Editor|Editare)(?:\s+(?:web|online))?\s*:\s*({NAME})\s*\.?\s*$"), false),
     ])
 });
 

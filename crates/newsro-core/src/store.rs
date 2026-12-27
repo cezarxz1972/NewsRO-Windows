@@ -875,12 +875,15 @@ impl Store {
              UPDATE library SET json = json_set(json, '$.precision', 'unknown')
                 WHERE json_extract(json, '$.source') = 'kanald' AND json_extract(json, '$.precision') = 'day';",
         )?;
-        // The card HotNews shares for a story without a picture.
-        tx.execute_batch(
-            "UPDATE articles SET image_url = NULL WHERE source = 'hotnews' AND image_url LIKE '%/1200x630.%';
-             UPDATE library SET json = json_set(json, '$.imageUrl', NULL)
-                WHERE json_extract(json, '$.source') = 'hotnews' AND json_extract(json, '$.imageUrl') LIKE '%/1200x630.%';",
-        )?;
+        // The cards HotNews shares for a story without a picture.
+        for card in ["%/1200x630.%", "%/hotnews.jpg%"] {
+            tx.execute("UPDATE articles SET image_url = NULL WHERE source = 'hotnews' AND image_url LIKE ?1", [card])?;
+            tx.execute(
+                "UPDATE library SET json = json_set(json, '$.imageUrl', NULL)
+                    WHERE json_extract(json, '$.source') = 'hotnews' AND json_extract(json, '$.imageUrl') LIKE ?1",
+                [card],
+            )?;
+        }
         Ok(())
     }
 

@@ -325,3 +325,25 @@ fn agerpres_single_paragraph_articles_are_split_and_open_in_full() {
     let n = a.blocks.iter().filter(|b| matches!(b, Block::Paragraph { .. })).count();
     assert!(n >= 4 && a.word_count() > 100, "{n} paragraphs, {} words", a.word_count());
 }
+
+#[test]
+fn a_story_of_two_sentences_is_shown_whole_when_it_says_more_than_the_summary() {
+    let url = "https://hotnews.ro/video-protest-la-manchester-438364";
+    let page = |body: &str| format!(r#"<html><head><meta property="og:title" content="Protest la Manchester"></head><body><article><div class="article-single-content"><div class="entry-content">{body}</div></div></article></body></html>"#);
+    let story = page("<p>Aproximativ 300 de români au protestat duminică la Manchester.</p><p>Ei au scandat împotriva guvernului şi au cântat imnul României în centrul oraşului.</p>");
+    let read = extract_article(&story, url, "", "Aproximativ 300 de români au protestat duminică la Manchester.");
+    assert_eq!(read.blocks.len(), 2, "{:?}", read.blocks);
+    assert_eq!(read.method, ExtractionMethod::SourceRules);
+    // A note in place of the text says less than the summary.
+    let note = extract_article(&page("<p>Articolul nu mai este disponibil.</p>"), url, "", "Rezumatul din flux.");
+    assert_eq!(note.method, ExtractionMethod::FeedSummary);
+}
+
+#[test]
+fn the_credit_under_observator_s_lead_picture_is_not_text() {
+    let paragraph = "<p>Conducerea partidului a votat reconfirmarea deciziilor privind coaliţia, după o şedinţă de aproape patru ore la sediul central din capitală.</p>";
+    let page = format!(r#"<article class="cnt"><div class="media-top"><img src="https://img.observatornews.ro/0/2026/6/15/1/a.webp"><span class="image-name">Stenograme din ședința PNL Profimedia</span></div>{paragraph}{}</article>"#, "<p>Votul a fost secret, iar rezultatul a fost anunţat seara târziu de purtătorul de cuvânt, care a răspuns apoi întrebărilor jurnaliştilor.</p><p>Următoarea şedinţă are loc săptămâna viitoare, au precizat surse din partid, care au cerut să nu fie numite în presă.</p>");
+    let read = extract_article(&page, "https://observatornews.ro/politic/stenograme-din-sedinta-pnl-657577.html", "", "");
+    assert!(read.blocks.len() >= 3);
+    assert!(!format!("{:?}", read.blocks).contains("Profimedia"), "{:?}", read.blocks);
+}

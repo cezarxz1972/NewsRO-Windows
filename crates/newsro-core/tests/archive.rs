@@ -301,6 +301,10 @@ fn bylines_and_sign_offs() {
         ("Reporter: Paula Herlo, imagine: Ion Pop", "Paula Herlo"),
         ("Cosmin Savu, corespondentul Știrilor PRO TV, transmite de la Kiev", "Cosmin Savu"),
         ("Paula Herlo, reporter:", "Paula Herlo"),
+        // The last line of Digi24 stories before 2020.
+        ("Vremea se strică de luni.\nRedactor: Adrian Ciucuriţă", "Adrian Ciucuriţă"),
+        ("Reporter: Ionuţ Suciu Car Digi Sport Oradea Editor web: Călin Țenche", "Călin Țenche"),
+        ("Editare web: Luana Păvălucă", "Luana Păvălucă"),
     ] {
         assert_eq!(journalist(text).as_deref(), Some(name), "{text}");
     }
@@ -318,6 +322,8 @@ fn bylines_and_sign_offs() {
         "„Colegul nostru Ion Popescu va candida”, a spus liderul partidului.",
         "Ion Popescu, reporter Antena 1, a fost agresat în timpul protestului.",
         "Reporter: Ion Popescu, ce părere aveți despre buget?",
+        "Editor: Ion Popescu a publicat volumul în 2012.",
+        "Editor: Editura Humanitas",
     ] {
         assert_eq!(journalist(text), None, "{text}");
     }
