@@ -27,6 +27,7 @@ use crate::images::{self, DiskCache, MemoryCache};
 use crate::model::{Article, ExtractedArticle, ExtractionMethod, Precision, RankedStory, Source};
 use crate::net::{Http, NetError, MAX_TEXT};
 use crate::parse::{article_from_listing, article_spans, articles_from_items, edit_stamped, homepage_articles, homepage_images, ordered_slugs, wordpress_articles};
+use crate::online::{self, Direct, OnlineSearch};
 use crate::pictures::{is_refusal, Pictures};
 use crate::plan::{Cursor, Query};
 use crate::protv_archive::ProTvArchive;
@@ -35,7 +36,7 @@ use crate::quality::{self, Comparison, Density};
 use crate::ranking::{rank, RankingConfig};
 use crate::reader::{ArchiveReader, Fetch, Paced, State, Step};
 use crate::rss::parse_rss;
-use crate::search::{self, latest_endpoint, merge_wire, Format};
+use crate::search::{self, latest_endpoint, merge_wire, Format, MatchMode};
 use crate::names::NameIndex;
 use crate::side_index::INDEX_FOLDER;
 use crate::store::{Shelf, Store};
@@ -88,11 +89,13 @@ pub struct EngineConfig {
     /// Per-request and per-source budget (5–8 s).
     pub source_budget: Duration,
     pub enrichment_concurrency: usize,
+    /// The version of the browser behind the window (see [`crate::net::user_agent`]).
+    pub browser_version: Option<String>,
 }
 
 impl Default for EngineConfig {
     fn default() -> Self {
-        EngineConfig { source_budget: Duration::from_secs(8), enrichment_concurrency: 4 }
+        EngineConfig { source_budget: Duration::from_secs(8), enrichment_concurrency: 4, browser_version: None }
     }
 }
 
@@ -118,12 +121,15 @@ pub struct Fetchers {
     pub quiet: Arc<dyn Fetch>,
     /// web.archive.org's lists of whole years.
     pub years: Arc<dyn Fetch>,
+    /// Google News and GDELT, for "Căutare online".
+    pub news: Arc<dyn Fetch>,
+    pub texts: Arc<dyn Fetch>,
 }
 
 impl Fetchers {
     /// One way for everything (tests).
     pub fn only(fetch: Arc<dyn Fetch>) -> Fetchers {
-        Fetchers { listings: fetch.clone(), stories: fetch.clone(), copies: fetch.clone(), quiet: fetch.clone(), years: fetch }
+        Fetchers { listings: fetch.clone(), stories: fetch.clone(), copies: fetch.clone(), quiet: fetch.clone(), years: fetch.clone(), news: fetch.clone(), texts: fetch }
     }
 }
 
@@ -141,6 +147,7 @@ pub struct Engine {
     /// keep them in.
     titles: Option<Arc<TitleArchive>>,
     names: Option<Arc<NameIndex>>,
+    online: OnlineSearch,
     pub(crate) store: Arc<Store>,
     budget: Duration,
     /// At most 4 concurrent page / feed / sitemap fetches (battery- and socket-friendly).
@@ -233,7 +240,7 @@ impl Engine {
     /// its `sitemaps`, the headline archive and the name index to its `index`; without one nothing
     /// is kept on disk.
     pub fn new(store: Arc<Store>, cache_dir: Option<&Path>, config: EngineConfig) -> Engine {
-        let http = Http::new(config.source_budget);
+        let http = Http::as_browser(config.source_budget, config.browser_version.as_deref());
         let paced = |budget, spare, burst| Arc::new(Paced { http: http.clone(), budget, spare, burst });
         let fetch = Fetchers {
             listings: paced(config.source_budget, 0, PACED_BURST),
@@ -241,13 +248,15 @@ impl Engine {
             copies: Arc::new(ArchiveOrg { http: http.clone(), patience: PATIENCE }),
             quiet: paced(QUIET_BUDGET, COURTESY, 1),
             years: Arc::new(ArchiveOrg { http: http.clone(), patience: YEAR_PATIENCE }),
+            news: Arc::new(Direct { http: http.clone(), patience: online::PATIENCE }),
+            texts: Arc::new(Direct { http: http.clone(), patience: online::TEXTS_PATIENCE }),
         };
         Engine::with_fetch(store, cache_dir, config, http.clone(), fetch)
     }
 
     /// With other ways to read archives and results (tests answer them without a network).
     pub fn with_fetch(store: Arc<Store>, cache_dir: Option<&Path>, config: EngineConfig, http: Http, fetch: Fetchers) -> Engine {
-        let Fetchers { listings, stories, copies, quiet, years } = fetch;
+        let Fetchers { listings, stories, copies, quiet, years, news, texts } = fetch;
         let index = cache_dir.map(|d| d.join(INDEX_FOLDER));
         let reader = Arc::new(ArchiveReader::new(listings.clone(), cache_dir.map(|d| d.join(SITEMAP_FOLDER))));
         let protv = ProTvArchive::new(listings.clone(), reader.clone(), Some(store.clone()), Some(Recovery::new(listings.clone(), copies.clone())));
@@ -259,6 +268,7 @@ impl Engine {
             copies,
             titles: index.as_ref().map(|d| Arc::new(TitleArchive::new(&d.join("titles.sqlite"), quiet.clone(), years, BACKGROUND_EFFORT))),
             names: index.map(|d| Arc::new(NameIndex::new(&d.join("names.sqlite"), quiet))),
+            online: OnlineSearch::new(news, texts),
             store,
             budget: config.source_budget,
             net: Arc::new(Semaphore::new(config.enrichment_concurrency.max(1))),
@@ -286,6 +296,24 @@ impl Engine {
     /// The headlines of all years.
     pub fn titles(&self) -> Option<&Arc<TitleArchive>> {
         self.titles.as_ref()
+    }
+
+    /// "Căutare online".
+    pub fn online(&self) -> &OnlineSearch {
+        &self.online
+    }
+
+    /// What this computer has about a subject, for the page of the online search: stories it knows,
+    /// then headlines gathered from the outlets' lists.
+    pub fn online_local(&self, text: &str, source: Option<Source>) -> Vec<Article> {
+        let sources: Vec<Source> = source.into_iter().collect();
+        let mut found = self.store.search(text, MatchMode::All, &sources, online::LOCAL_LIMIT, 0).unwrap_or_default();
+        if let Some(titles) = &self.titles {
+            let known: HashSet<String> = found.iter().map(|a| a.id.clone()).collect();
+            let query = Query { text: text.to_string(), sources, ..Default::default() };
+            found.extend(titles.search(&query, online::LOCAL_LIMIT).into_iter().filter(|a| !known.contains(&a.id)));
+        }
+        found
     }
 
     /// The names in Știrile ProTV's stories.
@@ -678,7 +706,7 @@ impl Engine {
             return Ok(OpenedArticle { content: content.clone(), updated: None, offline: false });
         }
         self.http.wait_turn(url).await;
-        let answer = match within(self.budget + Duration::from_secs(1), self.http.get_text(url, false)).await {
+        let answer = match within(self.budget + Duration::from_secs(1), self.http.hurried().get_text(url, false)).await {
             // A story the site dropped is answered with its homepage or a section.
             Some(Ok(html)) if Source::of_url(url) == Some(Source::Protv) && is_elsewhere(&html) => Err((true, "pagina nu mai există pe site".to_string())),
             Some(Ok(html)) => Ok(html),

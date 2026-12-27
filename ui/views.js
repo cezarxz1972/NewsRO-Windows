@@ -63,7 +63,7 @@ function hydrateVisible(reset = false) {
 }
 
 function patchLists(id, fn) {
-  const lists = [state.latest?.items, search.data?.articles, search.date?.articles, state.edition.data?.articles];
+  const lists = [state.latest?.items, search.data?.articles, search.date?.articles, state.edition.data?.articles, onlineSearch.local];
   for (const list of lists) list?.filter((x) => x.id === id).forEach(fn);
   for (const st of [...(state.feed?.stories ?? []), ...(state.edition.data?.stories ?? [])]) {
     for (const a of [st.lead, ...st.related]) if (a.id === id) fn(a);

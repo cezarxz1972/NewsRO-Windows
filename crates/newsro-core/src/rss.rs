@@ -19,6 +19,9 @@ pub struct RssItem {
     pub image_url: Option<String>,
     /// Atom `<updated>`: when the entry was last edited.
     pub updated: String,
+    /// `<source url="…">`: whose story it is, in a feed that gathers several outlets.
+    pub source_name: String,
+    pub source_url: String,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -41,6 +44,7 @@ enum Field {
     Category,
     Creator,
     Author,
+    Source,
 }
 
 fn field_for(name: &str) -> Option<Field> {
@@ -55,6 +59,7 @@ fn field_for(name: &str) -> Option<Field> {
         "category" => Field::Category,
         "dc:creator" => Field::Creator,
         "author" => Field::Author,
+        "source" => Field::Source,
         _ => return None,
     })
 }
@@ -127,6 +132,9 @@ pub fn parse_rss(xml: &str) -> Result<Vec<RssItem>, RssError> {
                 } else if let Some(d) = draft.as_mut() {
                     if depth == item_depth + 1 {
                         handle_media(d, &name, &tag);
+                        if name == "source" {
+                            d.item.source_url = attr(&tag, "url").unwrap_or_default();
+                        }
                         field = field_for(&name).map(|f| (f, depth));
                         buffer.clear();
                     }
@@ -222,6 +230,7 @@ fn assign(d: &mut Draft, f: Field, value: String) {
             }
         }
         Field::Author => d.author = value,
+        Field::Source => d.item.source_name = value.trim().to_string(),
     }
 }
 

@@ -18,6 +18,7 @@ mod editorial;
 mod place;
 mod extras;
 mod gathering;
+mod online;
 mod personal;
 mod power;
 mod protocols;
@@ -44,6 +45,7 @@ pub struct AppState {
     pub research: research::Research,
     pub days: days::Days,
     pub gathering: gathering::Gathering,
+    pub online: online::Online,
     /// "Extinde indexul local" while it runs.
     pub extending: Mutex<Option<(u64, Stopper)>>,
     pub hydration_epoch: AtomicU64,
@@ -134,6 +136,11 @@ fn commands() -> Commands {
         gathering::gathered,
         gathering::set_gathering,
         gathering::delete_gathered,
+        online::online_search,
+        online::online_all_years,
+        online::online_stop,
+        online::follow_link,
+        online::close_link,
         extras::export_review,
         extras::export_briefing,
         extras::pressroom_stats,
@@ -217,6 +224,7 @@ fn main() {
                         if let Some(site) = app.get_webview_window(sitecheck::LABEL) {
                             let _ = site.destroy();
                         }
+                        online::close(app);
                         let _ = window.hide();
                         sync::flush_before_exit(app);
                         maintenance_before_exit(app);
@@ -246,7 +254,8 @@ fn start(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     alerts::forget_app_id(app.handle());
     let (store, startup_notice) = place::open_store(&places)?;
     let store = Arc::new(store);
-    let engine = Arc::new(Engine::new(store.clone(), Some(&cache), EngineConfig::default()));
+    let config = EngineConfig { browser_version: tauri::webview_version().ok(), ..Default::default() };
+    let engine = Arc::new(Engine::new(store.clone(), Some(&cache), config));
     engine.reload_sources();
     let alert_settings = store.alert_settings();
     // WebView2 profile caches (HTTP, code, GPU shader): transient, trimmed by maintenance.
@@ -262,6 +271,7 @@ fn start(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         research: research::Research::default(),
         days: days::Days::default(),
         gathering: gathering::Gathering::default(),
+        online: online::Online::default(),
         extending: Mutex::default(),
         hydration_epoch: AtomicU64::new(0),
         video_active: AtomicBool::new(false),
@@ -320,7 +330,7 @@ pub fn set_active(app: &tauri::AppHandle, state: &AppState, label: &str, active:
 
 /// An archive the person asked for is still being read.
 fn is_reading(state: &AppState) -> bool {
-    state.days.is_reading() || state.research.is_reading() || state.extending.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    state.days.is_reading() || state.research.is_reading() || state.online.is_reading() || state.extending.lock().unwrap_or_else(|e| e.into_inner()).is_some()
 }
 
 /// A reading ended. Behind a hidden window the page sleeps from here on, a moment later, so that

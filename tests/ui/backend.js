@@ -87,7 +87,24 @@
   const saved = new Set();
   const read = new Set();
 
+  /** What Google News finds: `n` stories of a year, from an outlet NewsRO follows and from others. */
+  const onlineStories = (words, year, n) => Array.from({ length: n }, (_, i) => ({
+    id: `CBMi-${year}-${i}`, title: `Știrea ${i} despre ${words} din ${year}`, sourceName: i % 3 ? `Ziarul ${i} & <fiii>` : 'Stirile ProTV', domain: i % 3 ? `ziar${i}.ro` : 'stirileprotv.ro', source: i % 3 ? `web:ziar${i}.ro` : 'protv',
+    publishedAt: Date.UTC(year, 5, 20, 9) - i * HOUR, precision: i % 2 ? 'day' : 'second', summary: i === 1 ? 'Un rezumat care spune ceva nou.' : null, imageUrl: null, link: `https://news.google.com/rss/articles/CBMi-${year}-${i}?oc=5`,
+  }));
+
   const answers = {
+    online_search: ({ token, text: words }) => new Promise((done) => {
+      setTimeout(() => backend.emit('online-local', { token, articles: words === 'nimic' ? [] : items.slice(0, 8) }), 10);
+      setTimeout(() => done({ stories: words === 'nimic' ? [] : onlineStories(words, 2026, 40), failure: null, browserUrl: `https://news.google.com/search?q=${encodeURIComponent(words)}&hl=ro&gl=RO&ceid=RO:ro` }), 60);
+    }),
+    online_all_years: ({ token }) => {
+      const step = (done, stories, change = {}) => backend.emit('online-years', { token, isRunning: true, done, total: 19, texts: { state: 'searching' }, hasFailed: false, stories, ...change });
+      step(1, []);
+      step(2, onlineStories('buget', 2025, 3));
+      backend.lastYears = () => { step(2, onlineStories('buget', 2009, 2), { texts: { state: 'found', count: 2 } }); step(19, [], { isRunning: false, texts: { state: 'found', count: 2 } }); };
+    },
+    follow_link: () => 'https://ziar1.ro/articol', open_link: () => items[2],
     get_feed: () => ({ generatedAt: now, failed: [], needsCheck: [], stories, spikes: [], topics: [] }),
     get_latest: () => ({ generatedAt: now, failed: [], needsCheck: [], items: structuredClone(items) }),
     get_article: ({ url }) => {

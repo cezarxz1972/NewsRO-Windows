@@ -265,6 +265,13 @@ impl SiteGate {
         take_turn(&mut self.state().rush_full_at, site(url), RUSH_BURST, RUSH_INTERVAL_MS, now)
     }
 
+    /// The turn of a page given up while it waited goes to the next one.
+    pub fn release_page(&self, url: &str) {
+        if let Some(full) = self.state().rush_full_at.get_mut(&site(url)) {
+            *full -= RUSH_INTERVAL_MS;
+        }
+    }
+
     /// A page nobody waits for any more takes no one's turn.
     pub fn release_paced(&self, url: &str) {
         let key = site(url);
@@ -397,5 +404,17 @@ mod tests {
         assert!(most(2_000) <= 16 && most(10_000) <= 48, "Digi24 closes at about 28 in two seconds");
         assert!(gate.reserve_page(PAGE, T).is_zero(), "another site has its own");
         assert!(gate.reserve_page(OTHER, T + 60_000).is_zero(), "and the allowance fills up again");
+    }
+
+    #[test]
+    fn a_page_given_up_leaves_its_turn_to_the_next() {
+        let gate = SiteGate::default();
+        for _ in 0..8 {
+            gate.reserve_page(OTHER, T);
+        }
+        assert_eq!(gate.reserve_page(OTHER, T).as_millis(), 250);
+        gate.release_page(OTHER);
+        assert_eq!(gate.reserve_page(OTHER, T).as_millis(), 250);
+        assert_eq!(gate.reserve_page(OTHER, T).as_millis(), 500);
     }
 }

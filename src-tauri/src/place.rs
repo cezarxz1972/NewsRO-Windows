@@ -255,6 +255,10 @@ mod tests {
                     let allowed = name == "alerts.rs" && word == "RegSetKeyValueW(";
                     assert!(allowed || !code.contains(word), "{name} uses {word}");
                 }
+                // A window without them would make WebView2 write in the account's folders.
+                if code.contains("WebviewWindowBuilder::") {
+                    assert!(code.contains(".data_directory(") && code.contains("with_temp("), "{name} opens a window outside the folder");
+                }
             }
         }
     }

@@ -118,7 +118,7 @@ function stamp(ms) {
 /** When the outlet itself last edited the story (changes in the first five minutes are still publishing). */
 const outletEdit = (a) => (a.outletUpdatedAt && a.precision !== 'unknown' && a.outletUpdatedAt - a.publishedAt >= 300000 ? a.outletUpdatedAt : null);
 const timesTooltip = (a) => [`Publicat: ${hasTime(a) ? stamp(a.publishedAt) : exactWhen(a) || 'dată necunoscută'}`, outletEdit(a) ? `Actualizat de redacție: ${stamp(outletEdit(a))}` : ''].filter(Boolean).join(' · ');
-const exactView = () => state.view === 'search' || state.view === 'date';
+const exactView = () => ['search', 'date', 'online'].includes(state.view);
 /** Never prints a fake "chiar acum": unverified dates say so, day-only dates stay dates. */
 function whenHtml(a) {
   let text;
@@ -293,6 +293,7 @@ function render() {
   else if (v.startsWith('category:')) renderCategory(v.slice(9));
   else if (v === 'briefing') renderBriefing();
   else if (v === 'date') renderEdition();
+  else if (v === 'online') renderOnline();
   else if (v === 'settings') renderSettings();
   drawPicking();
   queueMicrotask(hydrateVisible);
@@ -607,7 +608,8 @@ async function openArticle(id) {
   markRead(article.id, true);
   const reader = $('#reader');
   reader.hidden = false;
-  requestAnimationFrame(() => reader.classList.add('open'));
+  // Escape may come before the first frame.
+  requestAnimationFrame(() => { if (state.reader) reader.classList.add('open'); });
   $('#reader-logo').innerHTML = logo(article.source, 1.1);
   $('#reader-scroll').scrollTop = 0;
   renderReader();
@@ -981,6 +983,7 @@ function toggleSerif() {
 
 async function forceRefresh() {
   if (state.view === 'search' && search.query) { runSearch(); return; }
+  if (state.view === 'online' && onlineSearch.failure) { startOnline(typedOnline(), 0, true); return; }
   if (state.view === 'date' || (state.view === 'briefing' && briefingDay() !== isoDay(Date.now()))) { reloadDay(); return; }
   await Promise.all([loadFeed(true), loadLatest()]);
 }
@@ -1043,6 +1046,7 @@ function bind() {
   bindExtras();
   bindGathered();
   bindSearch();
+  bindOnline();
 
   const input = $('#search-input');
   input.addEventListener('input', scheduleSearch);
@@ -1068,6 +1072,7 @@ function shortcut(e) {
   if ((e.ctrlKey || e.metaKey) && !e.altKey) {
     if (e.shiftKey) {
       if (key === 'o') { if (!$('#sheet').open) openLinkSheet(); return true; }
+      if (key === 'f') { if (!$('#sheet').open) showOnline(); return true; }
       if (key === 'c' && r) { openCopyMenu(); return true; }
       if (key === 'l' && r) { copyCitation('link', r.article); return true; }
       if (key === 'u' && r) { toggleRead(r.article.id); return true; }
@@ -1106,7 +1111,7 @@ async function toggleFullscreen() {
 }
 
 const SHORTCUTS = [
-  ['Oriunde', [['Caută', 'Ctrl+K'], ['Reîmprospătează', 'Ctrl+R sau F5'], ['Deschide un link în Reader', 'Ctrl+Shift+O'], ['Ecran complet', 'F11'], ['Setări', 'Ctrl+,'], ['Înapoi, închide', 'Esc']]],
+  ['Oriunde', [['Caută', 'Ctrl+K'], ['Reîmprospătează', 'Ctrl+R sau F5'], ['Căutare online', 'Ctrl+Shift+F'], ['Deschide un link în Reader', 'Ctrl+Shift+O'], ['Ecran complet', 'F11'], ['Setări', 'Ctrl+,'], ['Înapoi, închide', 'Esc']]],
   ['Pagini', [['Astăzi', 'Ctrl+1'], ['Briefing', 'Ctrl+2'], ['Ediție pe dată', 'Ctrl+3'], ['Cele mai importante', 'Ctrl+4'], ['Latest', 'Ctrl+5'], ['Articole salvate', 'Ctrl+6'], ['Istoric', 'Ctrl+7']]],
   ['Într-un articol', [['Caută în articol', 'Ctrl+F'], ['Salvează', 'Ctrl+S'], ['Copiază citarea sau textul', 'Ctrl+Shift+C'], ['Copiază linkul Markdown', 'Ctrl+Shift+L'], ['Compară alături', 'Ctrl+\\'], ['Citit sau necitit', 'Ctrl+Shift+U'], ['Text mai mare, mai mic', 'Ctrl + și Ctrl −']]],
 ];
@@ -1160,6 +1165,8 @@ async function start() {
   listen('site-imported', (e) => onSiteImported(e.payload));
   listen('research', (e) => onResearch(e.payload));
   listen('day', (e) => onDay(e.payload));
+  listen('online-local', (e) => onOnlineLocal(e.payload));
+  listen('online-years', (e) => onOnlineYears(e.payload));
   listen('awake', goOnReading);
   listen('extend-progress', (e) => onExtendProgress(e.payload));
   listen('sync', (e) => onSync(e.payload));

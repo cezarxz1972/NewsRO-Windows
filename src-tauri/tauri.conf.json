@@ -23,7 +23,7 @@
         "transparent": true,
         "dragDropEnabled": false,
         "backgroundThrottling": "suspend",
-        "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate,OptimizationHints,MediaRouter,AutofillServerCommunication,InterestFeedContentSuggestions --disable-background-networking --disable-component-update --disable-domain-reliability --disable-sync --disable-default-apps --disable-breakpad --no-pings --metrics-recording-only --renderer-process-limit=2"
+        "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate,OptimizationHints,MediaRouter,AutofillServerCommunication,InterestFeedContentSuggestions --disable-background-networking --disable-component-update --disable-domain-reliability --disable-sync --disable-default-apps --disable-breakpad --no-pings --metrics-recording-only --renderer-process-limit=2 --lang=ro"
       }
     ],
     "security": {

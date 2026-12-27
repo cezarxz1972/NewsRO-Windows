@@ -5,12 +5,16 @@ use std::collections::{BTreeSet, HashSet};
 use std::sync::{Arc, Mutex};
 
 use futures::future::BoxFuture;
+use newsro_core::archive::ArchiveStatus;
 use newsro_core::dates::{parse_romanian_date, to_local, CalendarDay};
+use newsro_core::day_archive::Stop;
 use newsro_core::model::{Article, Precision, Source};
+use newsro_core::net::Http;
 use newsro_core::protv;
 use newsro_core::protv_archive::{ProTvArchive, Progress, Tier, Wanted};
 use newsro_core::protv_recovery::Recovery;
 use newsro_core::reader::{ArchiveReader, Fetch, Refusal};
+use newsro_core::service::{Engine, EngineConfig, Fetchers};
 use newsro_core::store::Store;
 use newsro_core::subsites;
 use newsro_core::text::canonical;
@@ -327,6 +331,38 @@ async fn a_story_only_the_months_file_has_on_a_day_is_dated_by_its_own_page() {
     assert_eq!(ids(&again), ids(&found));
     assert_eq!(again.iter().filter(|a| a.archived_copy_url.is_some()).count(), 1);
     assert_eq!(names.map(|n| stub.asked(n).len()).iter().zip(asked).map(|(now, then)| now - then).collect::<Vec<_>>(), [0, 0, 0, 0, 0, 1]);
+}
+
+/// The same through "Ediție pe dată": what turned out to be of another day, or lost, leaves the page
+/// and does not come back from the index.
+#[tokio::test]
+async fn an_edition_drops_the_stories_the_months_file_dated_by_an_edit() {
+    const BASE: &str = "https://stirileprotv.ro/stiri/social/";
+    let on = day(2023, 5, 14);
+    let names = ["publicata-cu-o-zi-inainte", "trimisa-la-prima-pagina"];
+    let file: String = names.iter().map(|n| format!("<url><loc>{BASE}{n}.html</loc><lastmod>2023-05-14T10:53:44+03:00</lastmod></url>")).collect();
+    let stub = Stub::with(Some(Site::default()), move |url| match url {
+        u if u.ends_with("/sitemap/2023.05.xml") => Ok(format!("<?xml version=\"1.0\"?><urlset>{file}</urlset>").into_bytes()),
+        u if u.contains(names[0]) => Ok(page("O știre publicată cu o zi înainte", "2023-05-13T21:29:00+03:00", u)),
+        u if u.contains(names[1]) => Ok(b"<html><head><link rel=\"canonical\" href=\"https://stirileprotv.ro/\"></head><body><h1>Stirile ProTV</h1></body></html>".to_vec()),
+        _ => Err(Refusal::Status(404)),
+    });
+    let store = Arc::new(Store::in_memory().unwrap());
+    let volume = protv::Volume { urls: Vec::new(), first: on, last: on };
+    let entries = names.map(|n| newsro_core::archive::SitemapEntry { url: format!("{BASE}{n}.html"), date: Some(on.start() + 39_224_000), is_publication: false, title: None, image_url: None });
+    store.upsert_articles_at(&mut volume.articles(&entries, Source::Protv), now()).unwrap();
+
+    let config = EngineConfig::default();
+    let http = Http::new(config.source_budget);
+    let engine = Engine::with_fetch(store.clone(), None, config, http, Fetchers::only(stub));
+    let query = Engine::detect_date("2023-05-14").unwrap();
+    let expected = Site::default().all(on, on).len();
+    for _ in 0..2 {
+        let found = engine.date_archive(&query, &[Source::Protv], &[Source::Protv], &Stop::never(), |_| ()).await;
+        assert!(!found.articles.iter().any(|a| names.iter().any(|n| a.url.contains(n))), "{:?}", found.articles.iter().map(|a| &a.url).filter(|u| u.contains("social")).collect::<Vec<_>>());
+        assert_eq!(found.statuses[&Source::Protv], ArchiveStatus::Found { count: expected });
+    }
+    assert!(!store.articles_on(on, Source::Protv).unwrap().iter().any(|a| names.iter().any(|n| a.url.contains(n))));
 }
 
 #[tokio::test]

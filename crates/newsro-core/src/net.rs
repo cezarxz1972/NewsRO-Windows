@@ -13,8 +13,13 @@ use crate::dates::now_ms;
 use crate::gate::{SiteGate, PACED_BURST};
 use crate::sitemap_cache::Validators;
 
-pub const USER_AGENT: &str =
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0";
+/// How the app introduces itself: as the Edge that draws its window. `version` is the one installed
+/// on this computer ("145.0.3800.58").
+pub fn user_agent(version: Option<&str>) -> String {
+    const WHEN_UNKNOWN: u32 = 145;
+    let major = version.and_then(|v| v.split('.').next()?.parse().ok()).unwrap_or(WHEN_UNKNOWN);
+    format!("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36 Edg/{major}.0.0.0")
+}
 
 /// Largest page body read into memory (homepages are ~1 MB; sitemaps a few MB).
 pub const MAX_TEXT: usize = 12 * 1024 * 1024;
@@ -112,6 +117,29 @@ pub struct Http {
     gate: Arc<SiteGate>,
     breaker: Arc<Breaker>,
     copies: Arc<Copies>,
+    is_hurried: bool,
+}
+
+/// A page's place in a site's queue: given back when nobody waits for the page any more.
+struct Turn<'a> {
+    gate: &'a SiteGate,
+    url: &'a str,
+    release: fn(&SiteGate, &str),
+    is_taken: bool,
+}
+
+impl Turn<'_> {
+    fn taken(mut self) {
+        self.is_taken = true;
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        if !self.is_taken {
+            (self.release)(self.gate, self.url);
+        }
+    }
 }
 
 /// What a page says about its own age. A `Last-Modified` equal to the moment of the answer is a
@@ -136,6 +164,11 @@ pub struct RawResponse {
 
 impl Http {
     pub fn new(timeout: Duration) -> Http {
+        Http::as_browser(timeout, None)
+    }
+
+    /// `version`: see [`user_agent`].
+    pub fn as_browser(timeout: Duration, version: Option<&str>) -> Http {
         // ring: small, pure-Rust-plus-asm crypto that builds on Windows without CMake or NASM.
         #[allow(deprecated)] // classic suites are fine for news sites
         let _ = rustls::crypto::ring::default_provider().install_default();
@@ -146,7 +179,7 @@ impl Http {
             HeaderValue::from_static("text/html,application/xhtml+xml,application/xml,application/rss+xml,application/json;q=0.9,*/*;q=0.8"),
         );
         let builder = reqwest::Client::builder()
-            .user_agent(USER_AGENT)
+            .user_agent(user_agent(version))
             .default_headers(headers)
             .connect_timeout(Duration::from_secs(4))
             .timeout(timeout)
@@ -175,7 +208,13 @@ impl Http {
             None => builder,
         };
         let client = builder.build().expect("HTTP client");
-        Http { client, timeout, gate: Arc::default(), breaker: Arc::default(), copies: Arc::default() }
+        Http { client, timeout, gate: Arc::default(), breaker: Arc::default(), copies: Arc::default(), is_hurried: false }
+    }
+
+    /// For the story the person has just opened: it counts among the site's pages, but does not
+    /// queue behind the ones read ahead.
+    pub fn hurried(&self) -> Http {
+        Http { is_hurried: true, ..self.clone() }
     }
 
     pub fn timeout(&self) -> Duration {
@@ -196,17 +235,8 @@ impl Http {
     /// [`SiteGate::reserve_paced`]), for room in the site's allowance, leaving `spare` pages of it to
     /// others, and for the pause its robots.txt asks for.
     pub async fn wait_paced(&self, url: &str, spare: usize, burst: i64) {
-        /// Gives the turn back when the reading is dropped while it waits.
-        struct Turn<'a>(&'a SiteGate, &'a str, bool);
-        impl Drop for Turn<'_> {
-            fn drop(&mut self) {
-                if !self.2 {
-                    self.0.release_paced(self.1);
-                }
-            }
-        }
         let wait = self.gate.reserve_paced(url, burst, now_ms());
-        let mut turn = Turn(&self.gate, url, false);
+        let turn = Turn { gate: &self.gate, url, release: SiteGate::release_paced, is_taken: false };
         if !wait.is_zero() {
             tokio::time::sleep(wait).await;
         }
@@ -221,8 +251,7 @@ impl Http {
             }
             tokio::time::sleep(rest).await;
         }
-        turn.2 = true;
-        drop(turn);
+        turn.taken();
         self.wait_turn(url).await;
     }
 
@@ -346,9 +375,11 @@ impl Http {
             return Err(NetError::Paused);
         }
         self.gate.record_request(url, now_ms());
-        let turn = self.gate.reserve_page(url, now_ms());
-        if !turn.is_zero() {
-            tokio::time::sleep(turn).await;
+        let wait = self.gate.reserve_page(url, now_ms());
+        if !wait.is_zero() && !self.is_hurried {
+            let turn = Turn { gate: &self.gate, url, release: SiteGate::release_page, is_taken: false };
+            tokio::time::sleep(wait).await;
+            turn.taken();
         }
         let mut request = self.client.get(url);
         if let Some(timeout) = timeout {
@@ -510,5 +541,39 @@ mod tests {
         assert!(matches!(http.get_text(&url, true).await, Err(NetError::Paused)));
         assert_eq!(count.load(Ordering::SeqCst), 1);
         assert!(NetError::Status(503).is_passing() && !NetError::Status(429).is_passing() && !NetError::Status(404).is_passing());
+    }
+
+    #[test]
+    fn the_app_introduces_itself_as_the_edge_that_is_installed() {
+        assert!(user_agent(Some("151.0.4012.9")).ends_with("Chrome/151.0.0.0 Safari/537.36 Edg/151.0.0.0"));
+        assert_eq!(user_agent(None), user_agent(Some("")));
+    }
+
+    #[tokio::test]
+    async fn the_story_just_opened_goes_ahead_of_pages_read_for_later() {
+        let (address, count) = server(|_, _| "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nda".to_string()).await;
+        let http = http();
+        // Twenty pages wanted at once: the last of them waits three seconds.
+        let queue: Vec<_> = (0..20)
+            .map(|n| {
+                let (http, url) = (http.clone(), format!("{address}/{n}"));
+                tokio::spawn(async move { http.get_text(&url, false).await })
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let started = std::time::Instant::now();
+        assert_eq!(http.hurried().get_text(&format!("{address}/opened"), false).await.unwrap(), "da");
+        assert!(started.elapsed() < Duration::from_millis(1_000), "{:?}", started.elapsed());
+        assert!(count.load(Ordering::SeqCst) < 15);
+        // The ones given up leave their turns: a page asked for now does not wait for them.
+        for page in &queue {
+            page.abort();
+        }
+        for page in queue {
+            let _ = page.await;
+        }
+        let started = std::time::Instant::now();
+        http.get_text(&format!("{address}/next"), false).await.unwrap();
+        assert!(started.elapsed() < Duration::from_millis(1_200), "{:?}", started.elapsed());
     }
 }

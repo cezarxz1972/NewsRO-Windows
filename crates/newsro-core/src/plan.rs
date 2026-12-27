@@ -218,7 +218,7 @@ pub struct Lookups {
     pub hotnews_author: Option<i64>,
     pub wordpress_author: Option<i64>,
     /// `https://observatornews.ro/autori/<nume>-id<N>.html`
-    pub observator_page: Option<String>,
+    pub observator_pages: Vec<String>,
     /// Author slugs of the outlet's own list that fit the name.
     pub known_slugs: Vec<String>,
     /// Știrile ProTV topics that answer the words; None when the list could not be read.
@@ -548,7 +548,7 @@ fn author_pages(source: Source, name: &str, period: Period, lookups: &Lookups) -
             })
             .collect(),
         Source::Observator => lookups
-            .observator_page
+            .observator_pages
             .iter()
             .map(|page| {
                 let slug = page.rsplit('/').next().unwrap_or_default().trim_end_matches(".html").to_string();
