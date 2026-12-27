@@ -278,6 +278,11 @@ impl Http {
         Self::read_capped(self.send(url, force, extra, None).await?, max).await
     }
 
+    /// The same with a limit of its own, for a server that takes its time.
+    pub async fn get_within(&self, url: &str, extra: &[(&str, &str)], limit: Duration, max: usize) -> Result<Vec<u8>, NetError> {
+        Self::read_capped(self.send(url, false, extra, Some(limit)).await?, max).await
+    }
+
     /// The first `max` bytes of a file, whether or not the server honours the range asked for.
     pub async fn get_prefix(&self, url: &str, max: usize) -> Result<Vec<u8>, NetError> {
         let range = format!("bytes=0-{}", max.saturating_sub(1));

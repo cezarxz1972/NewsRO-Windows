@@ -64,9 +64,18 @@ type Answer<'a, T> = BoxFuture<'a, Result<T, Refusal>>;
 /// The requests an archive needs (tests answer them without a network).
 pub trait Fetch: Send + Sync {
     fn page<'a>(&'a self, url: &'a str) -> Answer<'a, Vec<u8>>;
-    fn prefix<'a>(&'a self, url: &'a str, max: usize) -> Answer<'a, Vec<u8>>;
-    /// None: the copy at hand is still good.
-    fn if_changed<'a>(&'a self, url: &'a str, known: &'a Validators) -> Answer<'a, Option<(Vec<u8>, Validators)>>;
+    /// The first `max` bytes (by default of the whole answer).
+    fn prefix<'a>(&'a self, url: &'a str, max: usize) -> Answer<'a, Vec<u8>> {
+        Box::pin(async move {
+            let mut data = self.page(url).await?;
+            data.truncate(max);
+            Ok(data)
+        })
+    }
+    /// None: the copy at hand is still good (by default it never is).
+    fn if_changed<'a>(&'a self, url: &'a str, _known: &'a Validators) -> Answer<'a, Option<(Vec<u8>, Validators)>> {
+        Box::pin(async move { Ok(Some((self.page(url).await?, Validators::default()))) })
+    }
     /// About how long before a request for this address may start.
     fn expected_wait(&self, _url: &str) -> Duration {
         Duration::ZERO

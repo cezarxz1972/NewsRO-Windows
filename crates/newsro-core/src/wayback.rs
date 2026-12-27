@@ -55,9 +55,17 @@ pub fn is_timestamp(text: &str) -> bool {
     text.len() == 14 && text.bytes().all(|b| b.is_ascii_digit()) && parse_timestamp(text).is_some()
 }
 
-fn parse_timestamp(text: &str) -> Option<i64> {
+pub(crate) fn parse_timestamp(text: &str) -> Option<i64> {
     let time = NaiveDateTime::parse_from_str(text, "%Y%m%d%H%M%S").ok()?;
     Some(Utc.from_utc_datetime(&time).timestamp_millis())
+}
+
+/// The capture behind `https://web.archive.org/web/<timestamp>id_/<address>`, the way a story keeps
+/// the copy it was read from: its timestamp and the address that was saved.
+pub fn from_copy_url(copy: &str) -> Option<(String, String)> {
+    let (timestamp, original) = copy.strip_prefix("https://web.archive.org/web/")?.split_once('/')?;
+    let timestamp = timestamp.strip_suffix("id_").unwrap_or(timestamp);
+    (is_timestamp(timestamp) && original.starts_with("http")).then(|| (timestamp.to_string(), original.to_string()))
 }
 
 /// The closest capture; `Ok(None)` when the page was never archived, or only as an error page.
@@ -97,5 +105,9 @@ mod tests {
         assert_eq!(parse(r#"{"archived_snapshots":{}}"#).unwrap(), None);
         assert!(parse("<html>").is_err());
         assert!(!is_timestamp("20131340000000") && !is_timestamp("2013"));
+        let copy = raw_url("20130919044612", "http://www.a.ro:80/x?b=1");
+        assert_eq!(from_copy_url(&copy), Some(("20130919044612".into(), "http://www.a.ro:80/x?b=1".into())));
+        assert_eq!(from_copy_url("https://a.ro/web/20130919044612/http://a.ro/"), None);
+        assert_eq!(from_copy_url("https://web.archive.org/web/2013/http://a.ro/"), None);
     }
 }

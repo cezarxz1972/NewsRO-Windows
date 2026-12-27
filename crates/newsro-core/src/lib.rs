@@ -40,7 +40,9 @@ pub mod picture;
 pub mod pictures;
 pub mod plan;
 pub mod protv;
+pub mod protv_archive;
 pub mod protv_list;
+pub mod protv_recovery;
 pub mod quality;
 pub mod quotes;
 pub mod ranking;
@@ -67,5 +69,6 @@ pub mod topics;
 pub mod trends;
 pub mod video;
 pub mod wayback;
+pub mod wayback_list;
 
 pub use model::*;

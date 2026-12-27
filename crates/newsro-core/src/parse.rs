@@ -505,7 +505,8 @@ fn labels(text: &str, title: &str) -> String {
         .join(" ")
 }
 
-fn listing_date(text: &str, title: &str) -> Option<(i64, Precision)> {
+/// The date printed around a headline: `<time>`, a `data-` attribute, or a short label of its own.
+pub(crate) fn listing_date(text: &str, title: &str) -> Option<(i64, Precision)> {
     if let Some(m) = TIME_TAG.captures(text) {
         if let Some(p) = parse_romanian_date(&m[1]) {
             return Some(p);
