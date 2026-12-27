@@ -55,6 +55,8 @@ pub mod sitemap_cache;
 pub mod stats;
 pub mod stemmer;
 pub mod store;
+pub mod sync;
+mod sync_store;
 pub mod text;
 pub mod timeline;
 pub mod topics;

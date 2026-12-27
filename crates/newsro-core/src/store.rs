@@ -19,11 +19,15 @@ use crate::period::Period;
 use crate::model::{Article, Block, Category, ExtractedArticle, ExtractionMethod, Precision, Source};
 use crate::revisions::{is_meaningful_summary_change, is_meaningful_title_change};
 use crate::search::MatchMode;
+use crate::sync::Kind;
+use crate::sync_store::{note_change, note_deletion, write_shared_setting, Observer, CREATE_STATE, HISTORY_CLEARED_KEY};
 use crate::text::{fold, slug, title_from_slug};
 
 pub struct Store {
     conn: Mutex<Connection>,
     path: Option<PathBuf>,
+    /// Told when the person changes something that syncs.
+    pub(crate) observer: Mutex<Option<Observer>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -41,7 +45,9 @@ pub const MAX_ARTICLES: i64 = 60_000;
 /// Unsaved article bodies: rolling cache of 7 days / 150 articles. Saved ones are permanent.
 pub const BODY_TTL_MS: i64 = 7 * 24 * 3600 * 1000;
 pub const BODY_MAX_UNSAVED: i64 = 150;
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 8;
+/// Everything read, with its time: articles of the archive and marks that came before their article.
+pub(crate) const READS: &str = "SELECT id, MAX(read_at) FROM (SELECT id, read_at FROM articles WHERE read_at IS NOT NULL UNION ALL SELECT id, read_at FROM read_marks) GROUP BY id";
 /// "Found again" is noted at most this often, so an unchanged refresh writes next to nothing.
 const SEEN_AGAIN_MS: i64 = 6 * 3_600_000;
 /// Per-article body text cap (characters) so one huge page never bloats the database.
@@ -54,13 +60,19 @@ pub enum Shelf {
 }
 
 impl Shelf {
-    fn key(self) -> &'static str {
+    pub(crate) fn key(self) -> &'static str {
         match self {
             Shelf::Saved => "saved",
             Shelf::History => "history",
         }
     }
-    fn cap(self) -> i64 {
+    fn kind(self) -> Kind {
+        match self {
+            Shelf::Saved => Kind::Saved,
+            Shelf::History => Kind::History,
+        }
+    }
+    pub(crate) fn cap(self) -> i64 {
         match self {
             // What the user saved is never deleted by the app.
             Shelf::Saved => i64::MAX,
@@ -223,7 +235,7 @@ impl Store {
         use rusqlite::types::Value;
         let Ok(old) = Connection::open_with_flags(damaged, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY) else { return };
         let conn = self.conn();
-        for table in ["library", "settings", "custom_sources", "smart_folders", "read_marks", "enriched_authors", "sync_records"] {
+        for table in ["library", "settings", "custom_sources", "smart_folders", "read_marks", "enriched_authors", "sync_state"] {
             let names = |c: &Connection| -> Vec<String> {
                 let Ok(mut stmt) = c.prepare(&format!("SELECT name FROM pragma_table_info('{table}')")) else { return Vec::new() };
                 let names = stmt.query_map([], |r| r.get(0)).map(|rows| rows.flatten().collect()).unwrap_or_default();
@@ -264,7 +276,7 @@ impl Store {
         }
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-1024; PRAGMA mmap_size=0; PRAGMA temp_store=FILE;")?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        let store = Store { conn: Mutex::new(conn), path };
+        let store = Store { conn: Mutex::new(conn), path, observer: Mutex::default() };
         if version < SCHEMA_VERSION {
             store.migrate(version)?;
         }
@@ -395,6 +407,12 @@ impl Store {
                  UPDATE articles SET seen_at = published_at;
                  UPDATE articles SET has_video = 1 WHERE url LIKE '%/video/%' OR id IN (SELECT id FROM library WHERE content LIKE '%\"video\":{%');",
             )?;
+        }
+        if from < 8 {
+            // Folder sync: when each thing last changed, what was deleted, and when an offline text
+            // was read.
+            tx.execute_batch(CREATE_STATE)?;
+            tx.execute_batch("ALTER TABLE library ADD COLUMN content_at INTEGER;")?;
         }
         tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
         tx.commit()?;
@@ -876,11 +894,30 @@ impl Store {
     // ---------- Read state ----------
 
     pub fn set_read(&self, id: &str, read: bool, now: i64) -> Result<()> {
-        let conn = self.conn();
-        conn.execute("UPDATE articles SET read_at = ?2 WHERE id = ?1", params![id, read.then_some(now)])?;
-        if !read {
-            conn.execute("DELETE FROM read_marks WHERE id = ?1", params![id])?;
+        {
+            let conn = self.conn();
+            if read {
+                if conn.execute("UPDATE articles SET read_at = ?2 WHERE id = ?1", params![id, now])? == 0 {
+                    // Opened from an old search result: read all the same, should it arrive later.
+                    conn.execute("INSERT OR REPLACE INTO read_marks (id, read_at) VALUES (?1, ?2)", params![id, now])?;
+                }
+                note_change(&conn, Kind::Read, id, now)?;
+            } else {
+                let at = conn
+                    .query_row("SELECT MAX(read_at) FROM (SELECT read_at FROM articles WHERE id = ?1 UNION ALL SELECT read_at FROM read_marks WHERE id = ?1)", params![id], |r| r.get(0))
+                    .optional()?
+                    .flatten();
+                Self::unmark_read(&conn, id)?;
+                note_deletion(&conn, Kind::Read, id, at, now)?;
+            }
         }
+        self.changed_by_person();
+        Ok(())
+    }
+
+    pub(crate) fn unmark_read(conn: &Connection, id: &str) -> Result<()> {
+        conn.execute("UPDATE articles SET read_at = NULL WHERE id = ?1", params![id])?;
+        conn.execute("DELETE FROM read_marks WHERE id = ?1", params![id])?;
         Ok(())
     }
 
@@ -1061,26 +1098,75 @@ impl Store {
     // ---------- Library ----------
 
     pub fn add(&self, shelf: Shelf, article: &Article, now: i64) -> Result<()> {
-        let conn = self.conn();
+        {
+            let conn = self.conn();
+            Self::put_on_shelf(&conn, shelf, article, now)?;
+            Self::trim_shelf(&conn, shelf)?;
+            note_change(&conn, shelf.kind(), &article.id, now)?;
+        }
+        self.changed_by_person();
+        Ok(())
+    }
+
+    fn put_on_shelf(conn: &Connection, shelf: Shelf, article: &Article, at: i64) -> Result<()> {
         conn.execute(
             "INSERT INTO library (shelf, id, json, at) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(shelf, id) DO UPDATE SET json=excluded.json, at=excluded.at",
-            params![shelf.key(), article.id, serde_json::to_string(article)?, now],
-        )?;
-        conn.execute(
-            "DELETE FROM library WHERE shelf = ?1 AND id IN (SELECT id FROM library WHERE shelf = ?1 ORDER BY at DESC LIMIT -1 OFFSET ?2)",
-            params![shelf.key(), shelf.cap()],
+            params![shelf.key(), article.id, serde_json::to_string(article)?, at],
         )?;
         if shelf == Shelf::Saved {
-            conn.execute("UPDATE articles SET saved_at = ?2 WHERE id = ?1", params![article.id, now])?;
+            conn.execute("UPDATE articles SET saved_at = ?2 WHERE id = ?1", params![article.id, at])?;
         }
         Ok(())
     }
 
+    pub(crate) fn trim_shelf(conn: &Connection, shelf: Shelf) -> Result<()> {
+        conn.execute(
+            "DELETE FROM library WHERE shelf = ?1 AND id IN (SELECT id FROM library WHERE shelf = ?1 ORDER BY at DESC LIMIT -1 OFFSET ?2)",
+            params![shelf.key(), shelf.cap()],
+        )?;
+        Ok(())
+    }
+
+    /// An entry from a backup or another computer: on its shelf, and in the search index like any
+    /// story found here.
+    pub(crate) fn write_library(conn: &Connection, shelf: Shelf, a: &Article, at: i64) -> Result<()> {
+        conn.execute(
+            "INSERT OR IGNORE INTO articles (id, source, title, summary, url, image_url, published_at, category, is_noise, author, video, precision, seen_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+            params![a.id, a.source.id(), a.title, a.summary, a.url, a.image_url, a.published_at, a.category.id(), a.is_noise, a.author, a.video, precision_to_i(a.precision), at],
+        )?;
+        Self::put_on_shelf(conn, shelf, a, at)?;
+        if let Some(author) = &a.author {
+            conn.execute(
+                "INSERT INTO enriched_authors (id, author, checked_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(id) DO UPDATE SET author = excluded.author WHERE enriched_authors.author IS NULL",
+                params![a.id, author, at],
+            )?;
+        }
+        let rowid: i64 = conn.query_row("SELECT rowid FROM articles WHERE id = ?1", params![a.id], |r| r.get(0))?;
+        Ok(Self::reindex(conn, rowid)?)
+    }
+
+    /// The text of a saved article, read at `at`, searchable at once.
+    pub(crate) fn write_offline_copy(conn: &Connection, a: &Article, content: &ExtractedArticle, at: i64) -> Result<()> {
+        conn.execute("UPDATE library SET content = ?2, content_at = ?3 WHERE shelf = 'saved' AND id = ?1", params![a.id, serde_json::to_string(content)?, at])?;
+        let body: String = content.blocks.iter().filter_map(Block::text).collect::<Vec<_>>().join("\n").chars().take(BODY_MAX_CHARS).collect();
+        conn.execute("UPDATE articles SET body_text = ?2, body_at = ?3 WHERE id = ?1 AND body_text IS NULL", params![a.id, body, at])?;
+        let rowid: Option<i64> = conn.query_row("SELECT rowid FROM articles WHERE id = ?1", params![a.id], |r| r.get(0)).optional()?;
+        rowid.map_or(Ok(()), |rowid| Ok(Self::reindex(conn, rowid)?))
+    }
+
     /// The offline copy of a saved article (nothing is stored for the others).
     pub fn save_content(&self, id: &str, content: &ExtractedArticle) -> Result<()> {
-        let conn = self.conn();
-        conn.execute("UPDATE library SET content = ?2 WHERE shelf = 'saved' AND id = ?1", params![id, serde_json::to_string(content)?])?;
+        // Read again and unchanged: it keeps the time it was first read.
+        let changed = self.conn().execute(
+            "UPDATE library SET content = ?2, content_at = ?3 WHERE shelf = 'saved' AND id = ?1 AND content IS NOT ?2",
+            params![id, serde_json::to_string(content)?, now_ms()],
+        )?;
+        if changed > 0 {
+            self.changed_by_person();
+        }
         Ok(())
     }
 
@@ -1110,7 +1196,20 @@ impl Store {
     }
 
     pub fn remove(&self, shelf: Shelf, id: &str) -> Result<()> {
-        let conn = self.conn();
+        {
+            let conn = self.conn();
+            let at: Option<i64> = conn.query_row("SELECT at FROM library WHERE shelf = ?1 AND id = ?2", params![shelf.key(), id], |r| r.get(0)).optional()?;
+            if at.is_none() {
+                return Ok(());
+            }
+            Self::take_off_shelf(&conn, shelf, id)?;
+            note_deletion(&conn, shelf.kind(), id, at, now_ms())?;
+        }
+        self.changed_by_person();
+        Ok(())
+    }
+
+    pub(crate) fn take_off_shelf(conn: &Connection, shelf: Shelf, id: &str) -> Result<()> {
         conn.execute("DELETE FROM library WHERE shelf = ?1 AND id = ?2", params![shelf.key(), id])?;
         if shelf == Shelf::Saved {
             conn.execute("UPDATE articles SET saved_at = NULL WHERE id = ?1", params![id])?;
@@ -1119,11 +1218,20 @@ impl Store {
     }
 
     pub fn clear(&self, shelf: Shelf) -> Result<()> {
-        let conn = self.conn();
-        conn.execute("DELETE FROM library WHERE shelf = ?1", params![shelf.key()])?;
-        if shelf == Shelf::Saved {
-            conn.execute("UPDATE articles SET saved_at = NULL", [])?;
+        {
+            let mut conn = self.conn();
+            let tx = conn.transaction()?;
+            let entries: Vec<(String, i64)> = tx.prepare("SELECT id, at FROM library WHERE shelf = ?1")?.query_map(params![shelf.key()], |r| Ok((r.get(0)?, r.get(1)?)))?.flatten().collect();
+            for (id, at) in &entries {
+                Self::take_off_shelf(&tx, shelf, id)?;
+                note_deletion(&tx, shelf.kind(), id, Some(*at), now_ms())?;
+            }
+            if shelf == Shelf::History {
+                Self::write_setting(&tx, HISTORY_CLEARED_KEY, &now_ms().to_string())?;
+            }
+            tx.commit()?;
         }
+        self.changed_by_person();
         Ok(())
     }
 
@@ -1155,11 +1263,19 @@ impl Store {
     // ---------- Settings & meta ----------
 
     pub fn setting(&self, key: &str) -> Result<Option<String>> {
-        Ok(self.conn().query_row("SELECT value FROM settings WHERE key = ?1", params![key], |r| r.get(0)).optional()?)
+        Self::read_setting(&self.conn(), key)
+    }
+
+    pub(crate) fn read_setting(conn: &Connection, key: &str) -> Result<Option<String>> {
+        Ok(conn.query_row("SELECT value FROM settings WHERE key = ?1", params![key], |r| r.get(0)).optional()?)
     }
 
     pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
-        Ok(Self::write_setting(&self.conn(), key, value)?)
+        let is_shared = write_shared_setting(&self.conn(), key, value, now_ms())?;
+        if is_shared {
+            self.changed_by_person();
+        }
+        Ok(())
     }
 
     pub(crate) fn write_setting(conn: &Connection, key: &str, value: &str) -> rusqlite::Result<()> {
@@ -1496,7 +1612,7 @@ mod tests {
             // As written before the database could shrink: rows deleted, numbers with gaps.
             let conn = Connection::open(&path).unwrap();
             conn.execute_batch("CREATE TABLE filler (x)").unwrap();
-            let store = Store { conn: Mutex::new(conn), path: Some(path.clone()) };
+            let store = Store { conn: Mutex::new(conn), path: Some(path.clone()), observer: Mutex::default() };
             store.migrate(0).unwrap();
             up(&store, &[article("a", "Prima", 1), article("b", "Cutremur la Vrancea", 2), article("c", "Alegeri la Cluj", 3)]);
             store.conn().execute_batch("DELETE FROM articles_fts WHERE rowid = 1; DELETE FROM articles WHERE id = 'a'").unwrap();

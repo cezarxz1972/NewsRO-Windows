@@ -148,5 +148,7 @@ pub async fn import_backup(state: State<'_, AppState>, pending: State<'_, Pendin
     let done = tauri::async_runtime::spawn_blocking(move || engine.store().import_backup(&file, mode, now_ms())).await.map_err(text)?;
     let done = done.map_err(|e| format!("Importul nu a reușit, nimic nu s-a schimbat: {e}"))?;
     state.engine.reload_sources();
+    let engine = state.engine.clone();
+    tauri::async_runtime::spawn(async move { engine.fetch_missing_logos().await });
     Ok(done.summary())
 }

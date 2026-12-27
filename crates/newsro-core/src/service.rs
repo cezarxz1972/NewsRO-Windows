@@ -1410,6 +1410,32 @@ impl Engine {
         }
     }
 
+    async fn find_logo(&self, source: &mut CustomSource, page: &custom::PageFacts, channel: &crate::feed::Channel) {
+        for icon in custom::icon_candidates(page, channel, &source.site_url) {
+            let bytes = within(Duration::from_secs(6), self.http.get_bytes(&icon, false, &[], 2 << 20)).await.and_then(Result::ok);
+            if let Some((logo, light)) = bytes.and_then(|b| custom::encode_logo(&b)) {
+                (source.logo, source.logo_is_light) = (Some(logo), light);
+                return;
+            }
+        }
+    }
+
+    /// Sites that came from a backup, an OPML list or another computer arrive without a logo.
+    /// true when one was found.
+    pub async fn fetch_missing_logos(&self) -> bool {
+        let mut found = false;
+        for mut source in self.store.custom_sources().unwrap_or_default().into_iter().filter(|c| c.logo.is_none() && c.is_enabled) {
+            let Ok(text) = self.probe(&source.site_url).await else { continue };
+            let page = custom::page_facts(&text, &source.site_url);
+            self.find_logo(&mut source, &page, &Default::default()).await;
+            found |= source.logo.is_some() && self.store.set_logo(&source.id, source.logo.as_deref(), source.logo_is_light).is_ok();
+        }
+        if found {
+            self.reload_sources();
+        }
+        found
+    }
+
     async fn probe_feed(&self, url: &str) -> Option<Feed> {
         self.probe(url).await.ok().and_then(|t| parse_feed(&t))
     }
@@ -1482,14 +1508,7 @@ impl Engine {
             let posts = search::wordpress_posts(source.site_url.trim_end_matches('/'), "per_page=1");
             source.is_wordpress = self.probe(&posts.url).await.is_ok_and(|t| serde_json::from_str::<Vec<serde_json::Value>>(&t).is_ok());
         }
-        for icon in custom::icon_candidates(&page, &feed.channel, &source.site_url) {
-            let bytes = within(Duration::from_secs(6), self.http.get_bytes(&icon, false, &[], 2 << 20)).await.and_then(Result::ok);
-            if let Some((logo, light)) = bytes.and_then(|b| custom::encode_logo(&b)) {
-                source.logo = Some(logo);
-                source.logo_is_light = light;
-                break;
-            }
-        }
+        self.find_logo(&mut source, &page, &feed.channel).await;
         self.store.put_custom_source(&source).map_err(|e| e.to_string())?;
         self.reload_sources();
         let mut articles = feed_articles(&feed, Source::Custom(custom::intern(&source.id)), now_ms());

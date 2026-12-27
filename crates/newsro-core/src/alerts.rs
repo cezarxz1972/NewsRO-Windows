@@ -6,7 +6,10 @@ use rusqlite::params;
 use serde::{Deserialize, Serialize};
 
 use crate::model::{Article, Precision, Source};
+use crate::dates::now_ms;
 use crate::store::{Result, Store};
+use crate::sync::{Kind, ALERTS_ID};
+use crate::sync_store::note_change;
 use crate::text::fold;
 
 pub(crate) const KEY: &str = "alertSettings";
@@ -125,11 +128,24 @@ impl AlertSettings {
 
 impl Store {
     pub fn alert_settings(&self) -> AlertSettings {
-        self.setting(KEY).ok().flatten().and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default()
+        Self::read_alerts(&self.conn()).unwrap_or_default()
+    }
+
+    pub(crate) fn read_alerts(conn: &rusqlite::Connection) -> Result<AlertSettings> {
+        Ok(Self::read_setting(conn, KEY)?.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default())
     }
 
     pub fn set_alert_settings(&self, settings: &AlertSettings) -> Result<()> {
-        self.set_setting(KEY, &serde_json::to_string(settings)?)
+        {
+            let conn = self.conn();
+            if *settings == Self::read_alerts(&conn)? {
+                return Ok(());
+            }
+            Self::write_setting(&conn, KEY, &serde_json::to_string(settings)?)?;
+            note_change(&conn, Kind::Alerts, ALERTS_ID, now_ms())?;
+        }
+        self.changed_by_person();
+        Ok(())
     }
 
     /// Keeps only the items never notified before and remembers them.

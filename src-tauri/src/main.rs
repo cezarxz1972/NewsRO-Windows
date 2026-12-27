@@ -17,6 +17,7 @@ mod power;
 mod protocols;
 mod research;
 mod sitecheck;
+mod sync;
 mod webview;
 
 use std::path::Path;
@@ -125,6 +126,12 @@ fn commands() -> Commands {
         extras::export_backup,
         extras::choose_backup,
         extras::import_backup,
+        sync::sync_status,
+        sync::sync_choose_folder,
+        sync::sync_disconnect,
+        sync::sync_now,
+        sync::sync_set_automatic,
+        sync::sync_reveal,
     ])
 }
 
@@ -185,6 +192,7 @@ fn main() {
             let web = ["Cache", "Code Cache", "GPUCache"].iter().map(|d| ebwebview.join(d)).collect();
             let maintenance = Arc::new(CacheMaintenanceService::new(store.clone(), Some(cache.join(THUMBNAIL_FOLDER)), web, Some(cache)));
             app.manage(extras::PendingBackup::default());
+            app.manage(sync::Sync::default());
             app.manage(AppState {
                 engine,
                 maintenance,
@@ -205,6 +213,7 @@ fn main() {
             });
             alerts::update_tray(app.handle(), &alert_settings)?;
             alerts::spawn_background_checks(app.handle().clone());
+            sync::start(app.handle());
             if let Some(window) = app.get_webview_window("main") {
                 webview::configure(&window);
                 let _ = window.show();
@@ -242,6 +251,8 @@ fn main() {
                         if let Some(site) = app.get_webview_window(sitecheck::LABEL) {
                             let _ = site.destroy();
                         }
+                        let _ = window.hide();
+                        sync::flush_before_exit(app);
                         maintenance_before_exit(app);
                     }
                 }
@@ -275,6 +286,7 @@ pub fn set_active(app: &tauri::AppHandle, state: &AppState, label: &str, active:
     }
     if !active {
         let _ = app.emit("app-active", false);
+        sync::flush(app);
         run_maintenance(app, Trigger::Hide);
     }
     if let Some(w) = app.get_webview_window(label) {
