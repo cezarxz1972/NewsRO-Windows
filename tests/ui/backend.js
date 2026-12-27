@@ -104,6 +104,7 @@
       step(2, onlineStories('buget', 2025, 3));
       backend.lastYears = () => { step(2, onlineStories('buget', 2009, 2), { texts: { state: 'found', count: 2 } }); step(19, [], { isRunning: false, texts: { state: 'found', count: 2 } }); };
     },
+    qr_code: ({ text: address }) => (address.length > 2331 ? null : '<svg class="qr" viewBox="0 0 41 41" role="img" aria-label="Cod QR"><path fill="#fff" d="M0 0h41v41H0z"/><path d="M4 4h7v7H4z"/></svg>'),
     follow_link: () => 'https://ziar1.ro/articol', open_link: () => items[2],
     get_feed: () => ({ generatedAt: now, failed: [], needsCheck: [], stories, spikes: [], topics: [] }),
     get_latest: () => ({ generatedAt: now, failed: [], needsCheck: [], items: structuredClone(items) }),

@@ -1,6 +1,7 @@
 //! One day from every outlet, against canned archives shaped like the live answers of December 2026.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -156,6 +157,7 @@ struct Web {
     /// Answers to addresses that start so.
     also: Option<(&'static str, Answer)>,
     asked: Arc<Mutex<Vec<String>>>,
+    is_offline: Arc<AtomicBool>,
 }
 
 impl Web {
@@ -166,6 +168,9 @@ impl Web {
     fn answer(&self, url: &str) -> Result<Vec<u8>, Refusal> {
         if self.refusal.is_some() {
             return Err(Refusal::BrowserCheck);
+        }
+        if self.is_offline.load(Ordering::SeqCst) {
+            return Err(Refusal::Status(503));
         }
         if let Some((_, answer)) = self.also.filter(|(start, _)| url.starts_with(start)) {
             return Ok(answer(url).into_bytes());
@@ -414,6 +419,23 @@ async fn stopping_keeps_what_was_found_and_asking_again_goes_on() {
     let again = archive_of(&Web::default(), &kept, Duration::from_secs(20));
     let answers = again.read(historical(), &[Source::Hotnews], &[], now(), &Stop::never(), Arc::new(|_| {})).await;
     assert_eq!(answers[0].status, ArchiveStatus::Found { count: 5 });
+}
+
+#[tokio::test]
+async fn a_day_that_failed_offline_is_asked_again_once_online() {
+    let web = Web::default();
+    web.is_offline.store(true, Ordering::SeqCst);
+    let archive = archive_of(&web, &store(), Duration::from_secs(20));
+    let archive = &archive;
+    let read = || async move { archive.read(historical(), &[Source::Hotnews], &[], now(), &Stop::never(), Arc::new(|_| {})).await.remove(0) };
+    assert!(read().await.status.is_failure());
+    web.is_offline.store(false, Ordering::SeqCst);
+    archive.forget_failures();
+    assert_eq!(read().await.status, ArchiveStatus::Found { count: 5 });
+    let asked = web.asked("").len();
+    archive.forget_failures();
+    assert_eq!(read().await.articles.len(), 5);
+    assert_eq!(web.asked("").len(), asked, "what was found is kept");
 }
 
 #[tokio::test]

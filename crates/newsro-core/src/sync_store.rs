@@ -16,6 +16,7 @@ use crate::model::{Article, ArticleVideo, Block, Category, ExtractedArticle, Ext
 use crate::store::{Result, Shelf, Store, READS};
 use crate::sync::{date_from_mac, date_to_mac, number, Changes, Kind, Payload, Record, ALERTS_ID, HISTORY_LIMIT, TOMBSTONE_LIFETIME_MS};
 use crate::text::fold;
+use crate::wayback;
 
 /// Visits older than this stay in the file and are not brought here.
 const HISTORY_WINDOW_MS: i64 = 7 * 24 * 3_600_000;
@@ -159,6 +160,7 @@ fn article_value(a: &Article) -> Option<Value> {
         ("hasVideo", a.has_video.map(Value::from)),
         ("videoDuration", a.video_duration.map(Value::from)),
         ("taggedPerson", text(&a.tagged_person)),
+        ("archivedCopyURL", a.archived_copy_url.as_deref().and_then(address).map(Value::from)),
     ]))
 }
 
@@ -167,7 +169,7 @@ fn article_from(v: &Value) -> Option<Article> {
     let date = |key: &str| v.get(key).and_then(date_from_mac);
     let (url, title) = (text("url").filter(|u| is_web(u))?, text("title")?);
     Some(Article {
-        archived_copy_url: None,
+        archived_copy_url: text("archivedCopyURL").filter(|u| wayback::from_copy_url(u).is_some()),
         id: text("id")?,
         source: Source::from_id(v.get("source")?.as_str()?)?,
         summary: text("summary").unwrap_or_default(),
@@ -231,11 +233,13 @@ fn content_value(c: &ExtractedArticle) -> Option<Value> {
         ("title", Some(c.title.clone().into())),
         ("author", c.author.clone().map(Value::from)),
         ("publishedAt", c.published_at.map(date_to_mac)),
+        ("publishedPrecision", c.published_at.and(c.published_precision).and_then(|p| serde_json::to_value(p).ok())),
         ("leadImageURL", c.lead_image.as_deref().and_then(address).map(Value::from)),
         ("blocks", Some(c.blocks.iter().filter_map(block_value).collect())),
         ("gallery", Some(c.gallery.iter().filter_map(|u| address(u)).collect())),
         ("video", video),
         ("method", serde_json::to_value(c.method).ok()),
+        ("archivedCopyURL", c.archived_copy_url.as_deref().and_then(address).map(Value::from)),
     ]))
 }
 
@@ -261,8 +265,8 @@ fn content_from(v: &Value) -> Option<ExtractedArticle> {
         gallery: v.get("gallery").and_then(Value::as_array).into_iter().flatten().filter_map(|u| u.as_str()).filter(|u| is_web(u)).map(str::to_string).collect(),
         video,
         method: v.get("method").and_then(|m| serde_json::from_value(m.clone()).ok()).unwrap_or(ExtractionMethod::SourceRules),
-        published_precision: None,
-        archived_copy_url: None,
+        published_precision: v.get("publishedPrecision").and_then(|p| serde_json::from_value(p.clone()).ok()),
+        archived_copy_url: text(v, "archivedCopyURL").filter(|u| wayback::from_copy_url(u).is_some()),
     })
 }
 

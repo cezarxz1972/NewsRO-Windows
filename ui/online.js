@@ -193,7 +193,7 @@ function drawOnline() {
 // ---------- Opening a result ----------
 
 /** Google's links lead on only inside a browser: Rust follows them, then the story opens in the Reader. */
-async function openOnline(story) {
+async function openOnline(story, inTab = false) {
   const o = onlineSearch;
   const turn = o.opening = {};
   const isOver = () => o.opening !== turn;
@@ -214,8 +214,7 @@ async function openOnline(story) {
     if (isOver()) return;
     o.opening = null;
     $('#sheet').close();
-    remember(article);
-    openArticle(article.id);
+    openRead(article, inTab);
   } catch (e) { if (!isOver()) sheetStatus(String(e), true); }
 }
 
@@ -231,12 +230,12 @@ function bindOnline() {
     if (!story) return;
     e.preventDefault();
     const link = o.pages.get(story.id) ?? story.link;
-    showMenu([{ label: 'Deschide în Reader', run: () => openOnline(story) }, { label: 'Deschide în browser', run: () => openExternal(link) }, { label: 'Copiază linkul', run: () => copyText(link, 'Link copiat') }], e.clientX, e.clientY);
+    showMenu([{ label: 'Deschide în Reader', run: () => openOnline(story) }, { label: 'Deschide în tab nou', hint: 'Ctrl+clic', run: () => openOnline(story, true) }, { label: 'Deschide în browser', run: () => openExternal(link) }, { label: 'Copiază linkul', run: () => copyText(link, 'Link copiat') }], e.clientX, e.clientY);
   });
   document.addEventListener('click', (e) => {
     const t = e.target.closest('button');
     if (!t) return;
-    if (t.dataset.online) { const story = onlineStory(t); if (story) openOnline(story); return; }
+    if (t.dataset.online) { const story = onlineStory(t); if (story) openOnline(story, e.ctrlKey); return; }
     switch (t.id) {
       case 'online-clear': $('#online-input').value = ''; typeOnline(''); $('#online-input').focus(); break;
       case 'online-any': $('#online-source').value = ''; pickOnlineOutlet(''); break;

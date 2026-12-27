@@ -19,6 +19,8 @@ const DATE_LABELS: &[&str] = &["data publicarii", "data actualizarii", "data art
 /// What follows a name: "publicat la 12:00", "Data actualizării: …", or a date alone.
 static TAIL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?is)\s(?:publicat\b|actualizat\b|data (?:public|actualiz)[aă]rii).*$|[,\s]+\d{1,2}[./ ]\S+[./ ]\d{4}.*$").unwrap());
+/// "R.V" and "A. M", what is left of dotted initials once the edges are trimmed.
+static DOTTED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(?:\p{Lu}\. ?){1,3}\p{Lu}$").unwrap());
 
 pub fn normalize_author(raw: &str) -> Option<String> {
     let mut name = plain_text(raw);
@@ -53,7 +55,11 @@ pub fn normalize_author(raw: &str) -> Option<String> {
     if let Some(tail) = TAIL.find(&name) {
         name.truncate(tail.start());
     }
-    let name = collapse_whitespace(name.trim_matches(EDGE));
+    let mut name = collapse_whitespace(name.trim_matches(EDGE));
+    // "R.V." keeps its last point.
+    if DOTTED.is_match(&name) {
+        name.push('.');
+    }
     let len = name.chars().count();
     if !(2..=80).contains(&len) {
         return None;
@@ -91,19 +97,33 @@ const DESK: &[&str] = &[
 const SECTIONS: &[&str] = &[
     "stiri", "stirile", "politic", "politica", "esential", "international", "externe", "extern", "intern", "actualitate", "economie", "economic", "sport",
     "social", "cultura", "sanatate", "educatie", "justitie", "opinii", "life", "monden", "tech", "stiinta", "administratie locala", "video", "live", "ultima ora",
-    "diaspora", "top news", "coronavirus", "razboi in ucraina", "alegeri parlamentare 2016", "alegeri europarlamentare 2019",
+    "alegeri europarlamentare 2019",
+];
+/// HotNews's own sections with more than 250 stories (its public list, December 2026).
+const HOTNEWS_SECTIONS: &[&str] = &[
+    "skip to content", "finante banci", "finante", "razboi in ucraina", "presa regionala 2007", "arhiva noiembrie 2007", "coronavirus",
+    "subiectele zilei", "companii", "auto", "it", "media si publicitate", "energie", "burse", "fun", "business", "film", "radio tv", "telecom",
+    "prin oras", "faze tari", "showbiz", "archive", "vedete", "magazin", "top news", "mediu", "utile", "doctorh actualitate", "horoscop",
+    "eurofonduri", "muzica", "spatiul", "consumator", "smart woman", "infrastructura", "asigurari si pensii private", "superliga",
+    "regional europe", "diaspora", "imobiliar", "gadget", "noticias", "stiintele vietii", "economia", "opinii analize", "tehnologie",
+    "industrie feroviara", "uncategorized", "press review", "cariere", "acasa", "opinia specialistilor deloitte", "sociedad", "perspektiva",
+    "politics", "defense", "blogul pwc romania", "terra", "fotbal", "alegeri prezidentiale 2025", "alegeri parlamentare 2016",
+    "alegeri 2024", "pariuri publicitate", "copii parinti", "minte corp", "natural", "facem romania bine", "science", "dosare juridice",
+    "meet your mep", "arheologie", "deportes", "tenis", "bucharest", "russia report", "startup cafe", "intreaba un medic", "style report",
+    "haute culture", "recomandare de lectura",
 ];
 
 /// "Esențial", "Politic": where a story ran, not who wrote it.
 pub fn is_section(name: &str) -> bool {
-    SECTIONS.contains(&collapse_whitespace(&normalize(name)).trim())
+    let folded = collapse_whitespace(&normalize(name));
+    [SECTIONS, HOTNEWS_SECTIONS].iter().any(|all| all.contains(&folded.trim()))
 }
 
 /// True for a newsroom byline ("Redacția", "Digi24.ro", an added site's own name) rather than a
 /// named journalist.
 pub fn is_desk(name: &str) -> bool {
     let folded = collapse_whitespace(&normalize(name));
-    DESK.iter().any(|w| folded.contains(w)) || SECTIONS.contains(&folded.trim()) || crate::custom::is_own_name(folded.trim())
+    DESK.iter().any(|w| folded.contains(w)) || is_section(name) || crate::custom::is_own_name(folded.trim())
 }
 
 /// "M.I.", "A.C", "I. I.": initials only (link texts on Digi24 and Observator).
@@ -176,8 +196,9 @@ mod tests {
     fn prefers_named_journalists_over_desks() {
         assert!(is_desk("Redacția Digi24"));
         assert!(is_desk("Ştirile ProTV"));
-        assert!(is_desk("Esențial") && is_desk("Politic"));
-        assert!(!is_desk("Iulia Pop") && !is_desk("Ana Politic"));
+        assert!(is_desk("Esențial") && is_desk("Politic") && is_desk("Burse") && is_desk("Asigurări și pensii private"));
+        assert!(!is_desk("Iulia Pop") && !is_desk("Ana Politic") && !is_desk("Dan Auto"));
+        assert_eq!(best_author([Some("Redacția Digi24"), Some("M.I.")]).as_deref(), Some("M.I."));
         assert_eq!(best_author([Some("Redacția"), None, Some("Iulia Pop")]).as_deref(), Some("Iulia Pop"));
         assert_eq!(best_author([Some("AGERPRES"), None]).as_deref(), Some("AGERPRES"));
         assert_eq!(best_author([None, Some("")]), None);

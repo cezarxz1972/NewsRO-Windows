@@ -12,7 +12,12 @@ const editorial = {
 
 /** "1 articol", "14 articole", "20 de articole". */
 const counted = (n, one, many) => (n === 1 ? `1 ${one}` : n && (n % 100 === 0 || n % 100 >= 20) ? `${n} de ${many}` : `${n} ${many}`);
-const keep = (a, story = null) => editorial.known.set(a.id, { article: a, story });
+function keep(a, story = null) {
+  editorial.known.delete(a.id);
+  editorial.known.set(a.id, { article: a, story });
+  // More than any panel shows: the ones seen first leave.
+  if (editorial.known.size > 1000) editorial.known.delete(editorial.known.keys().next().value);
+}
 const storyOf = (id) => (state.feed?.stories ?? []).find((s) => s.lead.id === id || s.related.some((a) => a.id === id)) ?? null;
 const wideButton = (id, label) => `<button class="btn" id="${id}">${label}</button>`;
 

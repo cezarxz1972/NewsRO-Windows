@@ -99,6 +99,7 @@ pub fn update_tray(app: &AppHandle, settings: &AlertSettings) -> tauri::Result<(
         .on_menu_event(|app, event| match event.id().as_ref() {
             "open" => show_window(app),
             "quit" => {
+                crate::sync::flush_before_exit(app);
                 maintenance_before_exit(app);
                 app.exit(0);
             }

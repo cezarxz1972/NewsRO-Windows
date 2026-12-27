@@ -1,6 +1,6 @@
 //! Custom protocols served by Rust:
 //!
-//! - `thumb`: `http://thumb.localhost/?u=<image url>&w=<240|640|960>` → downsampled JPEG from the
+//! - `thumb`: `http://thumb.localhost/?u=<image url>&w=<240|640|960|1440>` → downsampled JPEG from the
 //!   bounded memory/disk caches. WebView2 never receives a multi-megabyte original.
 //! - `media`: `http://media.localhost/?u=<stream url>&r=<referer>` → Referer/Origin-aware video
 //!   proxy. HLS playlists are rewritten so every segment and key also goes through the proxy;
@@ -13,6 +13,7 @@ use tauri::http::{header, Request, Response, StatusCode};
 use tauri::{Manager, Runtime, UriSchemeContext, UriSchemeResponder};
 
 use crate::AppState;
+use newsro_core::service::LARGEST_PICTURE;
 use newsro_core::video::{is_hls, rewrite_playlist};
 
 fn query(request: &Request<Vec<u8>>) -> Vec<(String, String)> {
@@ -40,7 +41,7 @@ pub fn thumb<R: Runtime>(ctx: UriSchemeContext<'_, R>, request: Request<Vec<u8>>
         let edge = match param(&q, "w").and_then(|w| w.parse::<u32>().ok()) {
             Some(w) if w <= 240 => 240,
             // A whole-width picture on a screen scaled to 150% or more.
-            Some(w) if w > 960 => 1440,
+            Some(w) if w > 960 => LARGEST_PICTURE,
             Some(w) if w > 640 => 960,
             _ => 640,
         };

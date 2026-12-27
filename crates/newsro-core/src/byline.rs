@@ -38,11 +38,26 @@ pub(crate) fn of_page(doc: &Html, ld: &[Value], structured: Option<&Value>, body
     candidates.extend(link(doc));
     candidates.extend(agerpres_credit(doc, url));
     candidates.extend(printed(doc, own));
-    let byline = best_author(candidates.iter().map(|c| Some(c.as_str())));
+    let byline = best_author(agreeing(&candidates).map(|c| Some(c.as_str())));
     if byline.as_deref().is_some_and(is_named) {
         return byline;
     }
     sign_off(doc, body, url).or(byline)
+}
+
+/// A story signed "R.V." is by nobody whose initials are others: that name stands on the page for
+/// another story.
+fn agreeing(candidates: &[String]) -> impl Iterator<Item = &String> {
+    let letters = |text: &str| crate::text::normalize(text).chars().filter(|c| c.is_alphabetic()).collect::<Vec<char>>();
+    let signed = candidates.iter().filter_map(|c| normalize_author(c)).find(|n| n.contains('.') && is_initials(n)).map(|n| letters(&n));
+    candidates.iter().filter(move |candidate| {
+        let (Some(signed), Some(name)) = (&signed, normalize_author(candidate)) else { return true };
+        let mut rest = signed.iter().peekable();
+        for word in name.split(|c: char| !c.is_alphabetic()) {
+            rest.next_if(|c| letters(word).first() == Some(c));
+        }
+        !is_named(&name) || rest.peek().is_none()
+    })
 }
 
 // ---------- Structured data ----------
@@ -189,6 +204,7 @@ fn sign_off(doc: &Html, body: Option<&str>, url: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use crate::author::is_desk;
     use crate::extract::extract_author;
 
     const DIGI24: &str = "https://www.digi24.ro/stiri/externe/macron-2633479";
@@ -234,7 +250,7 @@ mod tests {
             ("AGERPRES/ (AS - autori: Ion Popescu, Ana Ene, editor: Maria Ionescu)", "Ion Popescu, Ana Ene"),
             ("AGERPRES/(AS - redactor: Irinela Vișan, editor: Claudia Stănescu)", "Irinela Vișan"),
             ("AGERPRES/(AS - editor online: Andreea Preda)", "Andreea Preda"),
-            ("AGERPRES/(A - autor: Ion Popescu; editor: Maria Ionescu; editor online: Ana Pop)", "Ion Popescu"),
+            ("AGERPRES/(AS - autor: George Coman; editor: Mariana Nica, editor online: Anda Badea)", "George Coman"),
             ("AGERPRES", "agerpres.ro"),
         ] {
             assert_eq!(author(&page(credit), url).as_deref(), Some(name), "{credit}");
@@ -252,6 +268,8 @@ mod tests {
             protestat duminică în centrul orașului Manchester față de modificarea codurilor penale, cu pancarte și steaguri, vreme de două ore și jumătate.</div></div>
             <div class="card"><a href="https://hotnews.ro/autor/alt-om-7">Alt Om</a></div>"#;
         assert_eq!(author(html, "https://hotnews.ro/video-protest-la-manchester-438364").as_deref(), Some("Redactia Hotnews"));
+        let burse = r#"<meta name="parsely-author" content="Burse"><a href="https://hotnews.ro/autor/redactia-hotnews-4">Redactia Hotnews</a>"#;
+        assert!(author(burse, "https://hotnews.ro/x-761096").is_some_and(|name| is_desk(&name)));
         assert_eq!(author(r#"<div class="autor-articol">Text: <a href="/echipa/ion-pop">Ion Pop</a></div>"#, "https://exemplu.ro/a").as_deref(), Some("Ion Pop"));
     }
 
@@ -267,7 +285,12 @@ mod tests {
         // kanald.ro/…-20022939 (26 May 2019), shortened.
         let html = r#"<meta property="article:author" content=" R.V."><span class="author">Autor: <a href="/autor/r.v./">R.V.</a></span>
             <p>Un cutremur a avut loc duminică dimineața.</p><div class="card"><span class="author">Author: <a href="/autor/diana-bostan/">Diana Bostan</a></span></div>"#;
-        assert_eq!(author(html, "https://www.kanald.ro/cutremur-20022939").as_deref(), Some("R.V"));
+        assert_eq!(author(html, "https://www.kanald.ro/cutremur-20022939").as_deref(), Some("R.V."));
+        // The same page, had it printed the name with a class the common rules read.
+        let card = r#"<div class="card"><a href="/alta-2">Altă știre</a><a class="author-name" href="/autor/diana-bostan/">Diana Bostan</a></div>"#;
+        let page = |initials: &str| format!(r#"<meta property="article:author" content=" {initials}"><p>Autor: <a href="/autor/{initials}/">{initials}</a></p>{card}"#);
+        assert_eq!(author(&page("R.V."), "https://www.kanald.ro/cutremur-20022939").as_deref(), Some("R.V."));
+        assert_eq!(author(&page("D.B."), "https://www.kanald.ro/cutremur-20022939").as_deref(), Some("Diana Bostan"));
     }
 
     #[test]

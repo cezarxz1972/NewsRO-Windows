@@ -103,6 +103,11 @@ impl Default for EngineConfig {
 pub const THUMBNAIL_FOLDER: &str = "thumbs";
 pub const SITEMAP_FOLDER: &str = "sitemaps";
 
+/// Longest side of the pictures kept, in pixels. The largest fills the Reader on a screen scaled to
+/// 150% or more.
+const SMALLEST_PICTURE: u32 = 160;
+pub const LARGEST_PICTURE: u32 = 1440;
+
 /// Time a page read in the background may take, and the most of one processor core that reading may
 /// use on average.
 const QUIET_BUDGET: Duration = Duration::from_secs(30);
@@ -396,6 +401,7 @@ impl Engine {
         self.notice_network();
         self.pictures.forget_refusals();
         self.http.breaker().forget();
+        self.days.forget_failures();
     }
 
     /// What the archive holds from outlets that did not answer, so their stories stay on screen.
@@ -943,7 +949,7 @@ impl Engine {
 
     /// Downsampled JPEG thumbnail (memory LRU → disk LRU → network + decode).
     pub async fn thumbnail(&self, url: &str, max_edge: u32) -> Option<Arc<Vec<u8>>> {
-        let max_edge = max_edge.clamp(160, 960);
+        let max_edge = max_edge.clamp(SMALLEST_PICTURE, LARGEST_PICTURE);
         let key = Self::thumbnail_key(url, max_edge)?;
         if let Some(hit) = self.cached_thumbnail(&key) {
             return Some(hit);
@@ -1010,7 +1016,7 @@ impl Engine {
         let Some(disk) = &self.disk else { return };
         let round = self.prefetch_round.fetch_add(1, Ordering::SeqCst) + 1;
         join_all(pictures.iter().map(|(url, edge)| async move {
-            let edge = (*edge).clamp(160, 960);
+            let edge = (*edge).clamp(SMALLEST_PICTURE, LARGEST_PICTURE);
             let Some(key) = Self::thumbnail_key(url, edge) else { return };
             let _wait = self.prefetch_wait.acquire().await;
             if self.is_paused() || self.prefetch_round.load(Ordering::SeqCst) != round || disk.contains(&key) {
@@ -1459,5 +1465,33 @@ mod tests {
         assert_eq!(engine.article("https://example.com/a", "", "").await.err().as_deref(), Some("Adresă nepermisă."));
         assert_eq!(engine.article("file:///c:/a", "", "").await.err().as_deref(), Some("Adresă nepermisă."));
         assert!(engine.thumbnail("file:///c:/a.jpg", 640).await.is_none());
+    }
+
+    /// One picture, served to whoever asks.
+    async fn picture_server(width: u32, height: u32) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut picture = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(width, height).write_to(&mut picture, image::ImageFormat::Jpeg).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let _ = socket.read(&mut [0; 4096]).await;
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", picture.get_ref().len());
+                let _ = socket.write_all(head.as_bytes()).await;
+                let _ = socket.write_all(picture.get_ref()).await;
+            }
+        });
+        address
+    }
+
+    #[tokio::test]
+    async fn a_scaled_screen_gets_the_larger_picture() {
+        let engine = Engine::new(Arc::new(Store::in_memory().unwrap()), None, EngineConfig::default());
+        let url = format!("{}/mare.jpg", picture_server(3000, 1500).await);
+        for (asked, width) in [(240, 240), (960, 960), (LARGEST_PICTURE, 1440), (9000, 1440)] {
+            let small = engine.thumbnail(&url, asked).await.expect("a picture");
+            assert_eq!(image::load_from_memory(&small).unwrap().width(), width, "{asked}");
+        }
     }
 }

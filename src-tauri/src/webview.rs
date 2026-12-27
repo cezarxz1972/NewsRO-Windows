@@ -42,6 +42,18 @@ pub fn mica_applied(window: &WebviewWindow) -> bool {
     }
 }
 
+/// The window the person works in. Tauri's own answer is false while the page has the keyboard,
+/// which it always has: it asks about the frame around it.
+pub fn is_in_front(window: &WebviewWindow) -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+        window.hwnd().is_ok_and(|frame| frame.0 == unsafe { GetForegroundWindow() })
+    }
+    #[cfg(not(windows))]
+    window.is_focused().unwrap_or(false)
+}
+
 pub fn configure(window: &WebviewWindow) {
     #[cfg(windows)]
     {
