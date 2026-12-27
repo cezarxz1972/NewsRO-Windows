@@ -5,7 +5,10 @@ use rusqlite::{params, params_from_iter, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use crate::model::{Article, Category, Source};
+use crate::dates::now_ms;
 use crate::store::{Result, Store, ARTICLE_COLUMNS};
+use crate::sync::Kind;
+use crate::sync_store::{note_change, note_deletion};
 use crate::text::fold;
 
 /// Unread matches of the last 7 days count towards the badge.
@@ -108,7 +111,10 @@ fn fts_expression(query: &str) -> Option<String> {
 
 impl Store {
     pub fn folders(&self) -> Result<Vec<Folder>> {
-        let conn = self.conn();
+        Self::read_folders(&self.conn())
+    }
+
+    pub(crate) fn read_folders(conn: &rusqlite::Connection) -> Result<Vec<Folder>> {
         let mut stmt = conn.prepare("SELECT id, name, query, author, sources, categories, created_at, sort_order FROM smart_folders ORDER BY sort_order, created_at, id")?;
         let rows = stmt.query_map([], |r| {
             let list = |i: usize| -> rusqlite::Result<Vec<String>> { Ok(serde_json::from_str(&r.get::<_, String>(i)?).unwrap_or_default()) };
@@ -145,6 +151,9 @@ impl Store {
             f.created_at = now;
         }
         Self::write_folder(&conn, &f)?;
+        note_change(&conn, Kind::Folder, &f.id, now)?;
+        drop(conn);
+        self.changed_by_person();
         Ok(f)
     }
 
@@ -158,7 +167,13 @@ impl Store {
     }
 
     pub fn delete_folder(&self, id: &str) -> Result<()> {
-        self.conn().execute("DELETE FROM smart_folders WHERE id = ?1", params![id])?;
+        {
+            let conn = self.conn();
+            let created = conn.query_row("SELECT created_at FROM smart_folders WHERE id = ?1", params![id], |r| r.get(0)).optional()?;
+            conn.execute("DELETE FROM smart_folders WHERE id = ?1", params![id])?;
+            note_deletion(&conn, Kind::Folder, id, created, now_ms())?;
+        }
+        self.changed_by_person();
         Ok(())
     }
 
@@ -189,8 +204,16 @@ impl Store {
         let since = now - UNREAD_WINDOW_MS;
         let conn = self.conn();
         let mut stmt = conn.prepare(&format!("UPDATE articles AS a SET read_at = {now} WHERE {filter} AND a.read_at IS NULL AND a.published_at >= {since} RETURNING id"))?;
-        let rows = stmt.query_map(params_from_iter(values), |r| r.get(0))?;
-        Ok(rows.collect::<std::result::Result<_, _>>()?)
+        let ids: Vec<String> = stmt.query_map(params_from_iter(values), |r| r.get(0))?.collect::<std::result::Result<_, _>>()?;
+        for id in &ids {
+            note_change(&conn, Kind::Read, id, now)?;
+        }
+        drop(stmt);
+        drop(conn);
+        if !ids.is_empty() {
+            self.changed_by_person();
+        }
+        Ok(ids)
     }
 }
 

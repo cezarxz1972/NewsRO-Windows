@@ -105,12 +105,12 @@ pub fn articles(html: &str, source: Source, now: i64) -> Vec<Article> {
         let Some(link) = card.select(&headline_link).next().or_else(|| card.select(&any_link).next()) else { continue };
         let Some(url) = address(link) else { continue };
         let title = card.select(&headline).next().map(words_of).filter(|t| t.chars().count() >= 15).unwrap_or_else(|| words_of(link));
-        let image = card.select(&picture).next().and_then(|i| ["data-src", "data-lazy-src", "src"].iter().find_map(|a| resolve_url(i.value().attr(a)?, source.home())));
+        let image = card.select(&picture).filter_map(crate::picture::of_element).filter_map(|i| resolve_url(&i, source.home())).find(|i| !is_promo_image(i));
         found.add(Item {
             url,
             title,
             summary: card.select(&teaser).next().map(words_of).filter(|t| t.chars().count() >= 30).unwrap_or_default(),
-            image: image.filter(|i| !i.starts_with("data:") && !is_promo_image(i)),
+            image,
             published: card.select(&time).next().and_then(|t| parse_romanian_date(t.value().attr("datetime")?)),
         });
     }

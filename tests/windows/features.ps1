@@ -1,0 +1,28 @@
+# Uses every feature (smoke.mjs) from an account without administrator rights, while Process
+# Monitor writes down each change to files and to the registry.
+param([Parameter(Mandatory)][string]$Zip)
+. "$PSScriptRoot/tester.ps1"
+. "$PSScriptRoot/monitor.ps1"
+New-Tester
+$exe = Expand-App $Zip 'C:\Lucru'
+# Only a machine policy opens the debugging port: the app itself never does.
+$policy = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments'
+New-Item -Path $policy -Force | Out-Null
+Set-ItemProperty -Path $policy -Name 'NewsRO.exe' -Value '--remote-debugging-port=9333'
+Copy-Item "$PSScriptRoot\smoke.mjs" C:\Lucru
+npm install --no-save --no-package-lock --prefix C:\Lucru playwright-core@1
+New-Item -ItemType Directory -Force report, C:\Lucru\raport | Out-Null
+
+Start-Monitor
+$log = Join-Path (Resolve-Path report) 'probe.log'
+$run = Start-AsTester (Get-Command node).Source "C:\Lucru\smoke.mjs `"$exe`" C:\Lucru\raport" $log
+$ended = $run.WaitForExit(12 * 60 * 1000)
+Get-Content $log, "$log.err" -Encoding utf8 | Write-Host
+if (-not $ended) { Save-Desktop 'features.png' }
+$isolated = Stop-Monitor (Split-Path $exe), 'C:\Lucru\raport'
+Copy-Item C:\Lucru\raport\* report -Recurse
+if ($env:GITHUB_STEP_SUMMARY -and (Test-Path C:\Lucru\raport\rezumat.md)) { Get-Content C:\Lucru\raport\rezumat.md -Encoding utf8 | Add-Content $env:GITHUB_STEP_SUMMARY }
+if (-not $ended) { throw 'The checks did not finish in 12 minutes' }
+if ($run.ExitCode -ne 0) { throw 'A required check failed' }
+if (-not $isolated) { throw 'NewsRO.exe wrote outside its folder' }
+exit 0

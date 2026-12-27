@@ -29,6 +29,10 @@ static PATTERNS: LazyLock<Vec<(Regex, bool)>> = LazyLock::new(|| {
         (format!(r"(?:Corespondent|Corespondentă|Corespondenta|Reporter|Reporteri){OUTLET}\s*:\s*({NAME})"), true),
         (format!(r"(?:[Rr]eportaj|[Mm]aterial)(?:ul)?(?:\s+(?:realizat|semnat|făcut|video))*\s+de\s+({NAME})\b"), false),
         (format!(r"(?m)^\s*[Dd]e\s+({NAME})\s*$"), false),
+        (format!(r"({NAME}),\s+(?:prezentator|prezentatoare|prezentatorul|prezentatoarea|moderator|moderatoarea){OUTLET}\b"), false),
+        (format!(r"(?:Prezentator|Prezentatoare|Prezentatori|Moderator){OUTLET}\s*:\s*({NAME})"), true),
+        (format!(r"(?:[Pp]rezentator(?:ul)?|[Pp]rezentatoare|[Pp]rezentatoarea|[Cc]olegul nostru|[Cc]olega noastră),?\s+({NAME})\b"), false),
+        (format!(r"[Pp]rezentat(?:ă)?\s+de\s+({NAME})\b"), false),
     ]
     .into_iter()
     .map(|(pattern, ends)| (Regex::new(&pattern).unwrap(), ends))

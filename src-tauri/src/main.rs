@@ -20,15 +20,19 @@ mod power;
 mod protocols;
 mod research;
 mod sitecheck;
+mod sync;
 mod webview;
 
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
+use newsro_core::briefing::DailyBriefing;
 use newsro_core::service::{Engine, EngineConfig, THUMBNAIL_FOLDER};
 use newsro_core::maintenance::{CacheMaintenanceService, Trigger};
 use newsro_core::research::Command;
 use tauri::{Emitter, Manager, WindowEvent};
+
+use place::give_up;
 
 pub struct AppState {
     pub engine: Arc<Engine>,
@@ -40,6 +44,13 @@ pub struct AppState {
     pub video_active: AtomicBool,
     /// When fresh articles were last compared with the alert rules (ms).
     pub last_alert_check: AtomicI64,
+    /// Wakes the background check when the alert settings change.
+    pub alerts_changed: Arc<tokio::sync::Notify>,
+    /// The Briefing on screen, for its export, and the turn it was asked in.
+    pub briefing: Mutex<Option<(u64, DailyBriefing)>>,
+    pub briefing_turn: AtomicU64,
+    /// Told once by the window: a damaged database was set aside.
+    pub startup_notice: Mutex<Option<String>>,
 }
 
 type Commands = Box<dyn Fn(tauri::ipc::Invoke) -> bool + Send + Sync>;
@@ -94,7 +105,9 @@ fn commands() -> Commands {
         commands::get_setting,
         commands::set_setting,
         commands::power_status,
+        commands::startup_notice,
         commands::app_info,
+        commands::toggle_fullscreen,
         commands::open_external,
         commands::set_active,
         personal::list_sources,
@@ -112,6 +125,7 @@ fn commands() -> Commands {
         personal::set_alert_settings,
         personal::test_alert,
         extras::export_review,
+        extras::export_briefing,
         extras::pressroom_stats,
         extras::source_health,
         extras::find_archived,
@@ -121,6 +135,12 @@ fn commands() -> Commands {
         extras::export_backup,
         extras::choose_backup,
         extras::import_backup,
+        sync::sync_status,
+        sync::sync_choose_folder,
+        sync::sync_disconnect,
+        sync::sync_now,
+        sync::sync_set_automatic,
+        sync::sync_reveal,
     ])
 }
 
@@ -151,7 +171,7 @@ fn main() {
         .register_asynchronous_uri_scheme_protocol("media", protocols::media)
         .setup(|app| {
             if let Err(e) = start(app) {
-                place::give_up(&e.to_string());
+                give_up(&e.to_string());
             }
             Ok(())
         })
@@ -186,6 +206,8 @@ fn main() {
                         if let Some(site) = app.get_webview_window(sitecheck::LABEL) {
                             let _ = site.destroy();
                         }
+                        let _ = window.hide();
+                        sync::flush_before_exit(app);
                         maintenance_before_exit(app);
                     }
                 }
@@ -200,9 +222,8 @@ fn main() {
             }
             commands(invoke)
         })
-        .build(context)
-        .expect("NewsRO failed to start")
-        .run(|_, _| {});
+        .run(context)
+        .unwrap_or_else(|e| give_up(&format!("{e}\n\nDacă lipsește Microsoft Edge WebView2, instalează-l de pe site-ul Microsoft și pornește din nou.")));
 }
 
 /// Opens the database, starts the services and shows the window.
@@ -212,7 +233,8 @@ fn start(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir_all(&data)?;
     place::prepare_temp(&places)?;
     alerts::forget_app_id(app.handle());
-    let store = Arc::new(place::open_store(&places)?);
+    let (store, startup_notice) = place::open_store(&places)?;
+    let store = Arc::new(store);
     let engine = Arc::new(Engine::new(store.clone(), Some(&cache), EngineConfig::default()));
     engine.reload_sources();
     let alert_settings = store.alert_settings();
@@ -222,6 +244,7 @@ fn start(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let maintenance = Arc::new(CacheMaintenanceService::new(store.clone(), Some(cache.join(THUMBNAIL_FOLDER)), web, Some(cache)));
     app.manage(extras::PendingBackup::default());
     app.manage(dialogs::Files::default());
+    app.manage(sync::Sync::default());
     app.manage(AppState {
         engine,
         maintenance,
@@ -230,6 +253,10 @@ fn start(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         hydration_epoch: AtomicU64::new(0),
         video_active: AtomicBool::new(false),
         last_alert_check: AtomicI64::new(0),
+        alerts_changed: Arc::default(),
+        briefing: Mutex::default(),
+        briefing_turn: AtomicU64::default(),
+        startup_notice: Mutex::new(startup_notice),
     });
     // Launch + 5 s, low priority: never competes with the first feed load.
     let handle = app.handle().clone();
@@ -239,6 +266,7 @@ fn start(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     });
     alerts::update_tray(app.handle(), &alert_settings)?;
     alerts::spawn_background_checks(app.handle().clone());
+    sync::start(app.handle());
     let mut window = tauri::WebviewWindowBuilder::from_config(app.handle(), &app.config().app.windows[0])?;
     if place::PORTABLE {
         window = window.data_directory(places.web.clone());
@@ -264,6 +292,7 @@ pub fn set_active(app: &tauri::AppHandle, state: &AppState, label: &str, active:
     }
     if !active {
         let _ = app.emit("app-active", false);
+        sync::flush(app);
         run_maintenance(app, Trigger::Hide);
     }
     if let Some(w) = app.get_webview_window(label) {

@@ -28,6 +28,17 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test -p newsro-core --locked
       - run: cargo clippy -p newsro-core --all-targets --locked -- -D warnings
+      - name: The interface against a stand-in backend (Chrome)
+        env:
+          UI_BROWSER: chrome
+        run: |
+          npm install --no-save --no-package-lock --prefix tests/ui playwright-core@1
+          node tests/ui/ui.mjs ui-report
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: Interface-pictures
+          path: ui-report/
 
   build:
     name: Build the portable folder
@@ -75,35 +86,15 @@ jobs:
       matrix:
         part: [person, company, features]
     runs-on: windows-2025
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
           name: zip
           path: zip
-      - name: Employee without administrator rights / company network
-        if: matrix.part != 'features'
-        shell: pwsh
+      - shell: pwsh
         run: ./tests/windows/${{ matrix.part }}.ps1 -Zip zip/NewsRO-Portabil.zip
-      - name: Use every feature
-        if: matrix.part == 'features'
-        shell: pwsh
-        run: |
-          Expand-Archive zip/NewsRO-Portabil.zip app
-          # GitHub runs everything elevated, and WebView2 ignores the environment variable for
-          # elevated apps: only a machine policy opens the debugging port (never in the app itself).
-          $policy = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments'
-          New-Item -Path $policy -Force | Out-Null
-          Set-ItemProperty -Path $policy -Name 'NewsRO.exe' -Value '--remote-debugging-port=9333'
-          npm install --no-save --no-package-lock --prefix tests/windows playwright-core@1
-          . ./tests/windows/monitor.ps1
-          Start-Monitor
-          $folder = Resolve-Path app/NewsRO
-          node tests/windows/smoke.mjs "$folder\NewsRO.exe" report
-          $smoke = $LASTEXITCODE
-          if (-not (Stop-Monitor $folder, "$PWD\report")) { $smoke = 1 }
-          exit $smoke
       - uses: actions/upload-artifact@v7
         if: always()
         with:

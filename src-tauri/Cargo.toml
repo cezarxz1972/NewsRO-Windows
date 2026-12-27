@@ -36,4 +36,4 @@ chrono = { version = "0.4", default-features = false }
 tauri-winrt-notification = { version = "0.8.1", optional = true }
 webview2-com = "0.39"
 windows-core = "0.62"
-windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_System_Power", "Win32_System_Registry", "Win32_Foundation", "Win32_System_SystemInformation", "Win32_System_Com", "Win32_System_Diagnostics_Debug", "Win32_Storage_FileSystem", "Wdk_System_SystemServices"] }
+windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_System_Power", "Win32_System_Registry", "Win32_Foundation", "Win32_System_SystemInformation", "Win32_System_Diagnostics_Debug", "Win32_Storage_FileSystem", "Wdk_System_SystemServices"] }

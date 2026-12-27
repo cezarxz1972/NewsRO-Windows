@@ -57,8 +57,8 @@ pub fn article_quotes(state: State<'_, AppState>, article: Article) -> QuotesVie
     let found = quotes::extract(content.as_ref().map_or(&[], |c| c.blocks.as_slice()));
     let author = article.author.as_deref().or(content.as_ref().and_then(|c| c.author.as_deref()));
     let title = content.as_ref().map_or_else(|| citation_title(&article), |c| c.title.clone());
-    let markdown = quotes::markdown(&found, &article, author, Some(&title), None);
-    let quotes = found.into_iter().map(|quote| QuoteView { citation: quotes::citation(&quote.text, &article, author, None), quote }).collect();
+    let markdown = quotes::markdown(&found, &article, author, Some(&title));
+    let quotes = found.into_iter().map(|quote| QuoteView { citation: quotes::citation(&quote.text, &article, author), quote }).collect();
     QuotesView { quotes, markdown }
 }
 

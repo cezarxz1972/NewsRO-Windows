@@ -1,0 +1,399 @@
+// The interface against a stand-in backend (backend.js), in a real browser and under the app's own
+// content security policy. Usage: node tests/ui/ui.mjs [folder for pictures]
+// Needs playwright or playwright-core; UI_BROWSER=chrome uses the Chrome already installed.
+import { createServer } from 'node:http';
+import { mkdirSync, readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { extname, join, normalize } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const require = createRequire(import.meta.url);
+const { chromium } = (() => { try { return require('playwright'); } catch { return require('playwright-core'); } })();
+const root = fileURLToPath(new URL('../../', import.meta.url));
+const out = process.argv[2];
+if (out) mkdirSync(out, { recursive: true });
+
+const csp = JSON.parse(readFileSync(join(root, 'src-tauri/tauri.conf.json'), 'utf8')).app.security.csp;
+const types = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.png': 'image/png', '.svg': 'image/svg+xml' };
+const server = createServer((request, response) => {
+  const path = normalize(decodeURIComponent(new URL(request.url, 'http://x').pathname)).replace(/^[\\/]+/, '') || 'index.html';
+  try {
+    const body = readFileSync(join(root, 'ui', path));
+    response.writeHead(200, { 'content-type': types[extname(path)] ?? 'application/octet-stream', 'content-security-policy': csp }).end(body);
+  } catch { response.writeHead(404).end(); }
+});
+await new Promise((r) => { server.listen(0, '127.0.0.1', r); });
+const address = `http://127.0.0.1:${server.address().port}/`;
+
+const browser = await chromium.launch(process.env.UI_BROWSER ? { channel: process.env.UI_BROWSER } : {});
+const picture = readFileSync(join(root, 'ui/icons/icon-192.png'));
+let failures = 0;
+
+async function open({ dark = false, width = 1280, height = 840, before = null } = {}) {
+  const context = await browser.newContext({ viewport: { width, height }, colorScheme: dark ? 'dark' : 'light', deviceScaleFactor: out ? 1.5 : 1, permissions: ['clipboard-read', 'clipboard-write'],
+    userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36' });
+  const page = await context.newPage();
+  page.errors = [];
+  page.on('pageerror', (e) => page.errors.push(`exception: ${e.message}`));
+  page.on('console', (m) => { if (m.type() === 'error' && !/Failed to load resource/.test(m.text())) page.errors.push(`console: ${m.text()}`); });
+  await page.route('http://thumb.localhost/**', (route) => (route.request().url().includes('lipsa') ? route.fulfill({ status: 404 }) : route.fulfill({ body: picture, contentType: 'image/png' })));
+  await page.route('https://embed.example/**', (route) => route.fulfill({ body: '<p>player</p>', contentType: 'text/html' }));
+  await page.addInitScript({ path: fileURLToPath(new URL('backend.js', import.meta.url)) });
+  if (before) await page.addInitScript(before);
+  page.setDefaultTimeout(5000);
+  await page.goto(address);
+  await page.waitForSelector('#page .card');
+  return page;
+}
+
+async function check(name, run, options) {
+  const at = Date.now();
+  let page;
+  try {
+    page = await open(options);
+    await run(page);
+    need(!page.errors.length, page.errors.join(' | '));
+    console.log(`ok   ${name} (${Date.now() - at} ms)`);
+  } catch (e) {
+    failures++;
+    console.log(`FAIL ${name}: ${String(e.message ?? e).split('\n').slice(0, 3).join(' ')}`);
+    if (out && page) await page.screenshot({ path: join(out, `FAIL-${name.replace(/[^\p{L}\d]+/gu, '-')}.png`) }).catch(() => {});
+  } finally { await page?.context().close(); }
+}
+function need(ok, message) { if (!ok) throw new Error(message); }
+const same = (a, b, what) => need(JSON.stringify(a) === JSON.stringify(b), `${what}: ${JSON.stringify(a)}, not ${JSON.stringify(b)}`);
+const shot = (page, name) => (out ? page.screenshot({ path: join(out, `${name}.png`) }) : null);
+const view = (page, v) => page.click(`.sidebar [data-view="${v}"]`);
+const asked = (page, cmd) => page.evaluate((c) => backend.asked(c), cmd);
+/** Opens a "•••" menu and clicks the item that starts with these words. */
+async function choose(page, button, label) {
+  await page.click(button);
+  await page.click(`#menu button:has-text("${label}")`);
+}
+const openStory = async (page, n) => {
+  await page.evaluate((i) => { const s = backend.stories[i]; remember(state.feed.stories[i].lead, state.feed.stories[i]); openArticle(s.lead.id); }, n);
+  await page.waitForFunction(() => state.reader?.content);
+};
+const until = (page, fn, arg) => page.waitForFunction(fn, arg);
+
+await check('Pictures that are missing leave no empty box', async (page) => {
+  await page.evaluate(() => { document.querySelectorAll('#page img').forEach((i) => { i.loading = 'eager'; }); });
+  await until(page, () => document.querySelector('.card .media.blank .mark') && [...document.querySelectorAll('#page img')].every((i) => i.complete));
+  same(await page.$$eval('#page .thumb', (all) => all.filter((t) => !t.querySelector('img')).length), 0, 'empty thumbnails');
+  need(await page.locator('.card .media.blank .video-badge, .card .media.blank').count(), 'no mark instead of the picture');
+  await shot(page, 'astazi');
+});
+
+await check('A Briefing of any day, from any outlets', async (page) => {
+  await view(page, 'briefing');
+  await page.waitForSelector('.brief-item');
+  same(await page.$$eval('.brief-time', (all) => all.map((x) => x.textContent)), ['14:05', '—'], 'hours');
+  await page.fill('#brief-day', '2014-05-03');
+  await page.click('[data-period="allDay"]');
+  await page.click('[data-bsrc="protv"]');
+  await page.click('[data-bsrc="hotnews"]');
+  await until(page, () => document.querySelector('.brief-item') && backend.asked('get_briefing').at(-1).sources.length === 2);
+  same((await asked(page, 'get_briefing')).at(-1), { day: '2014-05-03', period: 'allDay', sources: ['protv', 'hotnews'] }, 'question');
+  same((await asked(page, 'get_briefing')).filter((q) => q.sources.length === 1).length, 0, 'questions while still choosing');
+  await shot(page, 'briefing');
+  await choose(page, '#view-more', 'Exportă pentru Excel');
+  const { generatedAt } = await page.evaluate(() => state.briefing.data.briefing);
+  same(await asked(page, 'export_briefing'), [{ day: '2014-05-03', period: 'allDay', generatedAt, format: 'csv' }], 'export');
+});
+
+await check('A Briefing that fails says so and asks again only when told', async (page) => {
+  await page.evaluate(() => { backend.working = backend.answers.get_briefing; backend.answers.get_briefing = () => { throw 'Arhiva nu răspunde.'; }; });
+  await view(page, 'briefing');
+  await page.waitForSelector('#page-retry');
+  await page.waitForTimeout(300);
+  same((await asked(page, 'get_briefing')).length, 1, 'requests');
+  await page.evaluate(() => { backend.answers.get_briefing = backend.working; });
+  await page.click('#page-retry');
+  await page.waitForSelector('.brief-item');
+});
+
+await check('A slow old answer never replaces the newest', async (page) => {
+  await page.evaluate(() => { const real = backend.answers.date_archive; backend.answers.date_archive = async (q) => { if (q.query === '2012-01-01') await new Promise((r) => { setTimeout(r, 500); }); return real(q); }; });
+  await view(page, 'date');
+  await page.waitForSelector('#page .card');
+  await page.evaluate(() => { setEdition('2012-01-01'); setEdition('2013-02-02'); });
+  await until(page, () => state.edition.data?.day === '2013-02-02');
+  await page.waitForTimeout(700);
+  same(await page.evaluate(() => [state.edition.data.day, document.querySelector('#view-subtitle').textContent]), ['2013-02-02', 'Ziua 2013-02-02'], 'edition');
+});
+
+await check('An edition of any day, from any outlets', async (page) => {
+  await page.evaluate(() => { const real = backend.answers.date_archive; backend.answers.date_archive = (q) => { const d = real(q); d.statuses.agerpres &&= { state: 'failed' }; return d; }; });
+  await view(page, 'date');
+  await page.waitForSelector('#page .card');
+  await page.click('[data-years="10"]');
+  await until(page, () => state.edition.data?.day.startsWith('2016'));
+  need((await page.textContent('#page')).includes('Nu a răspuns: Agerpres.'), 'the silent outlet is not named');
+  await page.click('[data-esrc="protv"]');
+  await until(page, () => state.edition.data && backend.asked('date_archive').at(-1).sources.length === 1);
+  need(await page.evaluate(() => state.edition.data.articles.every((a) => a.source === 'protv')), 'another outlet is shown');
+  await shot(page, 'editie');
+  await choose(page, '#view-more', 'Exportă pagină');
+  const [e] = await asked(page, 'export_review');
+  need(e.format === 'html' && e.day.startsWith('2016') && e.articles.length > 3, 'the edition was not exported');
+  // A year typed digit by digit asks for no year in between.
+  const before = (await asked(page, 'date_archive')).length;
+  await page.evaluate(() => { const f = document.querySelector('#edition-day'); f.value = '0201-05-03'; f.dispatchEvent(new Event('change', { bubbles: true })); });
+  same((await asked(page, 'date_archive')).length, before, 'requests for year 201');
+});
+
+await check('Picking for the press review', async (page) => {
+  await view(page, 'date');
+  await page.waitForSelector('#page .card');
+  await choose(page, '#view-more', 'Selectează articole');
+  await page.click('#page .card');
+  await page.click('[data-review="csv"]');
+  const [e] = await asked(page, 'export_review');
+  same([e.articles.length, e.day, e.format], [1, null, 'csv'], 'export');
+  await page.click('#pick-done');
+  need(!(await page.locator('.picking').count()), 'still picking');
+});
+
+await check('A closed player gives its Play button back', async (page) => {
+  await openStory(page, 1);
+  await shot(page, 'articol-video');
+  await page.evaluate(() => { backend.answers.resolve_video = () => ({ src: null, hls: false, embed: 'https://embed.example/p', page: '' }); });
+  await page.click('#play-btn');
+  await page.waitForSelector('#player iframe');
+  same((await asked(page, 'set_video_active')).at(-1), { active: true }, 'the player counts as playing');
+  await page.evaluate(() => backend.emit('app-active', false));
+  need(await page.locator('#player #play-btn').count() && !(await page.locator('#player iframe').count()), 'a black box was left');
+  same((await asked(page, 'set_video_active')).at(-1), { active: false }, 'after hiding');
+  await page.evaluate(() => { backend.emit('app-active', true); state.reader.content.video.embedUrl = null; backend.answers.resolve_video = () => ({ src: null, hls: false, embed: null, page: '' }); });
+  await page.click('#play-btn');
+  await page.click('#video-outside');
+  same(await asked(page, 'open_external'), [{ url: 'https://stirileprotv.ro/stire-1' }], 'the way out');
+  await shot(page, 'video-indisponibil');
+});
+
+await check('A video that fails after the article was closed changes nothing', async (page) => {
+  await page.evaluate(() => { backend.answers.resolve_video = async () => { await new Promise((r) => { setTimeout(r, 200); }); return { src: 'http://media.localhost/none.mp4', hls: false, embed: 'https://embed.example/p', page: '' }; }; });
+  await openStory(page, 1);
+  await page.click('#play-btn');
+  await page.keyboard.press('Escape');
+  await openStory(page, 2);
+  await page.waitForTimeout(500);
+  same(await page.locator('#reader iframe, #reader video').count(), 0, 'players in another article');
+});
+
+await check('Two versions side by side', async (page) => {
+  await openStory(page, 0);
+  await page.keyboard.press('Control+\\');
+  await page.waitForSelector('#side-body h1');
+  await until(page, () => document.querySelectorAll('#side-body p').length > 5);
+  await shot(page, 'alaturi');
+  const ids = () => page.evaluate(() => [state.reader.article.id, state.split.article.id]);
+  const [left, right] = await ids();
+  await page.click('#side-swap');
+  same(await ids(), [right, left], 'swapped');
+  await page.click('#side-source');
+  same(await page.locator('#menu button').count(), 2, 'other outlets to choose');
+  await page.locator('#menu button').first().click();
+  need((await ids())[1] !== left, 'the outlet did not change');
+  await page.keyboard.press('Escape');
+  need(await page.isHidden('#reader-side') && await page.isVisible('#reader'), 'Esc closes only the pane');
+  await page.keyboard.press('Escape');
+  await page.waitForSelector('#reader', { state: 'hidden' });
+});
+
+await check('The Reader menu', async (page) => {
+  await openStory(page, 0);
+  await choose(page, '#reader-more', 'Font cu serife');
+  same((await asked(page, 'set_setting')).at(-1), { key: 'readerSerif', value: '1' }, 'serif');
+  await page.click('#reader-more');
+  await shot(page, 'meniu-articol');
+  await page.click('#menu button:has-text("Text mai mare")');
+  await page.click('#menu button:has-text("Text mai mare")');
+  same((await asked(page, 'set_setting')).at(-1), { key: 'readerSize', value: '21' }, 'size after two clicks');
+  await page.click('#reader-more');
+  need(await page.isHidden('#menu'), 'a second click on ••• closes the menu');
+  await page.keyboard.press('Control+Shift+C');
+  await page.keyboard.press('ArrowDown');
+  await page.keyboard.press('ArrowDown');
+  await page.keyboard.press('Enter');
+  await until(page, () => backend.asked('citation').length);
+  same((await asked(page, 'citation'))[0].kind, 'link', 'chosen with the keyboard');
+  same(await page.evaluate(() => navigator.clipboard.readText()), 'citare link', 'clipboard');
+  await page.keyboard.press('Control+Shift+U');
+  same((await asked(page, 'set_read')).at(-1).read, false, 'unread');
+  await page.keyboard.press('Control+s');
+  await until(page, () => document.querySelector('#reader-save').classList.contains('on'));
+});
+
+await check('Shortcuts move between pages', async (page) => {
+  for (const [key, v] of [['2', 'briefing'], ['5', 'latest'], ['6', 'saved'], [',', 'settings'], ['1', 'today']]) {
+    await page.keyboard.press(`Control+${key}`);
+    same(await page.evaluate(() => state.view), v, `Ctrl+${key}`);
+  }
+  await page.keyboard.press('F1');
+  await page.waitForSelector('.keys');
+  await shot(page, 'scurtaturi');
+  await page.click('#panel-close');
+  await page.keyboard.press('F11');
+  await until(page, () => document.body.classList.contains('fullscreen'));
+  await page.keyboard.press('Escape');
+  await until(page, () => !document.body.classList.contains('fullscreen'));
+});
+
+await check('Latest refreshes itself only when asked', async (page) => {
+  await view(page, 'latest');
+  await page.waitForSelector('.wire-item');
+  await choose(page, '#view-more', 'Actualizează singur');
+  same((await asked(page, 'set_setting')).filter((s) => s.key === 'autoRefresh'), [{ key: 'autoRefresh', value: '1' }], 'setting');
+  need((await page.textContent('#toolbar-actions')).includes('60 s'), 'not said in the header');
+  await shot(page, 'latest');
+});
+
+await check('Sync through a folder', async (page) => {
+  await view(page, 'settings');
+  await page.click('#sync-choose');
+  await page.waitForSelector('#sync-now');
+  await page.click('#sync-now');
+  await page.waitForSelector('#sync-box .warn');
+  await page.locator('#sync-box').scrollIntoViewIfNeeded();
+  await shot(page, 'sincronizare');
+  await page.click('#sync-auto');
+  same(await asked(page, 'sync_set_automatic'), [{ on: false }], 'automatic');
+  await view(page, 'today');
+  await page.evaluate(() => { backend.read.add(backend.items[0].id); backend.emit('sync', { status: { folder: 'C:\\x', automatic: true, running: false, lastAt: 1, lastSummary: '', error: null }, changes: { library: true, reads: true, folders: false, sources: false, alerts: false, settings: false } }); });
+  await until(page, () => document.querySelector(`#page [data-id="${CSS.escape(backend.items[0].id)}"]`).classList.contains('read'));
+  await view(page, 'settings');
+  await page.click('#sync-off');
+  await page.waitForSelector('#sync-choose:has-text("Alege folderul")');
+});
+
+await check('Folders and lists keep their actions in the menu', async (page) => {
+  await view(page, 'folder:f1');
+  await page.waitForSelector('#page .row');
+  await choose(page, '#view-more', 'Marchează toate');
+  await until(page, () => backend.asked('mark_folder_read').length === 1);
+  await choose(page, '#view-more', 'Editează dosarul');
+  await page.click('#sheet-cancel');
+  await openStory(page, 0);
+  await page.keyboard.press('Control+s');
+  await page.keyboard.press('Escape');
+  await view(page, 'saved');
+  await page.waitForSelector('#page .row');
+  await choose(page, '#view-more', 'Exportă toată lista');
+  same((await asked(page, 'export_collection'))[0], { shelf: 'saved', title: 'Articole salvate' }, 'export');
+});
+
+await check('Search shows its filters and its menu', async (page) => {
+  await page.keyboard.press('Control+k');
+  await page.keyboard.type('buget');
+  await page.waitForSelector('#search-list .row');
+  await shot(page, 'cautare');
+  await choose(page, '#view-more', 'Salvează ca dosar');
+  same(await page.inputValue('#folder-query'), 'buget', 'folder words');
+});
+
+await check('A problem at launch stays on screen', async (page) => {
+  await page.waitForSelector('#sheet[open] >> text=Baza de date a fost refăcută.');
+}, { before: () => { backend.answers.startup_notice = () => 'Baza de date a fost refăcută.'; } });
+
+for (const dark of [false, true]) {
+  await check(`Letters are readable, ${dark ? 'dark' : 'light'}`, async (page) => {
+    const poor = [];
+    for (const v of ['today', 'briefing', 'date', 'latest', 'settings']) {
+      await view(page, v);
+      await page.waitForTimeout(150);
+      poor.push(...await page.evaluate(worstContrast, v));
+      if (dark) await shot(page, `intunecat-${v}`);
+    }
+    await openStory(page, 0);
+    poor.push(...await page.evaluate(worstContrast, 'reader'));
+    same([...new Set(poor)], [], 'below 4.5:1');
+  }, { dark });
+}
+
+// The portable app's own file window (ui/files.js): the one from Windows writes in the registry.
+const openFiles = (page, mode, name = '') => page.evaluate(([m, n]) => backend.emit('file-window', { mode: m, kind: m === 'save' ? 'CSV' : 'Backup NewsRO', name: n, folder: backend.folderAt('D:\\Documente') }), [mode, name]);
+const shownFolder = (page, path) => page.waitForFunction((p) => document.querySelector('#file-folder').textContent === p, path);
+const closedFiles = (page) => page.waitForSelector('#file-window', { state: 'hidden' });
+
+await check('„Salvează ca” goes through folders and asks before replacing', async (page) => {
+  await openFiles(page, 'save', 'Revista presei 27.12.2026.csv');
+  same(await page.evaluate(() => { const n = document.querySelector('#file-name'); return document.activeElement === n && n.value.slice(n.selectionStart, n.selectionEnd); }), 'Revista presei 27.12.2026', 'selected');
+  await shot(page, 'salveaza');
+  await page.click('[data-folder="D:\\\\Ședințe"]');
+  need(/Acces refuzat/.test(await page.textContent('#file-note')), 'a refused folder is not explained');
+  await page.click('.file-row[data-folder="D:\\\\gol"]');
+  need(/gol/.test(await page.textContent('#file-list')), 'an empty folder looks broken');
+  await page.click('#file-new');
+  await page.keyboard.type('Presă');
+  await page.keyboard.press('Enter');
+  await shownFolder(page, 'D:\\Presă');
+  same(await page.evaluate(() => document.activeElement.id), 'file-name', 'focus after a new folder');
+  await page.click('#file-up');
+  await shownFolder(page, 'D:\\');
+  need(await page.isDisabled('#file-up'), 'nothing is above a drive');
+  const label = (text) => page.waitForFunction((t) => document.querySelector('#file-ok').textContent === t, text);
+  await page.click('.file-row[data-file]');
+  await page.click('#file-ok');
+  await label('Înlocuiește');
+  await page.fill('#file-name', 'D:\\gol');
+  await label('Salvează');
+  await page.keyboard.press('Enter');
+  await shownFolder(page, 'D:\\gol');
+  await page.click('#file-up');
+  await page.fill('#file-name', 'revista.csv');
+  await page.click('#file-ok');
+  await label('Înlocuiește');
+  await page.click('#file-ok');
+  await closedFiles(page);
+  same((await asked(page, 'files_choose')).at(-1).replace, true, 'replace');
+});
+
+await check('A file and a folder are chosen in the same window', async (page) => {
+  await openFiles(page, 'open');
+  await page.click('[data-folder="D:\\\\"]');
+  await shownFolder(page, 'D:\\');
+  await shot(page, 'deschide');
+  await page.keyboard.press('Escape');
+  await closedFiles(page);
+  same((await asked(page, 'files_cancel')).length, 1, 'cancelled');
+  await openFiles(page, 'folder');
+  await page.fill('#file-name', 'D:\\gol');
+  await page.keyboard.press('Enter');
+  await shownFolder(page, 'D:\\gol');
+  await shot(page, 'alege-folderul');
+  await page.click('#file-ok');
+  await closedFiles(page);
+  same((await asked(page, 'files_choose')).at(-1), { folder: 'D:\\gol', name: '', replace: false }, 'chosen');
+}, { dark: true });
+
+await check('The file window fits the smallest NewsRO window', async (page) => {
+  await openFiles(page, 'save', 'a.csv');
+  const box = await page.locator('#file-ok').boundingBox();
+  need(box && box.y + box.height < 560 && box.x + box.width < 880, JSON.stringify(box));
+}, { width: 880, height: 560 });
+
+/** Every visible piece of text against the solid colour behind it. */
+function worstContrast(where) {
+  const parse = (c) => { const n = c.match(/[\d.]+/g).map(Number); return { r: n[0], g: n[1], b: n[2], a: n[3] ?? 1 }; };
+  const over = (top, under) => ({ r: top.r * top.a + under.r * (1 - top.a), g: top.g * top.a + under.g * (1 - top.a), b: top.b * top.a + under.b * (1 - top.a), a: 1 });
+  const light = ({ r, g, b }) => [r, g, b].map((v) => v / 255).map((v) => (v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4)).reduce((s, v, i) => s + v * [0.2126, 0.7152, 0.0722][i], 0);
+  const found = new Set();
+  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  while (walker.nextNode()) {
+    const el = walker.currentNode.parentElement;
+    if (!walker.currentNode.textContent.trim() || !el.checkVisibility() || el.closest('.video-badge, .play-btn, .mark, option, :disabled, .read, script, style')) continue;
+    const layers = [];
+    for (let e = el; e; e = e.parentElement) { const c = parse(getComputedStyle(e).backgroundColor); if (c.a) layers.push(c); if (c.a === 1) break; }
+    const back = layers.reverse().reduce((under, top) => over(top, under), { r: 255, g: 255, b: 255, a: 1 });
+    const [a, b] = [light(over(parse(getComputedStyle(el).color), back)), light(back)].sort((x, y) => y - x);
+    const ratio = (a + 0.05) / (b + 0.05);
+    if (ratio < 4.5) found.add(`${where} ${el.className || el.tagName} „${el.textContent.trim().slice(0, 24)}” ${ratio.toFixed(1)}`);
+  }
+  return [...found];
+}
+
+await browser.close();
+server.close();
+console.log(failures ? `${failures} failed` : 'all passed');
+process.exit(failures ? 1 : 0);

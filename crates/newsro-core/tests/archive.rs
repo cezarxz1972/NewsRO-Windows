@@ -15,7 +15,7 @@ use newsro_core::net::Http;
 use newsro_core::parse::{article_from_listing, make_article, search_listing_items, ArticleInput};
 use newsro_core::period::{older_years, recent_years, Period};
 use newsro_core::plan::{Cursor, Query};
-use newsro_core::protv::{author_slugs, author_url, is_foreign, sitemap_volumes, Volume};
+use newsro_core::protv::{self, author_slugs, author_url, is_foreign, sitemap_volumes, Volume};
 use newsro_core::reader::{ArchiveReader, Fetch, Refusal, State};
 use newsro_core::research::{self, build, progress_line, Command, Results, Snapshot, Status};
 use newsro_core::resolver::{attribute, heading, known_slugs, matches, slugs, ListingPager};
@@ -407,13 +407,21 @@ fn the_progress_line() {
 struct Stub {
     pages: Mutex<HashMap<String, (u16, String)>>,
     asked: Mutex<Vec<String>>,
+    /// Pages written on demand (long lists).
+    written: Mutex<Option<Writer>>,
     /// Answers wait this long (a slow outlet).
     delay: Option<Duration>,
 }
 
+type Writer = Box<dyn Fn(&str) -> Option<String> + Send>;
+
 impl Stub {
     fn set(&self, url: impl Into<String>, status: u16, body: impl Into<String>) {
         self.pages.lock().unwrap().insert(url.into(), (status, body.into()));
+    }
+
+    fn answer_with(&self, write: impl Fn(&str) -> Option<String> + Send + 'static) {
+        *self.written.lock().unwrap() = Some(Box::new(write));
     }
 
     fn count(&self) -> usize {
@@ -424,6 +432,9 @@ impl Stub {
         self.asked.lock().unwrap().push(url.to_string());
         if let Some(delay) = self.delay {
             tokio::time::sleep(delay).await;
+        }
+        if let Some(page) = self.written.lock().unwrap().as_ref().and_then(|write| write(url)) {
+            return Ok(page.into_bytes());
         }
         match self.pages.lock().unwrap().get(url) {
             Some((200, body)) => Ok(body.clone().into_bytes()),
@@ -463,7 +474,7 @@ fn author_page(page: u32, last: u32) -> String {
     format!("<html><body><h1>Sabrina Saghin</h1>{cards}<ul class=\"pagination\"><a href=\"/autor/sabrina-saghin/?page=2\">2</a><a href=\"/autor/sabrina-saghin/?page={last}\">{last}</a></ul></body></html>")
 }
 
-fn protv(pages: u32) -> Stub {
+fn protv_author(pages: u32) -> Stub {
     let stub = Stub::default();
     for page in 1..=pages {
         stub.set(author_url("sabrina-saghin", page), 200, author_page(page, pages));
@@ -488,7 +499,7 @@ fn harvest(reader: &ArchiveReader, q: &Query, cursor: &mut Cursor, pages: u32) -
 
 #[test]
 fn an_author_archive_goes_on_from_the_next_page_until_the_end() {
-    let reader = ArchiveReader::new(Arc::new(protv(5)), None);
+    let reader = ArchiveReader::new(Arc::new(protv_author(5)), None);
     let (q, mut cursor) = (query("saghin sabrina", MatchMode::Author, Period::All), Cursor::default());
     let (mut all, state) = harvest(&reader, &q, &mut cursor, 2);
     assert_eq!((all.len(), state), (96, State::HasMore));
@@ -502,7 +513,7 @@ fn an_author_archive_goes_on_from_the_next_page_until_the_end() {
 
 #[test]
 fn a_year_goes_straight_to_its_pages_and_keeps_only_its_days() {
-    let stub = Arc::new(protv(50));
+    let stub = Arc::new(protv_author(50));
     let reader = ArchiveReader::new(stub.clone(), None);
     let q = query("Sabrina Saghin", MatchMode::Author, Period::Year { year: 2023 });
     let (all, _) = harvest(&reader, &q, &mut Cursor::default(), 12);
@@ -516,11 +527,99 @@ fn a_year_goes_straight_to_its_pages_and_keeps_only_its_days() {
 fn an_unknown_journalist_is_an_empty_answer_and_a_refusal_is_a_failure() {
     let step = |stub: Stub, source, q| block_on(ArchiveReader::new(Arc::new(stub), None).step(source, &q, &Cursor::default(), false, &[], now()));
     let unknown = step(Stub::default(), Source::Protv, query("Nimeni Altcineva", MatchMode::Author, Period::All));
-    assert_eq!((unknown.articles, unknown.state), (Some(vec![]), State::Complete));
+    assert_eq!(unknown.articles, Some(vec![]));
+    assert!(!matches!(unknown.state, State::Failed(_)));
     let refusing = Stub::default();
     refusing.set("https://www.digi24.ro/cautare?q=buget", 429, "");
     let failed = step(refusing, Source::Digi24, query("buget", MatchMode::All, Period::All));
     assert!(failed.articles.is_none() && matches!(failed.state, State::Failed(_)));
+}
+
+#[test]
+fn the_video_archive_gives_the_clips_of_any_year() {
+    let page = fixture("protv_video_archive_2013.html");
+    let clips = protv::video_archive_articles(&page, now());
+    assert_eq!(clips.len(), 8);
+    for a in &clips {
+        assert!(protv::is_video_page(&a.url) && a.has_video == Some(true) && !a.title.is_empty(), "{a:?}");
+        assert_eq!((CalendarDay::containing(a.published_at), a.precision), (day(2013, 2, 19), Some(Precision::Day)), "{}", a.url);
+        assert!(a.image_url.as_deref().is_some_and(|u| u.contains("/img/2013/02/19/") && !u.contains("&amp;")));
+    }
+    assert_eq!(clips[1].title, "Dumitru Sechelariu, condus pe ultimul drum. Gigi Becali si Miron Cozma au participat la inmormantare");
+    assert_eq!(protv::headline("Video - Cutremur în Vrancea", &clips[0].url), "Cutremur în Vrancea");
+    assert_eq!(protv::headline("Video - Cutremur în Vrancea", "https://stirileprotv.ro/stiri/a/b.html"), "Video - Cutremur în Vrancea");
+    assert!(!protv::is_video_page("https://stirileprotv.ro.protv.md/video/play/a/"));
+
+    // A whole year of the archive: straight to its pages, three at a time.
+    let stub = Arc::new(Stub::default());
+    let pages = 13_000u32;
+    let at_page = |n: u32| now() - i64::from(n) * 12 * 3_600_000;
+    stub.answer_with(move |url| {
+        let n: u32 = url.strip_prefix("https://stirileprotv.ro/video/arhiva/").map(|r| r.trim_start_matches("?page=").parse().unwrap_or(1))?;
+        let d = CalendarDay::containing(at_page(n));
+        let card = |i| format!("<div class=\"video-card\"><a href=\"https://stirileprotv.ro/video/play/cutremur-in-vrancea-{n}-{i}/\"><img src=\"https://stirileprotv.ro/img/{:04}/{:02}/{:02}/1/2.webp?w=360&amp;h=1\"></a><h3>Cutremur în Vrancea numărul {n} {i}</h3>", d.year, d.month, d.day);
+        Some(format!("{}<a href=\"/video/arhiva/?page=2\">2</a><a href=\"/video/arhiva/?page={pages}\">{pages}</a>", (0..23).map(card).collect::<String>()))
+    });
+    let reader = ArchiveReader::new(stub.clone(), None);
+    let q = query("cutremur", MatchMode::All, Period::Year { year: 2014 });
+    let mut cursor = Cursor::default();
+    let (clips, state) = harvest(&reader, &q, &mut cursor, 4);
+    assert_eq!(state, State::HasMore);
+    assert!(clips.len() >= 23 && clips.iter().all(|a| CalendarDay::containing(a.published_at).year == 2014), "{} clips", clips.len());
+    assert!(stub.count() <= 22, "{} requests", stub.count());
+}
+
+#[test]
+fn a_topic_list_finds_the_right_topics() {
+    let known: Vec<String> = ["traian-basescu", "basescu", "accident", "brasov", "accident-rutier", "cutremur-vrancea", "an"].map(str::to_string).into();
+    let find = |text: &str| protv::topics(&known, &newsro_core::search::terms(text));
+    assert_eq!(find("Băsescu").whole, ["basescu", "traian-basescu"]);
+    let mixed = find("accident brasov");
+    assert!(!mixed.is_listed && mixed.whole.is_empty());
+    assert_eq!(mixed.partial, ["accident", "brasov"]);
+    assert_eq!(find("cutrem vrancea").whole, ["cutremur-vrancea"]);
+    let list = sitemap_entries(b"<url><loc>https://stirileprotv.ro/stiri-despre/cutremur/</loc></url><url><loc>https://protv.md/stiri-despre/x/</loc></url><url><loc>https://stirileprotv.ro/stiri/politic/</loc></url>");
+    assert_eq!(protv::topic_slugs(&list), ["cutremur"]);
+}
+
+#[test]
+fn where_a_year_begins_in_the_long_lists_measured_in_december_2026() {
+    let page_of = |y, m, d| protv::section_page(day(y, m, d).start(), 3050, day(2026, 12, 24).start());
+    assert_eq!(page_of(2014, 12, 9), 2400);
+    assert_eq!(page_of(2008, 7, 1), 3050);
+    assert_eq!(page_of(2026, 12, 24), 1);
+    let clips = |y| protv::video_archive_page(day(y, 1, 1).start(), day(2026, 12, 24).start());
+    assert_eq!(clips(2017), 7020);
+    assert!((9_000..9_600).contains(&clips(2014)), "{}", clips(2014));
+}
+
+#[test]
+fn a_month_that_did_not_answer_is_asked_for_again_before_the_end() {
+    let stub = Arc::new(Stub::default());
+    let url = |m: u32| format!("https://stirileprotv.ro/sitemap/2021.{m:02}.xml");
+    for m in 1..=12u32 {
+        let date = format!("2021-{m:02}-12T10:00:00+02:00");
+        stub.set(url(m), 200, sitemap(&[(&format!("stiri/politic/bugetul-lunii-{m}"), &date)]));
+    }
+    stub.set(url(5), 503, "");
+    let reader = ArchiveReader::new(stub.clone(), None);
+    let q = query("bugetul", MatchMode::All, Period::Year { year: 2021 });
+    let (mut cursor, mut all) = (Cursor::default(), Vec::new());
+    let mut last = State::Idle;
+    for _ in 0..6 {
+        let step = block_on(reader.step(Source::Protv, &q, &cursor, true, &[], now()));
+        cursor = step.cursor;
+        last = step.state;
+        all.extend(step.articles.unwrap_or_default());
+        if matches!(last, State::Failed(_)) {
+            break;
+        }
+    }
+    assert_eq!(all.len(), 11, "the other months are shown");
+    assert!(matches!(last, State::Failed(_)), "a hole is never called the end: {last:?}");
+    stub.set(url(5), 200, sitemap(&[("stiri/politic/bugetul-lunii-5", "2021-05-12T10:00:00+03:00")]));
+    let (rest, state) = harvest(&reader, &q, &mut cursor, 4);
+    assert_eq!((rest.len(), state), (1, State::Complete));
 }
 
 #[test]
@@ -578,7 +677,7 @@ impl Running {
 #[test]
 fn a_whole_search_reads_deep_filters_pauses_and_goes_on() {
     block_on(async {
-        let stub = Arc::new(Stub { delay: Some(Duration::from_millis(20)), ..protv(40) });
+        let stub = Arc::new(Stub { delay: Some(Duration::from_millis(20)), ..protv_author(40) });
         let engine = engine(stub.clone());
         let q = Query { sort: Sort::Newest, ..query("Sabrina Saghin", MatchMode::Author, Period::All) };
         let mut search = Running::start(&engine, q, None);

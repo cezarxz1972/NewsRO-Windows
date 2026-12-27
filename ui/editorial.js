@@ -71,7 +71,7 @@ function openPanel(html, actions = '') {
 // ---------- „Cine a dat primul & ce unghi are" ----------
 
 function comparisonHtml(c, currentId) {
-  return `<header><div><h3>Cine a dat primul &amp; ce unghi are</h3><p>${esc(c.summary)}</p></div><button class="btn" id="compare-copy">Copiază comparația (MD)</button></header>
+  return `<header><div><h3>Cine a dat primul &amp; ce unghi are</h3><p>${esc(c.summary)}</p></div><span class="header-actions">${currentId && splitChoices().length ? '<button class="btn" id="split-open">Compară alături</button>' : ''}<button class="btn" id="compare-copy">Copiază comparația (MD)</button></span></header>
     ${c.rows.map((r) => {
       const a = r.article;
       const facts = [r.wordText, r.quoteText].filter(Boolean).join(' · ');

@@ -35,9 +35,25 @@ function Expand-App([string]$Zip, [string]$Folder) {
   $exe.FullName
 }
 
-function Start-App([string]$Exe) {
-  Start-Process -FilePath $Exe -Credential $Cred -LoadUserProfile -WorkingDirectory (Split-Path $Exe) -PassThru
+# A program started for another account inherits this one's environment: it gets the folders it
+# would have if the person had opened it.
+function Start-AsTester([string]$Program, [string]$Arguments, [string]$Log) {
+  $theirs = 'C:\Users\angajat'
+  $set = @{ USERPROFILE = $theirs; APPDATA = "$theirs\AppData\Roaming"; LOCALAPPDATA = "$theirs\AppData\Local"; TEMP = "$theirs\AppData\Local\Temp"; TMP = "$theirs\AppData\Local\Temp"; USERNAME = 'angajat'; GITHUB_STEP_SUMMARY = 'C:\Lucru\raport\rezumat.md' }
+  $how = @{ FilePath = $Program; Credential = $Cred; LoadUserProfile = $true; WorkingDirectory = (Split-Path $Program); PassThru = $true }
+  if ($Arguments) { $how.ArgumentList = $Arguments }
+  if ($Log) { $how.RedirectStandardOutput = $Log; $how.RedirectStandardError = "$Log.err" }
+  $before = @{}
+  foreach ($name in $set.Keys) { $before[$name] = [Environment]::GetEnvironmentVariable($name); [Environment]::SetEnvironmentVariable($name, $set[$name]) }
+  try {
+    $process = Start-Process @how
+    # Asked for now, or the exit code is lost when the program ends.
+    $process.Handle | Out-Null
+    $process
+  } finally { foreach ($name in $before.Keys) { [Environment]::SetEnvironmentVariable($name, $before[$name]) } }
 }
+
+function Start-App([string]$Exe) { Start-AsTester $Exe }
 
 # By title: NewsRO also owns an invisible helper window that .NET can take for the main one.
 function Get-Window($Process) {
@@ -70,7 +86,7 @@ function Wait-Window($Process, [int]$Seconds = 40) {
 }
 
 # Reads the message box NewsRO shows when it cannot run, and closes it.
-function Read-Message([int]$Seconds = 20) {
+function Read-Message([int]$Seconds = 40) {
   for ($i = 0; $i -lt $Seconds * 5; $i++) {
     $box = [NewsRO.Win32]::FindWindowW('#32770', 'NewsRO')
     if ($box -ne [IntPtr]::Zero) {
@@ -83,7 +99,22 @@ function Read-Message([int]$Seconds = 20) {
     }
     Start-Sleep -Milliseconds 200
   }
+  Save-Desktop 'no-message.png'
   throw 'NewsRO did not explain what is wrong'
+}
+
+# NewsRO.exe with the WebView2 processes it started: private memory now, processor time so far.
+function Measure-App($Process) {
+  $all = Get-CimInstance Win32_Process
+  $ids = @($Process.Id)
+  do { $before = $ids.Count; $ids = @(@($ids) + @($all | Where-Object { $ids -contains $_.ParentProcessId } | ForEach-Object ProcessId) | Sort-Object -Unique) } while ($ids.Count -gt $before)
+  $memory = Get-CimInstance Win32_PerfRawData_PerfProc_Process | Where-Object { $ids -contains $_.IDProcess }
+  $sum = { param($rows) [math]::Round(($rows | Measure-Object WorkingSetPrivate -Sum).Sum / 1MB) }
+  [pscustomobject]@{
+    MB = & $sum $memory
+    OwnMB = & $sum ($memory | Where-Object IDProcess -EQ $Process.Id)
+    Seconds = ($all | Where-Object { $ids -contains $_.ProcessId } | ForEach-Object { ($_.KernelModeTime + $_.UserModeTime) / 1e7 } | Measure-Object -Sum).Sum
+  }
 }
 
 function Save-Desktop([string]$Name) {

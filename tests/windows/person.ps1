@@ -72,11 +72,23 @@ if (-not $isolated) { throw 'NewsRO.exe wrote outside its folder' }
 
 # The folder is moved (another laptop, a stick) and still works with its data.
 Move-Item $folder 'C:\Lucru\Mutat'
+$clock.Restart()
 $p = Start-App 'C:\Lucru\Mutat\NewsRO.exe'
-Wait-Window $p | Out-Null
-Start-Sleep -Seconds 5
+$window = Wait-Window $p
+Say "The moved folder still opens, window after $([math]::Round($clock.Elapsed.TotalSeconds, 1)) s"
+
+# What it costs, on a machine without a graphics card. Figures, not limits.
+Start-Sleep -Seconds 25
+$open = Measure-App $p
+[NewsRO.Win32]::ShowWindow($window, 6) | Out-Null
+Start-Sleep -Seconds 20
+$hidden = Measure-App $p
+Start-Sleep -Seconds 30
+$later = Measure-App $p
+Say "Private memory: $($open.MB) MB with the news open (NewsRO.exe $($open.OwnMB) MB), $($later.MB) MB minimized. Processor while minimized: $([math]::Round($later.Seconds - $hidden.Seconds, 2)) s in 30 s"
+[NewsRO.Win32]::ShowWindow($window, 9) | Out-Null
+Start-Sleep -Seconds 2
 Close-App $p
-Say 'The moved folder still opens'
 
 # A folder from version 1.2 or older (NewsRO-Date) becomes `data`, with everything in it.
 Start-Sleep -Seconds 4

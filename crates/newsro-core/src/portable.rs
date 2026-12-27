@@ -6,11 +6,11 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use crate::backup::Mode;
-use crate::store::{Shelf, Store, StoreError};
+use crate::store::{Shelf, Store};
 
 const FOLDER: &str = "data";
 const OLD_FOLDER: &str = "NewsRO-Date";
-const DATABASE: &str = "newsro.sqlite";
+pub const DATABASE: &str = "newsro.sqlite";
 const JOURNAL: &str = "jurnal.txt";
 const JOURNAL_MAX: u64 = 256 * 1024;
 /// What a data folder holds besides the database can be made again.
@@ -73,36 +73,13 @@ pub fn hold(dir: &Path) -> io::Result<File> {
     options.open(dir.join("in-folosinta"))
 }
 
-/// Opens the database. A damaged file (a stick pulled out while writing) is set aside under the
-/// name returned, never deleted, and a new one begins.
-pub fn open_store(dir: &Path, stamp: &str) -> Result<(Store, Option<PathBuf>), StoreError> {
-    let database = dir.join(DATABASE);
-    match Store::open(&database) {
-        Err(StoreError::Sqlite(e)) if is_damage(&e) => {
-            let aside = dir.join(format!("newsro-deteriorat-{stamp}.sqlite"));
-            for end in ["-wal", "-shm", ""] {
-                let with = |p: &Path| PathBuf::from(format!("{}{end}", p.display()));
-                match fs::rename(with(&database), with(&aside)) {
-                    Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(rusqlite::Error::InvalidPath(aside).into()),
-                    _ => {}
-                }
-            }
-            Ok((Store::open(&database)?, Some(aside)))
-        }
-        other => Ok((other?, None)),
-    }
-}
-
-fn is_damage(e: &rusqlite::Error) -> bool {
-    use rusqlite::ErrorCode::{DatabaseCorrupt, NotADatabase};
-    matches!(e.sqlite_error_code(), Some(DatabaseCorrupt | NotADatabase))
-}
-
 /// What came out of a second folder; see [`absorb`].
 #[derive(Debug, PartialEq)]
 pub enum Absorbed {
     /// The sentence that says what was added.
     Added(String),
+    /// The same, from a damaged database: what could still be read. It is kept at this place.
+    Damaged(String, PathBuf),
     /// It could not be read. It is kept at this place.
     Unreadable(PathBuf),
 }
@@ -118,7 +95,12 @@ pub fn absorb(base: &Path, dir: &Path, store: &Store, now: i64) -> Option<Absorb
     let kept = (1..).map(|n| dir.join(if n == 1 { OLD_FOLDER.into() } else { format!("{OLD_FOLDER}-{n}") })).find(|p| !p.exists())?;
     // Still open somewhere: the next start tries again.
     fs::rename(&old, &kept).ok()?;
-    let brought = Store::open(&kept.join(DATABASE)).and_then(|other| other.backup(now)).and_then(|backup| {
+    let mut whole = true;
+    let brought = Store::open_or_recover(&kept.join(DATABASE), now).and_then(|other| {
+        whole = other.damaged_copy.is_none();
+        other.store.backup(now)
+    });
+    let brought = brought.and_then(|backup| {
         // Until the person made something here, the older settings are the ones they chose.
         let untouched = store.list(Shelf::Saved)?.is_empty() && store.custom_sources()?.is_empty() && store.folders()?.is_empty();
         store.import_backup(&backup, if untouched { Mode::ReplaceSettings } else { Mode::Merge }, now)
@@ -128,7 +110,7 @@ pub fn absorb(base: &Path, dir: &Path, store: &Store, now: i64) -> Option<Absorb
             for part in DISPOSABLE {
                 let _ = fs::remove_dir_all(kept.join(part));
             }
-            Absorbed::Added(done.summary())
+            if whole { Absorbed::Added(done.summary()) } else { Absorbed::Damaged(done.summary(), kept) }
         }
         Err(_) => Absorbed::Unreadable(kept),
     })
@@ -168,12 +150,15 @@ mod tests {
             let dir = self.path(folder);
             fs::create_dir_all(dir.join("cache/thumbs")).unwrap();
             fs::write(dir.join("cache/thumbs/a.jpg"), b"x").unwrap();
-            let store = Store::open(&dir.join(DATABASE)).unwrap();
+            let store = self.open(folder);
             store.add(Shelf::Saved, &saved(article), 1).unwrap();
             store.set_setting("readerSize", "23").unwrap();
         }
+        fn open(&self, folder: &str) -> Store {
+            Store::open(&self.path(folder).join(DATABASE)).unwrap()
+        }
         fn saved(&self, folder: &str) -> Vec<String> {
-            let store = Store::open(&self.path(folder).join(DATABASE)).unwrap();
+            let store = self.open(folder);
             let mut names: Vec<String> = store.list(Shelf::Saved).unwrap().into_iter().map(|a| a.title).collect();
             names.sort();
             names
@@ -207,6 +192,7 @@ mod tests {
             outlet_updated_at: None,
             has_video: None,
             video_duration: None,
+            tagged_person: None,
         }
     }
 
@@ -215,8 +201,8 @@ mod tests {
         let base = Base::new("nou");
         assert_eq!(settle(&base.0).unwrap(), base.path("data"));
         assert_eq!(settle(&base.0).unwrap(), base.path("data"));
-        let (store, aside) = open_store(&base.path("data"), "x").unwrap();
-        assert!(aside.is_none() && absorb(&base.0, &base.path("data"), &store, 1).is_none());
+        let store = base.open("data");
+        assert!(absorb(&base.0, &base.path("data"), &store, 1).is_none());
         assert_eq!(fs::read_dir(&base.0).unwrap().count(), 1, "one folder and nothing else");
     }
 
@@ -251,7 +237,7 @@ mod tests {
         let dir = settle(&base.0).unwrap();
         assert_eq!(dir, base.path("data"));
         {
-            let (store, _) = open_store(&dir, "x").unwrap();
+            let store = base.open("data");
             assert!(matches!(absorb(&base.0, &dir, &store, 5), Some(Absorbed::Added(_))));
             assert!(absorb(&base.0, &dir, &store, 6).is_none(), "taken over once");
         }
@@ -261,7 +247,7 @@ mod tests {
         // Once more, after the older version was opened again.
         base.used("NewsRO-Date", "iar");
         {
-            let (store, _) = open_store(&dir, "x").unwrap();
+            let store = base.open("data");
             assert!(matches!(absorb(&base.0, &dir, &store, 7), Some(Absorbed::Added(_))));
         }
         assert_eq!(base.saved("data"), ["iar", "nou", "vechi"]);
@@ -273,32 +259,24 @@ mod tests {
         let base = Base::new("setari");
         base.used("NewsRO-Date", "vechi");
         fs::create_dir_all(base.path("data")).unwrap();
-        let store = Store::open(&base.path("data").join(DATABASE)).unwrap();
+        let store = base.open("data");
         assert!(matches!(absorb(&base.0, &base.path("data"), &store, 5), Some(Absorbed::Added(_))));
         assert_eq!(store.setting("readerSize").unwrap().as_deref(), Some("23"));
     }
 
     #[test]
-    fn a_damaged_database_is_set_aside_and_a_new_one_begins() {
-        let base = Base::new("deteriorat");
-        let dir = settle(&base.0).unwrap();
-        fs::write(dir.join(DATABASE), vec![7u8; 8192]).unwrap();
-        let (store, aside) = open_store(&dir, "20261227").unwrap();
-        let aside = aside.expect("set aside");
-        assert_eq!(fs::read(&aside).unwrap(), vec![7u8; 8192], "kept as it was");
-        store.add(Shelf::Saved, &saved("nou"), 1).unwrap();
-    }
-
-    #[test]
-    fn an_unreadable_older_folder_is_kept() {
+    fn a_damaged_older_folder_is_kept_as_it_was() {
         let base = Base::new("ilizibil");
         base.used("data", "nou");
         fs::create_dir_all(base.path("NewsRO-Date")).unwrap();
         fs::write(base.path("NewsRO-Date").join(DATABASE), vec![7u8; 8192]).unwrap();
-        let (store, _) = open_store(&base.path("data"), "x").unwrap();
+        let store = base.open("data");
         let kept = base.path("data/NewsRO-Date");
-        assert_eq!(absorb(&base.0, &base.path("data"), &store, 5), Some(Absorbed::Unreadable(kept.clone())));
-        assert!(kept.join(DATABASE).exists());
+        assert!(matches!(absorb(&base.0, &base.path("data"), &store, 5), Some(Absorbed::Damaged(_, at)) if at == kept));
+        let still = fs::read_dir(&kept).unwrap().flatten().any(|f| fs::read(f.path()).is_ok_and(|b| b == [7u8; 8192]));
+        assert!(still, "the damaged file itself is not lost");
+        drop(store);
+        assert_eq!(base.saved("data"), ["nou"]);
     }
 
     #[test]

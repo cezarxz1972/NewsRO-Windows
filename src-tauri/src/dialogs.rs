@@ -89,6 +89,15 @@ pub async fn save_text(app: &AppHandle, kind: &str, extension: &str, name: &str,
     Ok(Some(path.display().to_string()))
 }
 
+/// Reads a file the person chose, unless it is larger than `limit` bytes.
+pub fn read_bounded(path: &std::path::Path, limit: u64, too_large: &str) -> Result<Vec<u8>, String> {
+    let unreadable = |e: std::io::Error| format!("Fișierul nu poate fi citit: {e}");
+    if std::fs::metadata(path).map_err(unreadable)?.len() > limit {
+        return Err(too_large.into());
+    }
+    std::fs::read(path).map_err(unreadable)
+}
+
 async fn ask(app: &AppHandle, mode: Mode, kind: &str, extensions: &[&str], name: &str) -> Result<Option<PathBuf>, String> {
     let extensions: Vec<String> = extensions.iter().map(|e| e.to_string()).collect();
     let (done, answer) = oneshot::channel();

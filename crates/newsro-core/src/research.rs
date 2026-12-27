@@ -29,12 +29,13 @@ use crate::hygiene::main_content;
 use crate::model::{Article, ExtractionMethod, Source};
 use crate::period::Period;
 use crate::plan::{Cursor, Query};
+use crate::protv::is_video_page;
 use crate::reader::{State, Step, NO_ANSWER};
 use crate::resolver;
 use crate::search::{matches, sort_results, terms, MatchMode, Sort};
 use crate::service::Engine;
 use crate::store::{Filter, Hydrated};
-use crate::text::{counted, normalize, plain_text, title_from_slug};
+use crate::text::{counted, normalize, plain_text, slug, title_from_slug};
 
 /// Pages per outlet: a normal search, a deep one, one "Încarcă articole mai vechi".
 const QUICK_PAGES: u32 = 3;
@@ -50,6 +51,8 @@ const READ_BATCH: usize = 24;
 /// each "Încarcă articole mai vechi" allows.
 const UNDECIDED_BUDGET: usize = 120;
 const UNDECIDED_STEP: usize = 60;
+/// A name searched in one month: every story of it is read (about 2 s each, so hours).
+const CREDIT_BUDGET: usize = 6000;
 const LOCAL_DELAY: Duration = Duration::from_millis(120);
 const ARCHIVE_DELAY: Duration = Duration::from_millis(280);
 /// Arriving pages are gathered before the window hears of them.
@@ -75,14 +78,25 @@ pub struct Results {
 /// `local`: ids of matches of the local index (their words, also in the body, are known to match).
 pub fn build<'a>(found: impl Iterator<Item = &'a Article>, local: &HashSet<String>, query: &Query) -> Results {
     let mut results = Results::default();
+    let found: Vec<&Article> = found.collect();
+    // A story and the page of its clip ("/video/play/…") share their headline: the story stays.
+    let stories: HashSet<String> = if found.iter().any(|a| is_video_page(&a.url)) {
+        found.iter().filter(|a| a.source == Source::Protv && !is_video_page(&a.url)).map(|a| slug(&a.url)).collect()
+    } else {
+        HashSet::new()
+    };
     for a in found {
+        if !stories.is_empty() && is_video_page(&a.url) && stories.contains(&slug(&a.url)) {
+            continue;
+        }
         let is_dated = a.has_verified_date();
         if is_dated && !query.period.contains(a.published_at) {
             continue;
         }
         let mut is_undecided = !is_dated && !query.period.is_all();
         // Outlets matched "Toate" themselves (often on the body); titles and bylines are ours to check.
-        if query.mode != MatchMode::All && !local.contains(&a.id) && !matches(a, &query.text, query.mode) {
+        let is_tagged = query.mode == MatchMode::Author && resolver::matches(a.tagged_person.as_deref(), &query.text);
+        if query.mode != MatchMode::All && !local.contains(&a.id) && !is_tagged && !matches(a, &query.text, query.mode) {
             if query.mode == MatchMode::Title || a.author.as_deref().is_some_and(|n| !is_desk(n)) {
                 continue;
             }
@@ -317,6 +331,8 @@ struct Search {
     /// Rows sent to be read, and those read.
     queued: HashSet<String>,
     read: HashSet<String>,
+    /// Hidden stories already compared with what earlier searches read.
+    recalled: HashSet<String>,
     appeared: Vec<String>,
     undecided_left: usize,
     /// Hits whose page proved they do not mention the query, and those it confirmed.
@@ -330,6 +346,11 @@ struct Search {
     results: Results,
     shown: usize,
     is_stale: bool,
+}
+
+/// A journalist looked for in one month: every story of it is read for their name.
+fn reads_credits(query: &Query) -> bool {
+    query.mode == MatchMode::Author && query.period.is_about_a_month()
 }
 
 /// Runs one search until `commands` is closed; `show` hears of every change.
@@ -357,8 +378,9 @@ pub async fn run(engine: Arc<Engine>, query: Query, deep: Option<bool>, mut comm
         rows_stop: None,
         queued: HashSet::new(),
         read: HashSet::new(),
+        recalled: HashSet::new(),
         appeared: Vec::new(),
-        undecided_left: UNDECIDED_BUDGET,
+        undecided_left: if reads_credits(&query) { CREDIT_BUDGET } else { UNDECIDED_BUDGET },
         evicted: HashSet::new(),
         confirmed: HashSet::new(),
         is_paused: engine.is_paused(),
@@ -402,6 +424,10 @@ pub async fn run(engine: Arc<Engine>, query: Query, deep: Option<bool>, mut comm
                 search.read_rows();
                 if is_stale {
                     show(search.snapshot());
+                }
+                // Names already known from an earlier reading changed the result.
+                if search.is_stale {
+                    due = Some(Instant::now());
                 }
             }
             Some(event) = inbox.recv() => {
@@ -506,7 +532,7 @@ impl Search {
                 self.read(vec![source], pages, is_deep, purpose);
             }
             Command::Older => {
-                self.undecided_left += UNDECIDED_STEP;
+                self.undecided_left += if reads_credits(&self.query) { CREDIT_BUDGET } else { UNDECIDED_STEP };
                 if std::mem::take(&mut self.local_has_more) {
                     self.ask_local();
                 }
@@ -569,6 +595,8 @@ impl Search {
         if purpose == Purpose::Research {
             self.researched.extend(&sources);
         }
+        // A whole month takes one step per section before the other routes get theirs.
+        let pages = if reads_credits(&self.query) { pages.max(DEEP_PAGES) } else { pages };
         self.last_run += 1;
         let id = self.last_run;
         self.runs.insert(id, run);
@@ -659,6 +687,8 @@ impl Search {
                         }
                         self.pool.insert(id, a);
                     }
+                    // The outlet itself files the story under this person.
+                    Some((_, false)) if self.query.mode == MatchMode::Author && self.pool.get(&id).is_some_and(|a| a.tagged_person.is_some()) => {}
                     Some((_, false)) => {
                         self.pool.remove(&id);
                         self.evicted.insert(id);
@@ -715,11 +745,32 @@ impl Search {
         !is_confirmed || !a.has_verified_date() || a.title == title_from_slug(&a.url) || (a.author.is_none() && !self.engine.store().needs_hydration(std::slice::from_ref(a)).is_empty())
     }
 
+    /// Reading a month takes hours: pages read in an earlier search are not read again. The name
+    /// found on them was kept.
+    fn skip_read(&mut self) {
+        if !reads_credits(&self.query) {
+            return;
+        }
+        let waiting: Vec<String> = self.results.undecided.iter().map(|a| &a.id).filter(|id| !self.queued.contains(*id) && !self.recalled.contains(*id)).cloned().collect();
+        self.recalled.extend(waiting.iter().cloned());
+        for (id, author) in self.engine.store().known_authors(&waiting).unwrap_or_default() {
+            if let (Some(name), Some(a)) = (author, self.pool.get_mut(&id)) {
+                if a.author.as_deref().is_none_or(is_desk) {
+                    a.author = Some(name);
+                    self.is_stale = true;
+                }
+            }
+            self.queued.insert(id.clone());
+            self.read.insert(id);
+        }
+    }
+
     /// Rows just scrolled to, then the first rows, then hidden stories only their page can place.
     fn read_rows(&mut self) {
         if self.is_paused || self.rows_stop.is_some() {
             return;
         }
+        self.skip_read();
         let appeared = std::mem::take(&mut self.appeared);
         let mut taken = HashSet::new();
         let rows = appeared.iter().filter_map(|id| self.pool.get(id)).chain(self.results.articles.iter().take(READ_DEPTH));
@@ -778,7 +829,10 @@ impl Search {
             progress: is_running.then(|| progress_line(&self.statuses, &order, is_deep_now, &self.results)),
             is_deep: self.is_deep(),
             is_loading_older: self.runs.values().any(|r| r.purpose == Purpose::Older),
-            can_load_older: self.local_has_more || targets.iter().any(|s| self.statuses.get(s).is_some_and(|s| s.state == State::HasMore)) || unread > 0,
+            // "Oprește" during the start leaves outlets unread: they can be read from here too.
+            can_load_older: self.local_has_more
+                || unread > 0
+                || targets.iter().any(|s| self.statuses.get(s).is_some_and(|s| s.state == State::HasMore || (s.state == State::Idle && !is_running))),
             outlets: self
                 .outlets
                 .iter()

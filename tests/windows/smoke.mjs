@@ -1,6 +1,6 @@
 // Drives the real NewsRO.exe (real WebView2, real Rust backend, live news sites) through the
 // DevTools protocol and checks each feature. Usage: node smoke.mjs <NewsRO.exe> <output dir>
-// Port 9333 is opened by a machine policy that build-windows.yml sets, not by the app.
+// Port 9333 is opened by a machine policy that features.ps1 sets, not by the app.
 import { spawn, spawnSync } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
@@ -217,6 +217,17 @@ for (const [year, address] of [
     } finally { await closeReader(); }
   }, { required: false });
 }
+await check('Briefing of a day in 2018, from one outlet', async () => {
+  await page.evaluate(() => { state.briefing.day = '2018-03-14'; state.briefing.sources.clear(); state.briefing.sources.add('protv'); reloadBriefing(); });
+  await page.waitForFunction(() => state.briefing.data || state.briefing.error, null, { timeout: 90000 });
+  await shot('briefing-2018');
+  const b = await page.evaluate(() => state.briefing.data?.briefing);
+  const all = b?.sections.flatMap((s) => s.items) ?? [];
+  need(all.length > 5 && all.every((i) => i.sources.every((s) => s === 'protv')), `${all.length} items`);
+  need(all.every((i) => new Date(i.publishedAt).toISOString().startsWith('2018-03-1')), 'an item of another day');
+  await page.evaluate(() => { state.briefing.day = null; state.briefing.sources.clear(); });
+  return `${all.length} items`;
+}, { required: false });
 
 /** Fills the search box and waits until the archives were read as far as this search goes. */
 async function searchFor(text) {
@@ -324,6 +335,7 @@ await check('Statistics, source health and picking for the press review', async 
   await shot('statistici');
   await page.click('#panel-close');
   await view('saved');
+  await page.click('#view-more');
   await page.click('#pick-start');
   await page.click('#page .row');
   need(await page.isEnabled('[data-review="csv"]'), 'nothing was picked');
@@ -413,7 +425,6 @@ await check('Folder gathers matching stories', async () => {
   await page.click('#new-folder');
   await page.fill('#folder-query', 'guvern SAU ministrul');
   await page.click('#sheet .btn.primary');
-  await page.waitForSelector('#folder-edit');
   await page.waitForSelector('#page .row');
   await shot('dosar');
   return page.textContent('#view-subtitle');
@@ -432,6 +443,38 @@ await check('Backup file is written and read back', async () => {
   const read = await end();
   need(read.r?.contents, `not read: ${JSON.stringify(read)}`);
   return read.r.contents;
+});
+
+await check('One file in a shared folder keeps the computers together', async () => {
+  const folder = join(resolve(out), 'sincronizare');
+  mkdirSync(folder, { recursive: true });
+  const chosen = invoke('sync_choose_folder');
+  await page.waitForSelector('#file-window[open]');
+  await page.fill('#file-name', folder);
+  await page.click('#file-ok');
+  await page.waitForFunction((f) => document.querySelector('#file-folder').textContent === f, folder);
+  await page.click('#file-ok');
+  const status = await chosen;
+  need(!status.error && status.folder === folder, JSON.stringify(status));
+  const file = JSON.parse(readFileSync(join(folder, 'NewsRO-Sync.json'), 'utf8'));
+  await view('settings');
+  await page.waitForSelector('#sync-now');
+  await page.locator('#sync-box').scrollIntoViewIfNeeded();
+  await shot('sincronizare');
+  await page.click('#sync-off');
+  return `${status.lastSummary}, format ${file.formatVersion ?? file.version ?? '?'}`;
+});
+
+await check('Two outlets side by side', async () => {
+  await view('today');
+  const id = await page.evaluate(() => state.feed.stories.find((s) => s.sourceCount > 1)?.lead.id);
+  need(id, 'no story from two outlets');
+  await page.evaluate((lead) => { const s = storyOf(lead); remember(s.lead, s); openArticle(lead); openSplit(); }, id);
+  await page.waitForFunction(() => state.split?.content && state.reader?.content, null, { timeout: 40000 });
+  await sleep(800);
+  await shot('alaturi');
+  await page.keyboard.press('Escape');
+  await closeReader();
 });
 
 await check('Notification reaches Windows', async () => {

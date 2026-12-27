@@ -9,7 +9,7 @@ use crate::citation::escape_markdown;
 use crate::dates::{to_local, CalendarDay};
 use crate::model::{Article, Category, RankedStory, Source};
 use crate::parse::is_noise;
-use crate::text::{collapse_whitespace, fold, stems};
+use crate::text::{collapse_whitespace, counted, fold, stems};
 
 // ---------- Headline cleaning ----------
 
@@ -329,6 +329,8 @@ pub struct BriefingItem {
     pub headline: String,
     pub summary: String,
     pub published_at: i64,
+    /// "14:05"; None when only the day is known.
+    pub time: Option<String>,
     pub sources: Vec<Source>,
     pub source_count: usize,
     #[serde(skip)]
@@ -353,6 +355,10 @@ pub struct DailyBriefing {
     pub sections: Vec<BriefingSection>,
     pub generated_at: i64,
     pub story_count: usize,
+    /// Stories of that day whose hour nobody printed (old archives): they are only in "Toată ziua".
+    pub without_hour: usize,
+    /// Outlets that did not answer: an empty Briefing says nothing about them.
+    pub silent: Vec<Source>,
 }
 
 impl DailyBriefing {
@@ -363,7 +369,7 @@ impl DailyBriefing {
     /// Clean Markdown for notes, mail or Slack.
     pub fn markdown(&self) -> String {
         let mut lines = vec![format!("# Briefing NewsRO — {} · {}", self.date_title, self.period_label), String::new()];
-        lines.push(format!("_Generat local la {} · {} știri_", to_local(self.generated_at).format("%H:%M"), self.story_count));
+        lines.push(format!("_Generat local la {} · {}_", to_local(self.generated_at).format("%H:%M"), counted(self.story_count, "știre", "știri")));
         for section in &self.sections {
             lines.extend([String::new(), format!("## {}", section.title), String::new()]);
             for item in &section.items {
@@ -379,7 +385,7 @@ impl DailyBriefing {
                 if let Some(a) = &item.article.author {
                     meta.push(a.clone());
                 }
-                meta.push(to_local(item.published_at).format("%H:%M").to_string());
+                meta.extend(item.time.clone());
                 meta.push(format!("[link]({})", item.article.url));
                 lines.push(format!("  {}", meta.join(" · ")));
             }
@@ -434,8 +440,17 @@ impl DailyBriefingBuilder {
         let allowed = |s: Source| sources.is_empty() || sources.contains(&s);
         let mut candidates: Vec<(BriefingItem, BriefingDomain)> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
+        let (day_from, day_to) = BriefingPeriod::AllDay.window(day);
+        let mut without_hour = 0;
         for story in stories {
-            let in_window: Vec<&Article> = story.all_articles().filter(|a| a.published_at >= from && a.published_at < to && a.has_verified_date() && allowed(a.source) && !is_soft(a)).collect();
+            let of_day = story.all_articles().filter(|a| a.published_at >= day_from && a.published_at < day_to && a.has_verified_date() && allowed(a.source) && !is_soft(a));
+            // The hour of a story known only to the day is a stand-in, never a reason to call it
+            // morning news.
+            let (placed, unplaced): (Vec<&Article>, Vec<&Article>) = of_day.partition(|a| period == BriefingPeriod::AllDay || a.has_exact_time());
+            let in_window: Vec<&Article> = placed.into_iter().filter(|a| a.published_at >= from && a.published_at < to).collect();
+            if in_window.is_empty() && !unplaced.is_empty() && !is_soft(&story.lead) {
+                without_hour += 1;
+            }
             if in_window.is_empty() || is_soft(&story.lead) {
                 continue;
             }
@@ -452,11 +467,13 @@ impl DailyBriefingBuilder {
                 }
             }
             let rank = story.breakdown.convergence + story.breakdown.prominence + story_sources.len() as f64 + 0.25 * story.breakdown.recency;
+            let first_exact = in_window.iter().filter(|a| a.has_exact_time()).map(|a| a.published_at).min();
             let item = BriefingItem {
                 article: article.clone(),
                 headline: clean_headline(&article.title),
                 summary: best_summary(&in_window, article),
-                published_at: in_window.iter().map(|a| a.published_at).min().unwrap_or(article.published_at),
+                published_at: first_exact.unwrap_or(article.published_at),
+                time: first_exact.map(|at| to_local(at).format("%H:%M").to_string()),
                 source_count: story_sources.len(),
                 sources: story_sources,
                 rank,
@@ -493,7 +510,7 @@ impl DailyBriefingBuilder {
             }
         }
         let story_count = sections.iter().map(|s| s.items.len()).sum();
-        DailyBriefing { day: day.iso(), date_title: day.long_title(), period, period_label: period.label(), sections, generated_at: now, story_count }
+        DailyBriefing { day: day.iso(), date_title: day.long_title(), period, period_label: period.label(), sections, generated_at: now, story_count, without_hour, silent: Vec::new() }
     }
 }
 
@@ -520,7 +537,7 @@ mod tests {
             precision: Some(crate::model::Precision::Minute),
             previous_title: None,
             previous_summary: None,
-            content_updated_at: None, outlet_updated_at: None, has_video: None, video_duration: None,
+            content_updated_at: None, outlet_updated_at: None, has_video: None, video_duration: None, tagged_person: None,
         }
     }
 

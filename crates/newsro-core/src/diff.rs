@@ -7,8 +7,9 @@ use serde::Serialize;
 use crate::revisions::key;
 use crate::text::{collapse_whitespace, counted};
 
-/// Longer edit scripts fall back to "all removed, all added", so the cost stays bounded.
-const MAX_DISTANCE: usize = 4000;
+/// Longer edit scripts fall back to "all removed, all added", so the cost stays bounded (16 MB at
+/// the very most, for a moment).
+const MAX_DISTANCE: usize = 2000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -108,11 +109,11 @@ fn middle(a: &[String], b: &[String]) -> Option<Vec<Edit>> {
     let at = |k: isize| (k + max + 1) as usize;
     let down = |v: &[isize], d: isize, k: isize| k == -d || (k != d && v[at(k - 1)] < v[at(k + 1)]);
     let mut v = vec![0isize; (2 * max + 3) as usize];
-    let mut trace: Vec<Vec<isize>> = Vec::new();
+    let mut trace: Vec<Vec<i32>> = Vec::new();
     // Only the part of the frontier in use is kept for every step.
     let mut found = false;
     'outer: for d in 0..=max {
-        trace.push(v[at(-d - 1)..=at(d + 1)].to_vec());
+        trace.push(v[at(-d - 1)..=at(d + 1)].iter().map(|x| *x as i32).collect());
         for k in (-d..=d).step_by(2) {
             let mut x = if down(&v, d, k) { v[at(k + 1)] } else { v[at(k - 1)] + 1 };
             let mut y = x - k;
@@ -134,7 +135,7 @@ fn middle(a: &[String], b: &[String]) -> Option<Vec<Edit>> {
     let (mut x, mut y) = (n, m);
     for (d, frontier) in trace.iter().enumerate().rev() {
         let d = d as isize;
-        let get = |k: isize| frontier[(k + d + 1) as usize];
+        let get = |k: isize| frontier[(k + d + 1) as usize] as isize;
         let k = x - y;
         let from = if k == -d || (k != d && get(k - 1) < get(k + 1)) { k + 1 } else { k - 1 };
         let (px, py) = if d == 0 { (0, 0) } else { (get(from), get(from) - from) };

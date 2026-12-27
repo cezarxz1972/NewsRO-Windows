@@ -12,6 +12,15 @@ pub fn numeric_stamp(ms: i64) -> String {
     to_local(ms).format("%d.%m.%Y %H:%M").to_string()
 }
 
+/// When a story was published, as far as it is known: "21.12.2026 14:05", only the day when no hour
+/// was printed, None without a verified date. A citation never states a time nobody printed.
+pub fn date_text(a: &Article) -> Option<String> {
+    a.has_verified_date().then(|| {
+        let stamp = numeric_stamp(a.published_at);
+        if a.has_exact_time() { stamp } else { stamp[..10].to_string() }
+    })
+}
+
 /// Escapes the characters that would break inline Markdown: `\`, `[`, `]`, `*`, `_`, backtick.
 pub fn escape_markdown(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -24,14 +33,15 @@ pub fn escape_markdown(text: &str) -> String {
     out
 }
 
-/// `Titlu — Autor, Sursă (DD.MM.YYYY HH:mm) | https://…` (the author is omitted when unknown).
-pub fn reference(a: &Article, author: Option<&str>, title: Option<&str>, date: Option<i64>) -> String {
+/// `Titlu — Autor, Sursă (DD.MM.YYYY HH:mm) | https://…` (what is unknown is left out).
+pub fn reference(a: &Article, author: Option<&str>, title: Option<&str>) -> String {
     let headline = collapse_whitespace(title.unwrap_or(&a.title));
     let mut credit = a.source.display_name().to_string();
     if let Some(name) = author.and_then(normalize_author) {
         credit = format!("{name}, {credit}");
     }
-    format!("{headline} — {credit} ({}) | {}", numeric_stamp(date.unwrap_or(a.published_at)), a.url)
+    let date = date_text(a).map(|d| format!(" ({d})")).unwrap_or_default();
+    format!("{headline} — {credit}{date} | {}", a.url)
 }
 
 /// `[Titlu](URL)` with brackets escaped and parentheses in the URL percent-encoded.
@@ -44,7 +54,9 @@ pub fn markdown_link(a: &Article, title: Option<&str>) -> String {
 /// Plain-text article: title, byline, link, then the body (or the summary when no body).
 pub fn clean_text(a: &Article, author: Option<&str>, content: Option<&ExtractedArticle>) -> String {
     let mut lines = vec![collapse_whitespace(content.map(|c| c.title.as_str()).unwrap_or(&a.title))];
-    let mut byline = vec![a.source.display_name().to_string(), numeric_stamp(content.and_then(|c| c.published_at).unwrap_or(a.published_at))];
+    let mut byline = vec![a.source.display_name().to_string()];
+    // The page's own date stands in for an unknown one, to the day: its hour is not checked here.
+    byline.extend(date_text(a).or_else(|| Some(numeric_stamp(content?.published_at?)[..10].to_string())));
     if let Some(name) = author.and_then(normalize_author) {
         byline.insert(0, name);
     }
@@ -93,9 +105,7 @@ pub fn collection(title: &str, entries: &[ExportEntry], date_label: &str, now: i
         if let Some(name) = e.author.as_deref().or(a.author.as_deref()).and_then(normalize_author) {
             lines.push(format!("- **Autor:** {}", escape_markdown(&name)));
         }
-        if a.has_verified_date() {
-            lines.push(format!("- **Data:** {}", numeric_stamp(a.published_at)));
-        }
+        lines.extend(date_text(a).map(|d| format!("- **Data:** {d}")));
         if let Some(d) = e.date {
             lines.push(format!("- **{date_label}:** {}", numeric_stamp(d)));
         }
@@ -141,15 +151,22 @@ mod tests {
             precision: Some(Precision::Minute),
             previous_title: None,
             previous_summary: None,
-            content_updated_at: None, outlet_updated_at: None, has_video: None, video_duration: None,
+            content_updated_at: None, outlet_updated_at: None, has_video: None, video_duration: None, tagged_person: None,
         }
     }
 
     #[test]
     fn editorial_citation_markdown_link_and_clean_text() {
         let a = article();
-        assert_eq!(reference(&a, Some("Scris de: Ion Popescu"), None, None), "Guvernul [a căzut] — Ion Popescu, HotNews (13.12.2026 14:05) | https://hotnews.ro/a-(1)");
-        assert_eq!(reference(&a, None, None, None), "Guvernul [a căzut] — HotNews (13.12.2026 14:05) | https://hotnews.ro/a-(1)");
+        assert_eq!(reference(&a, Some("Scris de: Ion Popescu"), None), "Guvernul [a căzut] — Ion Popescu, HotNews (13.12.2026 14:05) | https://hotnews.ro/a-(1)");
+        assert_eq!(reference(&a, None, None), "Guvernul [a căzut] — HotNews (13.12.2026 14:05) | https://hotnews.ro/a-(1)");
+        // Only what the outlet printed: the day without an hour, or no date at all.
+        let day = Article { precision: Some(Precision::Day), ..a.clone() };
+        assert_eq!(reference(&day, None, None), "Guvernul [a căzut] — HotNews (13.12.2026) | https://hotnews.ro/a-(1)");
+        assert!(clean_text(&day, None, None).contains("HotNews, 13.12.2026\n"));
+        let unknown = Article { precision: Some(Precision::Unknown), ..a.clone() };
+        assert_eq!(reference(&unknown, None, None), "Guvernul [a căzut] — HotNews | https://hotnews.ro/a-(1)");
+        assert_eq!(crate::quotes::citation("Vom aloca bani", &unknown, None), "„Vom aloca bani” — HotNews | https://hotnews.ro/a-(1)");
         assert_eq!(markdown_link(&a, None), "[Guvernul \\[a căzut\\]](https://hotnews.ro/a-%281%29)");
         let content = ExtractedArticle {
             title: "Titlu".into(),

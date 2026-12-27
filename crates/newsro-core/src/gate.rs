@@ -24,6 +24,12 @@ fn crawl_delay_ms(site: &str) -> Option<i64> {
     (site == "agerpres.ro").then_some(1_000)
 }
 
+/// kanald.ro asks for ten seconds between requests. What a person opens or refreshes is not a
+/// crawl; what the app reads on its own (bylines of stories nobody opened) keeps to it.
+fn background_delay_ms(site: &str) -> i64 {
+    if site == "kanald.ro" { 10_000 } else { crawl_delay_ms(site).unwrap_or(0) }
+}
+
 /// After a first handful, which a search needs at once, pages of a long reading follow one per
 /// second. Asked for hundreds at once, sites answer with a check meant for a person (seen on
 /// stirileprotv.ro in Dec 2026 after some 60 pages in half a minute, and again after two deep
@@ -60,6 +66,8 @@ struct State {
     next_slot: HashMap<String, i64>,
     /// Per site: when the allowance of a long reading is full again.
     full_at: HashMap<String, i64>,
+    /// When the app last read a page of this site on its own.
+    background_at: HashMap<String, i64>,
 }
 
 #[derive(Default)]
@@ -122,6 +130,21 @@ impl SiteGate {
         let any = !state.blocks.is_empty();
         state.blocks.clear();
         any
+    }
+
+    /// May the app read a page of this site on its own now? If so, that turn is taken.
+    pub fn takes_background_turn(&self, url: &str, now: i64) -> bool {
+        let key = site(url);
+        let delay = background_delay_ms(&key);
+        if delay == 0 {
+            return true;
+        }
+        let mut state = self.state();
+        if state.background_at.get(&key).is_some_and(|at| (0..delay).contains(&(now - at))) {
+            return false;
+        }
+        state.background_at.insert(key, now);
+        true
     }
 
     /// Reserves the next free moment for a page of this site; returns how long to wait for it.
@@ -203,6 +226,17 @@ mod tests {
         assert_eq!(waits, [0, 1_000, 2_000, 0]);
         assert!(gate.reserve_slot(OTHER, T).is_zero() && gate.reserve_slot(OTHER, T).is_zero());
         assert!(asks_for_crawl_delay(PHOTO) && !asks_for_crawl_delay(OTHER));
+    }
+
+    #[test]
+    fn unasked_reading_keeps_the_ten_seconds_kanal_d_asks_for() {
+        let gate = SiteGate::default();
+        let story = "https://www.kanald.ro/o-stire-1234567";
+        assert!(gate.takes_background_turn(story, T));
+        assert!(!gate.takes_background_turn(story, T + 9_000));
+        assert!(gate.takes_background_turn(story, T + 10_000));
+        assert!(gate.takes_background_turn(OTHER, T) && gate.takes_background_turn(OTHER, T));
+        assert!(gate.reserve_slot(story, T).is_zero(), "opening an article never waits");
     }
 
     #[test]

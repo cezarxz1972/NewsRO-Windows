@@ -19,7 +19,6 @@ use newsro_core::video::{is_hls, observator};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 
-use crate::dialogs;
 use crate::power::{self, PowerStatus};
 use crate::protocols::proxy_url;
 use crate::AppState;
@@ -193,8 +192,15 @@ pub async fn get_briefing(state: State<'_, AppState>, day: Option<String>, perio
         None => CalendarDay::containing(now),
     };
     let period = period.unwrap_or_else(|| BriefingPeriod::current(now));
+    let turn = state.briefing_turn.fetch_add(1, Ordering::SeqCst) + 1;
     let briefing = state.engine.briefing(day, period, &self::sources(sources)).await;
     let markdown = briefing.markdown();
+    let mut shown = state.briefing.lock().unwrap_or_else(|e| e.into_inner());
+    // A slow old day never takes the place of the one asked for after it.
+    if shown.as_ref().is_none_or(|(at, _)| *at < turn) {
+        *shown = Some((turn, briefing.clone()));
+    }
+    drop(shown);
     Ok(BriefingView { markdown, briefing })
 }
 
@@ -204,7 +210,7 @@ pub fn citation(state: State<'_, AppState>, kind: String, article: Article) -> C
     let author = state.engine.store().author(&article.id).ok().flatten().flatten().or_else(|| article.author.clone());
     let title = citation::citation_title(&article);
     Ok(match kind.as_str() {
-        "reference" => citation::reference(&article, author.as_deref(), Some(&title), None),
+        "reference" => citation::reference(&article, author.as_deref(), Some(&title)),
         "link" => citation::markdown_link(&article, Some(&title)),
         "text" => {
             let content = state.engine.cached_article(&article.url);
@@ -217,10 +223,7 @@ pub fn citation(state: State<'_, AppState>, kind: String, article: Article) -> C
 /// Native "Save as" dialog; returns the chosen path or None when cancelled.
 #[tauri::command]
 pub async fn save_markdown(app: AppHandle, name: String, content: String) -> CmdResult<Option<String>> {
-    let file = citation::file_name(&name);
-    let Some(path) = dialogs::save(&app, "Markdown", "md", &file).await? else { return Ok(None) };
-    std::fs::write(&path, content).map_err(|e| e.to_string())?;
-    Ok(Some(path.display().to_string()))
+    crate::dialogs::save_text(&app, "Markdown", "md", &citation::file_name(&name), content).await
 }
 
 #[tauri::command]
@@ -386,6 +389,12 @@ pub fn set_setting(state: State<'_, AppState>, key: String, value: String) -> Cm
     state.engine.store().set_setting(&key, &value).map_err(|e| e.to_string())
 }
 
+/// What went wrong with the database at startup, once; None on an ordinary start.
+#[tauri::command]
+pub fn startup_notice(state: State<'_, AppState>) -> Option<String> {
+    state.startup_notice.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
 #[tauri::command]
 pub fn power_status() -> PowerStatus {
     power::status()
@@ -408,6 +417,14 @@ pub fn app_info(window: WebviewWindow, state: State<'_, AppState>) -> AppInfo {
         today: CalendarDay::containing(newsro_core::dates::now_ms()).iso(),
         cached_articles: state.engine.store().article_count().unwrap_or(0),
     }
+}
+
+/// F11. Returns whether the window fills the screen now.
+#[tauri::command]
+pub fn toggle_fullscreen(window: WebviewWindow) -> CmdResult<bool> {
+    let on = !window.is_fullscreen().map_err(|e| e.to_string())?;
+    window.set_fullscreen(on).map_err(|e| e.to_string())?;
+    Ok(on)
 }
 
 /// Opens an outlet page in the default browser (https only).

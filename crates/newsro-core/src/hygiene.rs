@@ -147,7 +147,7 @@ pub fn clean_listing_title(raw: &str) -> String {
 const PROMO_FRAGMENTS: &[&str] = &[
     "google-play", "googleplay", "google_play", "play-store", "playstore", "play_store", "app-store", "app_store", "appstore",
     "apple-store", "applestore", "get-it-on", "getiton", "get_it_on", "appgallery", "app-gallery", "badge", "placeholder", "sprite",
-    "favicon", "store-btn", "download-app", "descarca-aplicatia",
+    "favicon", "store-btn", "download-app", "descarca-aplicatia", "no-image", "noimage", "no_image", "default-image", "default_image",
 ];
 const PROMO_TOKENS: &[&str] = &["logo", "logos", "avatar", "avatars", "icon", "icons", "ico", "huawei", "spacer"];
 const STORE_STEMS: &[&str] = &["google", "apple", "huawei", "android", "ios"];
@@ -167,7 +167,8 @@ pub fn is_promo_image(value: &str) -> bool {
     }
     let file = path.rsplit('/').next().unwrap_or("");
     let stem = file.split('.').next().unwrap_or(file);
-    STORE_STEMS.contains(&stem)
+    // "Stirileprotv-og.png": the card a site shares when a page has no picture of its own.
+    STORE_STEMS.contains(&stem) || ["og-image", "og_image", "ogimage", "og", "default"].contains(&stem) || stem.ends_with("-og") || stem.ends_with("_og")
 }
 
 /// An `<img>` tag announcing a store or app download in its alt / title / class.
@@ -311,7 +312,7 @@ mod tests {
             precision: None,
             previous_title: None,
             previous_summary: None,
-            content_updated_at: None, outlet_updated_at: None, has_video: None, video_duration: None,
+            content_updated_at: None, outlet_updated_at: None, has_video: None, video_duration: None, tagged_person: None,
         }
     }
 
