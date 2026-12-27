@@ -24,7 +24,8 @@ const THEIR_OUTLET: &str = r"(?:\s+(?:al\s+)?(?:Știrile|Știrilor|Stirile|Stiri
 /// Words that make a capitalised pair an organisation, not a person.
 const ORGANISATIONS: &[&str] = &[
     "press", "news", "agency", "times", "post", "media", "television", "journal", "stirile", "pro", "agerpres", "romania", "echipa",
-    "institutul", "editura", "ministerul", "politia", "universitatea", "domnule", "doamna", "domnul", "buna",
+    "institutul", "editura", "ministerul", "politia", "universitatea", "guvernul", "primaria", "asociatia", "fundatia", "agentia", "compania",
+    "numarul", "developer", "group", "holding", "company", "consulting", "foundation", "domnule", "doamna", "domnul", "buna",
 ];
 
 /// Each pattern, and whether the name must end the phrase (punctuation or the end of the line).
@@ -37,7 +38,7 @@ fn compiled(patterns: &[(String, bool)]) -> Vec<Pattern> {
 static REPORTERS: LazyLock<Vec<Pattern>> = LazyLock::new(|| {
     compiled(&[
         (format!(r"(?m)({NAME}),\s+(?:corespondent(?:ul|a|ă)?|reporter(?:ul|ița)?){THEIR_OUTLET}"), false),
-        (format!(r"(?:Corespondent|Corespondentă|Corespondenta|Reporter|Reporteri){OUTLET}\s*:\s*({NAME})"), true),
+        (format!(r"\b(?:Corespondent|Corespondentă|Corespondenta|Reporter|Reporteri){OUTLET}\s*:\s*({NAME})"), true),
         (format!(r"\b(?:[Rr]eportaj|[Mm]aterial)(?:ul)?(?:\s+(?:realizat|semnat|făcut|video))*\s+de\s+({NAME})\b"), false),
         (format!(r"(?m)^\s*[Dd]e\s+({NAME})\s*$"), false),
         // The last line of a Digi24 story before 2020: "Redactor: Ion Pop", "Editor web: Ion Pop".
@@ -48,7 +49,7 @@ static REPORTERS: LazyLock<Vec<Pattern>> = LazyLock::new(|| {
 /// A bulletin's headline: "Știrile PRO TV de la ora 19, prezentate de Andreea Esca".
 static PRESENTERS: LazyLock<Vec<Pattern>> = LazyLock::new(|| {
     compiled(&[
-        (format!(r"(?:Prezentator|Prezentatoare|Prezentatori|Moderator){OUTLET}\s*:\s*({NAME})"), true),
+        (format!(r"\b(?:Prezentator|Prezentatoare|Prezentatori|Moderator){OUTLET}\s*:\s*({NAME})"), true),
         (format!(r"(?i:știril|stiril|jurnal|emisiun|ediți|buletin|rubric)[^.\n]{{0,80}}\bprezentat(?:ă|e)?\s+de\s+({NAME})\b"), false),
     ])
 });
