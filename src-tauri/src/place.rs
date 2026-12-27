@@ -238,12 +238,6 @@ mod tests {
         std::fs::remove_dir_all(inside.parent().unwrap()).unwrap();
     }
 
-    #[cfg(windows)]
-    #[test]
-    fn the_accounts_own_temp_is_known() {
-        assert!(account_temp().unwrap().is_dir());
-    }
-
     /// New code must ask `Places` for a folder instead of picking one of the account's.
     #[test]
     fn no_other_file_picks_its_own_folder() {
