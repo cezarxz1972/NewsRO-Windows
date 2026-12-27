@@ -26,6 +26,7 @@ use crate::protv::{self, Volume};
 use crate::resolver::{self, ListingPager};
 use crate::search::{matches, terms, MatchMode, Sort};
 use crate::seeker::{seek, Probe};
+use crate::observator_authors;
 use crate::sitemap_cache::{SitemapCache, Stored, Validators};
 
 /// Shown next to an outlet that did not answer in time or asked us to slow down.
@@ -612,12 +613,15 @@ impl ArchiveReader {
                 let entries = self.sitemap(protv::AUTHOR_LIST, None, now).await.unwrap_or_default();
                 lookups.known_slugs = resolver::known_slugs(&protv::author_slugs(&entries), name);
             }
-            // The address ends in a number only the author's own stories link to.
+            // The address ends in a number: from the known ones, or for somebody newer from one of
+            // their stories.
             Source::Observator => {
-                for story in signed.iter().take(2) {
+                lookups.observator_pages = observator_authors::pages(name);
+                let stories = if lookups.observator_pages.is_empty() { signed } else { &[] };
+                for story in stories.iter().take(2) {
                     let Ok(page) = self.fetch.page(story).await else { continue };
-                    lookups.observator_page = resolver::observator_author_page(&String::from_utf8_lossy(&page), name);
-                    if lookups.observator_page.is_some() {
+                    lookups.observator_pages.extend(resolver::observator_author_page(&String::from_utf8_lossy(&page), name));
+                    if !lookups.observator_pages.is_empty() {
                         break;
                     }
                 }

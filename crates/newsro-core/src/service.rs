@@ -704,7 +704,7 @@ impl Engine {
             return Ok(OpenedArticle { content: content.clone(), updated: None, offline: false });
         }
         self.http.wait_turn(url).await;
-        let answer = match within(self.budget + Duration::from_secs(1), self.http.get_text(url, false)).await {
+        let answer = match within(self.budget + Duration::from_secs(1), self.http.hurried().get_text(url, false)).await {
             // A story the site dropped is answered with its homepage or a section.
             Some(Ok(html)) if Source::of_url(url) == Some(Source::Protv) && is_elsewhere(&html) => Err((true, "pagina nu mai există pe site".to_string())),
             Some(Ok(html)) => Ok(html),

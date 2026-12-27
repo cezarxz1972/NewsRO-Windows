@@ -141,7 +141,11 @@ jobs:
           # elevated apps: only a machine policy opens the debugging port (never in the app itself).
           $policy = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments'
           New-Item -Path $policy -Force | Out-Null
-          Set-ItemProperty -Path $policy -Name 'NewsRO.exe' -Value '--remote-debugging-port=9333'
+          # "Căutare online" is tried without Google: its addresses lead to a page of smoke.mjs.
+          $cert = New-Item -ItemType Directory -Force -Path (Join-Path $env:RUNNER_TEMP 'newsro-cert')
+          & "$env:ProgramFiles\Git\usr\bin\openssl.exe" req -x509 -newkey rsa:2048 -nodes -days 2 -subj '/CN=news.google.com' -keyout "$cert\key.pem" -out "$cert\cert.pem" 2>$null
+          $env:NEWSRO_CERT = $cert
+          Set-ItemProperty -Path $policy -Name 'NewsRO.exe' -Value '--remote-debugging-port=9333 --ignore-certificate-errors --host-resolver-rules="MAP *.google.com 127.0.0.1:8443"'
           npm install --no-save --no-package-lock --prefix tests/windows playwright-core@1
           node tests/windows/smoke.mjs $env:NEWSRO_EXE report
 
