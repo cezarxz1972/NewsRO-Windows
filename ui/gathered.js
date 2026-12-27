@@ -9,7 +9,7 @@ const GATHERED = {
     label: 'Adună titlurile din toți anii',
     remove: 'Șterge arhiva de titluri',
     sure: 'Sigur o ștergi?',
-    about: 'Întâi Știrile ProTV (din 2008), apoi celelalte surse, plus Wayback Machine. Citește încet și doar cât NewsRO e fereastra din față, iar listele lungi doar la priză. Se păstrează numai titlul, linkul și data. Căutările găsesc apoi titlurile imediat.',
+    about: 'Căutarea găsește știrile vechi și fără ea: întreabă direct site-urile. Pornită, adună pe acest calculator titlul, linkul și data știrilor din toți anii, ca să apară imediat. Citește încet și doar cât NewsRO e fereastra din față, iar listele lungi doar la priză.',
   },
   names: {
     label: 'Indexează arhiva Știrile ProTV',

@@ -87,8 +87,11 @@ async function closeReader() {
 
 await check('App starts', launch);
 if (!page) finish();
-// Reads the outlets' lists in the background: it has a check of its own.
-await invoke('set_gathering', { kind: 'titles', isOn: false }).catch(() => {});
+
+await check('Nothing is gathered on this PC until the person asks for it', async () => {
+  const { titlesOn, namesOn } = await invoke('gathered');
+  need(!titlesOn && !namesOn, `headlines: ${titlesOn}, names: ${namesOn}`);
+});
 
 await check('Astăzi shows stories', async () => {
   await page.waitForSelector('#page .card', { timeout: 60000 });
@@ -551,8 +554,8 @@ await check('The headline archive reads while NewsRO is in front, and only then'
   await view('settings');
   const before = await figures();
   let now = before;
-  // Știrile ProTV, read first, may still ask for a pause of up to five minutes after the searches.
-  for (let i = 0; i < 170 && now === before; i++) { await sleep(2000); now = await figures(); }
+  // While Știrile ProTV rests after the searches, the lists of the others are read.
+  for (let i = 0; i < 60 && now === before; i++) { await sleep(2000); now = await figures(); }
   const reading = (await invoke('gathered')).titles.current ?? 'nothing';
   await page.locator('#gathered-titles').scrollIntoViewIfNeeded();
   await shot('arhiva-de-titluri');

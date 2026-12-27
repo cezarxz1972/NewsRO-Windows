@@ -1,6 +1,6 @@
-//! What NewsRO gathers little by little while its window is the one in front: the headlines of all
-//! years, and, when the person asks for it, the names in Știrile ProTV's stories. Leaving the window
-//! stops the reading at once; coming back goes on where it stopped.
+//! What NewsRO gathers little by little, once the person asks for it in Setări, while its window is
+//! the one in front: the headlines of all years, and the names in Știrile ProTV's stories. Leaving the
+//! window stops the reading at once; coming back goes on where it stopped.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -26,17 +26,15 @@ pub enum Kind {
 impl Kind {
     const ALL: [Kind; 2] = [Kind::Titles, Kind::Names];
 
-    /// The setting, and what it is until the person changes it.
-    fn setting(self) -> (&'static str, bool) {
+    fn setting(self) -> &'static str {
         match self {
-            Kind::Titles => ("titleArchive", true),
-            Kind::Names => ("nameIndex", false),
+            Kind::Titles => "titleArchive",
+            Kind::Names => "nameIndex",
         }
     }
 
     fn is_on(self, state: &AppState) -> bool {
-        let (key, default) = self.setting();
-        state.engine.store().setting(key).ok().flatten().map_or(default, |v| v == "1")
+        state.engine.store().setting(self.setting()).ok().flatten().is_some_and(|v| v == "1")
     }
 }
 
@@ -124,7 +122,7 @@ pub async fn gathered(state: State<'_, AppState>) -> Result<Gathered, String> {
 }
 
 fn switch(app: &AppHandle, state: &AppState, kind: Kind, is_on: bool) -> Result<(), String> {
-    state.engine.store().set_setting(kind.setting().0, if is_on { "1" } else { "0" }).map_err(|e| e.to_string())?;
+    state.engine.store().set_setting(kind.setting(), if is_on { "1" } else { "0" }).map_err(|e| e.to_string())?;
     update(app, state, kind);
     Ok(())
 }

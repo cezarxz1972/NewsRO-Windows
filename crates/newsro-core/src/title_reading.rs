@@ -31,6 +31,11 @@ const REFUSED_PAUSE: Duration = Duration::from_secs(1800);
 /// newest lists, once in a while.
 const NEXT_LOOK: Duration = Duration::from_secs(300);
 const NEXT_ROUND: Duration = Duration::from_secs(3600);
+/// How soon a search of the person's is looked at again, to go on once it ended.
+const NEXT_TURN: Duration = Duration::from_secs(30);
+/// A site that asks for a longer pause than this (Știrile ProTV, most of the time) is come back to,
+/// and the lists of the others are read meanwhile.
+const PATIENCE: Duration = Duration::from_secs(5);
 const MAX_UNPACKED: usize = 80 << 20;
 
 pub(crate) enum JobKind {
@@ -71,6 +76,8 @@ pub(crate) enum Outcome {
     Finished,
     Stopped,
     Refused,
+    /// The site wants no more pages for now; the list goes on from there at its next turn.
+    Waiting,
 }
 
 /// Whether a quick (false) or a long (true) list may be read right now.
@@ -205,6 +212,29 @@ impl TitleArchive {
         self.reading().current = Some(format!("{}, {}{page}", job.source.display_name(), job.label));
     }
 
+    /// How long the site of this list wants to be left alone before its next page.
+    fn turn(&self, job: &Job) -> Duration {
+        if matches!(job.kind, JobKind::Wayback(_)) { Duration::ZERO } else { self.fetch.expected_wait(job.source.home()) }
+    }
+
+    /// The first list whose site may be asked now, a quick one if there is any; else how long until
+    /// one may be.
+    fn next(&self, left: &[Job]) -> Result<usize, Duration> {
+        let mut waits: HashMap<String, Duration> = HashMap::new();
+        let mut first_long = None;
+        for (index, job) in left.iter().enumerate() {
+            let wait = *waits.entry(job.site()).or_insert_with(|| self.turn(job));
+            if wait > PATIENCE {
+                continue;
+            }
+            if !job.is_long {
+                return Ok(index);
+            }
+            first_long.get_or_insert(index);
+        }
+        first_long.ok_or_else(|| waits.into_values().min().unwrap_or(PATIENCE))
+    }
+
     /// Reads one page at a time until dropped. `rounds`: how often the plan is gone through (tests).
     pub async fn build(self: &Arc<Self>, rounds: usize, may_read: &MayRead) {
         let _quiet = Quiet(self);
@@ -212,7 +242,7 @@ impl TitleArchive {
         for round in 0..rounds {
             let now = now_ms();
             let archive = self.clone();
-            let Ok(jobs) = tokio::task::spawn_blocking(move || {
+            let Ok(mut left) = tokio::task::spawn_blocking(move || {
                 let all = jobs(now);
                 let total = all.len();
                 let open: Vec<Job> = all.into_iter().filter(|job| !archive.is_done(job, now)).collect();
@@ -225,15 +255,30 @@ impl TitleArchive {
             else {
                 return;
             };
-            let mut is_complete = true;
-            for job in jobs {
-                if paused.get(&job.site()).is_some_and(|until| *until > Instant::now()) || !may_read(job.is_long) {
+            let (mut is_complete, mut is_held_back) = (true, false);
+            while !left.is_empty() {
+                let index = match self.next(&left) {
+                    Ok(index) => index,
+                    Err(wait) => {
+                        self.reading().current = Some(format!("{}, își așteaptă rândul", left[0].source.display_name()));
+                        tokio::time::sleep(wait).await;
+                        continue;
+                    }
+                };
+                let job = left.remove(index);
+                if paused.get(&job.site()).is_some_and(|until| *until > Instant::now()) {
                     is_complete = false;
+                    continue;
+                }
+                if !may_read(job.is_long) {
+                    is_complete = false;
+                    is_held_back |= !job.is_long;
                     continue;
                 }
                 match self.read(&job, may_read).await {
                     Outcome::Finished => self.reading().done += 1,
                     Outcome::Stopped => is_complete = false,
+                    Outcome::Waiting => left.insert(index, job),
                     Outcome::Refused => {
                         is_complete = false;
                         paused.insert(job.site(), Instant::now() + REFUSED_PAUSE);
@@ -241,7 +286,16 @@ impl TitleArchive {
                 }
             }
             self.reading().current = None;
-            if round + 1 < rounds {
+            if round + 1 == rounds {
+                return;
+            }
+            if is_held_back {
+                // The person searched: on with it soon after they finish.
+                while {
+                    tokio::time::sleep(NEXT_TURN).await;
+                    !may_read(false)
+                } {}
+            } else {
                 tokio::time::sleep(if is_complete { NEXT_ROUND } else { NEXT_LOOK }).await;
             }
         }
@@ -356,6 +410,9 @@ impl TitleArchive {
             page = found.page;
         }
         while may_read(job.is_long) {
+            if self.turn(job) > PATIENCE {
+                return if self.add_gently(Vec::new(), job.source, &job.key, &page.to_string()).await { Outcome::Waiting } else { Outcome::Stopped };
+            }
             self.says(job, Some(page));
             let Some(endpoint) = endpoint_of(page) else { return Outcome::Refused };
             let loaded = match self.page(page, &endpoint, listing, &route, job.source).await {
@@ -428,6 +485,8 @@ mod tests {
     struct Site<F> {
         body: F,
         asked: Mutex<Vec<String>>,
+        /// How often Știrile ProTV still answers "not now" when asked for its turn.
+        busy: AtomicI32,
     }
 
     impl<F: Fn(&str) -> Result<String, Refusal> + Send + Sync> Fetch for Site<F> {
@@ -437,10 +496,14 @@ mod tests {
                 (self.body)(url).map(String::into_bytes)
             })
         }
+        fn expected_wait(&self, url: &str) -> Duration {
+            let is_busy = url.contains("//stirileprotv.ro") && self.busy.fetch_sub(1, Ordering::Relaxed) > 0;
+            Duration::from_secs(if is_busy { 200 } else { 0 })
+        }
     }
 
     fn site<F: Fn(&str) -> Result<String, Refusal> + Send + Sync>(body: F) -> Arc<Site<F>> {
-        Arc::new(Site { body, asked: Mutex::default() })
+        Arc::new(Site { body, asked: Mutex::default(), busy: AtomicI32::new(0) })
     }
 
     /// An archive in a folder of its own, removed at the end.
@@ -654,6 +717,32 @@ mod tests {
         assert!(status.total > 400);
         // One question per outlet, not one per list.
         assert_eq!((site.asked.lock().unwrap().len(), copies.asked.lock().unwrap().len()), (6, 1));
+    }
+
+    #[tokio::test]
+    async fn while_protv_wants_no_more_pages_the_lists_of_the_others_are_read() {
+        let site = site(|_| Err(Refusal::Status(404)));
+        site.busy.store(3, Ordering::Relaxed);
+        let archive = archive(site.clone(), site.clone());
+        // Ended before Kanal D's files, which follow ten seconds apart.
+        let asked = site.clone();
+        archive.build(1, &move |is_long| !is_long && asked.asked.lock().unwrap().len() < 150).await;
+        let hosts: Vec<String> = site.asked.lock().unwrap().iter().map(|u| u.split('/').nth(2).unwrap().to_string()).collect();
+        assert!(hosts[..3].iter().all(|h| h == "www.digi24.ro"), "{:?}", &hosts[..5]);
+        let last = hosts.iter().rposition(|h| h == "stirileprotv.ro").unwrap();
+        assert!(last > 100 && hosts[3..=last].iter().all(|h| h == "stirileprotv.ro"), "then it comes first again");
+        assert_eq!(archive.status().current, None);
+    }
+
+    #[tokio::test]
+    async fn a_long_list_stops_at_a_page_whose_turn_is_far_away_and_keeps_its_place() {
+        let site = site(|_| Ok("[]".into()));
+        site.busy.store(1, Ordering::Relaxed);
+        let archive = archive(site.clone(), site.clone());
+        let job = Job { source: Source::Protv, ..listing_job("k", None, None) };
+        assert_eq!(archive.read(&job, YES).await, Outcome::Waiting);
+        assert_eq!(archive.progress("k").unwrap().0, "1");
+        assert!(site.asked.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
