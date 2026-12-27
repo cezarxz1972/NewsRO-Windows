@@ -84,6 +84,11 @@ pub trait Fetch: Send + Sync {
     fn expected_wait(&self, _url: &str) -> Duration {
         Duration::ZERO
     }
+
+    /// How many pages of this site may be asked for before it needs a rest.
+    fn room(&self, _url: &str) -> usize {
+        usize::MAX
+    }
 }
 
 /// Pages of an archive leave spaced out (see [`Http::wait_paced`]); the wait does not count
@@ -144,6 +149,10 @@ impl Fetch for Paced {
 
     fn expected_wait(&self, url: &str) -> Duration {
         self.http.gate().pause(url, self.spare, crate::dates::now_ms())
+    }
+
+    fn room(&self, url: &str) -> usize {
+        self.http.gate().room(url, self.spare, crate::dates::now_ms())
     }
 }
 

@@ -164,7 +164,7 @@ impl DayBox {
 }
 
 /// "site-ul cere o pauză, continuă la 05:53"
-pub fn waiting(until: i64) -> String {
+pub(crate) fn waiting(until: i64) -> String {
     format!("site-ul cere o pauză, continuă la {}", clock(until))
 }
 

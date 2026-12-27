@@ -419,8 +419,35 @@ await check('Search shows its filters and its menu', async (page) => {
   same(await page.inputValue('#folder-query'), 'buget', 'folder words');
 });
 
+await check('A period typed among the words, and parts of the Știrile ProTV site', async (page) => {
+  const type = async (text) => { await page.fill('#search-input', text); await until(page, (t) => search.read?.query === t && !!search.data, text); };
+  const last = async () => { const { text, period, sources, subsites, sort } = (await asked(page, 'research_start')).at(-1).query; return { text, kind: period.kind, sources, subsites, sort }; };
+  await page.keyboard.press('Control+k');
+  await type('inundații mai 2012');
+  same(await last(), { text: 'inundații', kind: 'range', sources: [], subsites: [], sort: 'relevance' }, 'words and period');
+  // A month alone: everything published in it, and nothing that needs words.
+  await type('mai 2012');
+  same(await last(), { text: '', kind: 'range', sources: [], subsites: [], sort: 'newest' }, 'a month alone');
+  same(await page.locator('#view-title').innerText(), 'Mai 2012', 'title');
+  same(await page.locator('[data-smode], [data-layout], [data-dossier]').count(), 0, 'nothing about words');
+  await page.click('[data-ssrc="protv"]');
+  await page.click('[data-parts="search"]');
+  await page.click('#menu >> text=Emisiuni');
+  await page.click('#menu >> text=Inspectorul PRO');
+  await until(page, () => backend.asked('research_start').at(-1).query.subsites.length === 1);
+  same(await last(), { text: '', kind: 'range', sources: ['protv'], subsites: ['inspectorul-pro'], sort: 'newest' }, 'one part');
+  await page.keyboard.press('Escape');
+  await shot(page, 'cautare-luna');
+  // Another outlet was never asked for that part: the search starts again.
+  await page.click('[data-ssrc="digi24"]');
+  await until(page, () => backend.asked('research_start').at(-1).query.subsites.length === 0);
+  // Without the period in the text the search is about any time again.
+  await type('inundații');
+  same((await last()).kind, 'all', 'any time');
+});
+
 await check('A day typed in the search field', async (page) => {
-  await page.evaluate(() => { backend.answers.detect_date = () => ({ title: '14 mai 2012', keywords: '' }); backend.answers.date_archive = backend.slowDay; });
+  await page.evaluate(() => { backend.answers.read_search = ({ query }) => ({ day: query === '14 mai 2012' ? { title: '14 mai 2012', keywords: '' } : null, period: null, words: query }); backend.answers.date_archive = backend.slowDay; });
   await page.keyboard.press('Control+k');
   await page.keyboard.type('14 mai 2012');
   await page.waitForSelector('#day-stop');

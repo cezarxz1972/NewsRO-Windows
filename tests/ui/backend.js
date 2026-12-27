@@ -101,7 +101,10 @@
     sync_status: () => sync, sync_choose_folder: () => (sync = { ...sync, folder: 'C:\\Users\\Ana\\OneDrive\\Știri', lastAt: now, lastSummary: '3 preluate, 5 trimise' }),
     sync_disconnect: () => (sync = { ...sync, folder: null, lastAt: null, lastSummary: null }), sync_now: () => (sync = { ...sync, error: 'Folderul nu poate fi găsit.' }),
     sync_set_automatic: ({ on }) => (sync = { ...sync, automatic: on }),
-    period_years: () => ({ recent: [2026, 2025, 2024], older: [2023, 2019, 2014, 2009] }), detect_date: () => null,
+    period_years: () => ({ recent: [2026, 2025, 2024], older: [2023, 2019, 2014, 2009] }), read_search: ({ query }) => {
+      const month = query.match(/^(.*?) ?mai 2012$/);
+      return { day: null, period: month && { period: { kind: 'range', from: { year: 2012, month: 5, day: 1 }, to: { year: 2012, month: 5, day: 31 } }, label: '1 mai 2012 – 31 mai 2012', title: 'Mai 2012' }, words: month ? month[1] : query };
+    },
     research_start: ({ token }) => {
       setTimeout(() => backend.emit('research', { token, articles: items.slice(0, 20), found: 20, total: 20, videoCount: 4, checking: 0, summary: '20 de articole', progress: null, isDeep: false, isLoadingOlder: false, canLoadOlder: true, outlets: outlets.map((source) => ({ source, state: 'done', text: 'gata', count: 3 })) }), 20);
     },

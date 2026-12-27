@@ -200,9 +200,10 @@ impl Engine {
     /// its `sitemaps`; without one nothing is kept on disk.
     pub fn new(store: Arc<Store>, cache_dir: Option<&Path>, config: EngineConfig) -> Engine {
         let http = Http::new(config.source_budget);
-        let paced = Arc::new(Paced { http: http.clone(), budget: config.source_budget, spare: 0 });
+        let listings = Arc::new(Paced { http: http.clone(), budget: config.source_budget, spare: 0 });
+        let stories = Arc::new(Paced { http: http.clone(), budget: config.source_budget, spare: COURTESY });
         let copies = Arc::new(ArchiveOrg { http: http.clone() });
-        Engine::with_fetch(store, cache_dir, config, http, Fetchers { listings: paced.clone(), stories: paced, copies })
+        Engine::with_fetch(store, cache_dir, config, http, Fetchers { listings, stories, copies })
     }
 
     /// With other ways to read archives and results (tests answer them without a network).
@@ -587,6 +588,11 @@ impl Engine {
         let stored = self.store.record_page(&a.id, &page, now).ok().flatten();
         let [row] = rows;
         Some((stored.unwrap_or(row), true))
+    }
+
+    /// How many pages of search results the site of this one allows now.
+    pub fn room_for_results(&self, a: &Article) -> usize {
+        self.stories.room(&a.url)
     }
 
     pub fn detect_date(query: &str) -> Option<DateQuery> {

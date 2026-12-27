@@ -88,6 +88,23 @@ impl Period {
         }
     }
 
+    /// [`label`](Self::label) as a heading: "Decembrie 2014" for a whole month, "Anul 2014".
+    pub fn title(self) -> String {
+        match (self, self.first_day(), self.last_day()) {
+            (Period::Year { year }, ..) => format!("Anul {year}"),
+            (Period::Range { .. }, Some(first), Some(last)) if first == last => first.title(),
+            (Period::Range { .. }, Some(first), Some(last)) if first.day == 1 && last == first.last_of_month() => {
+                let name = first.month_name();
+                format!("{}{} {}", name[..1].to_uppercase(), &name[1..], first.year)
+            }
+            _ => self.label(),
+        }
+    }
+
+    pub fn is_single_day(self) -> bool {
+        self.first_day().is_some_and(|d| Some(d) == self.last_day())
+    }
+
     /// Reads a period typed in Romanian (diacritics and case ignored): "2023", "mai 2022",
     /// "14.08.2023", "14 august 2023", "ieri", and two of them with "–", "-" or "până la" between
     /// ("mai 2022 – iulie 2022", "1.03.2021 - 15.03.2021").
@@ -110,6 +127,75 @@ impl Period {
         }
         None
     }
+}
+
+/// A search that names a month, a year or a stretch of time, optionally with words ("decembrie
+/// 2014", "inundații mai 2012").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeriodQuery {
+    pub period: Period,
+    /// The other words, spelled as typed. Empty: everything published in the period.
+    pub keywords: String,
+}
+
+/// Said about the time, not searched for: "din luna mai 2012".
+const FILLERS: [&str; 6] = ["in", "din", "luna", "lunii", "anul", "anului"];
+
+impl PeriodQuery {
+    /// Reads the period typed among the words of a search. Single days belong to
+    /// [`parse_date_query`].
+    ///
+    /// Alone, anything [`Period::parse`] reads is a period. Next to other words a month needs its
+    /// year ("mai 2012", "12.2014"), and a bare year stays a word ("buget 2027") unless it is
+    /// introduced as a time: "anul 2014", "din 2014", "în 2014". Years nobody can have news from
+    /// are words too.
+    pub fn parse(text: &str, now: i64) -> Option<PeriodQuery> {
+        let raw = text.trim();
+        if raw.is_empty() || raw.chars().count() > 200 {
+            return None;
+        }
+        let alone = Period::parse(raw, now).filter(|p| !p.is_single_day());
+        // "1.03.2021 - 15.03.2021" holds two days: a stretch, not a day with words.
+        if alone.is_none() && parse_date_query(raw, now).is_some() {
+            return None;
+        }
+        if let Some(period) = alone.filter(|p| is_plausible(*p, now)) {
+            return Some(PeriodQuery { period, keywords: String::new() });
+        }
+        let typed: Vec<&str> = raw.split([' ', ',', '\t', '\n']).filter(|w| !w.is_empty()).collect();
+        let tokens: Vec<String> = typed.iter().map(|w| fold_keep_separators(w)).collect();
+        if typed.len() < 2 {
+            return None;
+        }
+        for index in 0..tokens.len() {
+            for length in [2, 1] {
+                let Some(period) = tokens.get(index..index + length).and_then(|words| typed_period(words, now)) else { continue };
+                let first = tokens[..index].iter().rposition(|w| !FILLERS.contains(&w.as_str())).map_or(0, |at| at + 1);
+                let kept: Vec<&str> = typed[..first].iter().chain(&typed[index + length..]).copied().collect();
+                return Some(PeriodQuery { period, keywords: kept.join(" ") });
+            }
+        }
+        None
+    }
+}
+
+/// "mai 2012", "12.2014" or "anul 2014".
+fn typed_period(tokens: &[String], now: i64) -> Option<Period> {
+    let found = match tokens {
+        [word] if !word.contains(['.', '/', '-']) => return None,
+        [filler, year] if month_token(filler).is_none() => {
+            if !FILLERS.contains(&filler.as_str()) || filler.starts_with("lun") || year.len() != 4 {
+                return None;
+            }
+            Period::Year { year: year.parse().ok()? }
+        }
+        _ => Period::parse(&tokens.join(" "), now)?,
+    };
+    (!found.is_single_day() && is_plausible(found, now)).then_some(found)
+}
+
+fn is_plausible(period: Period, now: i64) -> bool {
+    period.first_day().zip(period.last_day()).is_some_and(|(first, last)| first <= CalendarDay::containing(now) && last.year >= EARLIEST_YEAR)
 }
 
 fn whole(first: CalendarDay, last: CalendarDay) -> Period {

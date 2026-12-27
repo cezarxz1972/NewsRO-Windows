@@ -2,6 +2,7 @@
 //! answered without a network. Pages in `fixtures/protv_*.html` were captured in December 2026.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -13,7 +14,7 @@ use newsro_core::hygiene::main_content;
 use newsro_core::model::{Article, Precision, Source};
 use newsro_core::net::Http;
 use newsro_core::parse::{article_from_listing, make_article, search_listing_items, ArticleInput};
-use newsro_core::period::{older_years, recent_years, Period};
+use newsro_core::period::{older_years, recent_years, Period, PeriodQuery};
 use newsro_core::plan::{Cursor, Query};
 use newsro_core::protv::{self, author_slugs, author_url, is_foreign, sitemap_volumes, Volume};
 use newsro_core::reader::{ArchiveReader, Fetch, Refusal, State};
@@ -125,6 +126,31 @@ fn typed_periods() {
     ];
     for (text, expected) in cases {
         assert_eq!(Period::parse(text, now()), expected, "{text}");
+    }
+}
+
+#[test]
+fn a_period_typed_among_the_words_of_a_search() {
+    let cases = [
+        ("mai 2012", (2012, 5, 1), (2012, 5, 31), "", "Mai 2012"),
+        ("din luna februarie 2012", (2012, 2, 1), (2012, 2, 29), "", "Februarie 2012"),
+        ("12.2014", (2014, 12, 1), (2014, 12, 31), "", "Decembrie 2014"),
+        ("anul 2009", (2009, 1, 1), (2009, 12, 31), "", "Anul 2009"),
+        ("2014", (2014, 1, 1), (2014, 12, 31), "", "Anul 2014"),
+        ("inundații mai 2012", (2012, 5, 1), (2012, 5, 31), "inundații", "Mai 2012"),
+        ("alegeri prezidențiale noiembrie 2014", (2014, 11, 1), (2014, 11, 30), "alegeri prezidențiale", "Noiembrie 2014"),
+        ("Alegeri din anul 2014, Iohannis", (2014, 1, 1), (2014, 12, 31), "Alegeri Iohannis", "Anul 2014"),
+        ("buget în 2015", (2015, 1, 1), (2015, 12, 31), "buget", "Anul 2015"),
+        ("1.03.2021 - 15.03.2021", (2021, 3, 1), (2021, 3, 15), "", "1 mar 2021 – 15 mar 2021"),
+    ];
+    for (text, first, last, words, title) in cases {
+        let found = PeriodQuery::parse(text, now()).unwrap_or_else(|| panic!("{text}"));
+        assert_eq!((found.period.first_day(), found.period.last_day()), (Some(day(first.0, first.1, first.2)), Some(day(last.0, last.1, last.2))), "{text}");
+        assert_eq!((found.keywords.as_str(), found.period.title().as_str()), (words, title), "{text}");
+    }
+    // Words, single days, bare numbers and times to come.
+    for text in ["guvern", "buget 2027", "14 mai 2012", "14.05.2012", "ieri", "mai mult", "Generația 2000", "mai 2031", "2012 de lei", "luna mai", "în 1989", ""] {
+        assert_eq!(PeriodQuery::parse(text, now()), None, "{text}");
     }
 }
 
@@ -411,6 +437,8 @@ struct Stub {
     written: Mutex<Option<Writer>>,
     /// Answers wait this long (a slow outlet).
     delay: Option<Duration>,
+    /// Știrile ProTV allows no more pages of single stories for now.
+    is_full: AtomicBool,
 }
 
 type Writer = Box<dyn Fn(&str) -> Option<String> + Send>;
@@ -455,6 +483,9 @@ impl Fetch for Stub {
     }
     fn if_changed<'a>(&'a self, url: &'a str, _known: &'a Validators) -> Answer<'a, Option<(Vec<u8>, Validators)>> {
         Box::pin(async move { Ok(Some((self.answer(url).await?, Validators::default()))) })
+    }
+    fn room(&self, url: &str) -> usize {
+        if self.is_full.load(Ordering::SeqCst) && url.contains("stirileprotv.ro") { 0 } else { usize::MAX }
     }
 }
 
@@ -662,15 +693,18 @@ impl Running {
     }
 
     async fn until(&mut self, what: &str, done: impl Fn(&Snapshot) -> bool) -> Snapshot {
+        let mut last = None;
         let wait = async {
             loop {
                 let s = self.shown.recv().await.expect("the search ended");
                 if done(&s) {
                     return s;
                 }
+                last = Some(s);
             }
         };
-        tokio::time::timeout(Duration::from_secs(20), wait).await.unwrap_or_else(|_| panic!("never happened: {what}"))
+        let found = tokio::time::timeout(Duration::from_secs(20), wait).await;
+        found.unwrap_or_else(|_| panic!("never happened: {what}, only {last:#?}"))
     }
 }
 
@@ -739,5 +773,68 @@ fn a_hit_whose_page_never_mentions_the_words_is_dropped_and_never_stored() {
         assert!(!done.articles.iter().any(|a| a.title.contains("altceva")));
         let stored = engine.store().between(0, now_ms(), &[]).unwrap();
         assert_eq!(stored.len(), 2, "{:?}", stored.iter().map(|a| &a.title).collect::<Vec<_>>());
+    });
+}
+
+/// The page of one story, with or without a video of its own.
+fn story_page(title: &str, has_video: bool) -> String {
+    let video = if has_video { r#"<script type="application/ld+json">{"@type":"VideoObject","name":"x","contentUrl":"https://mn1.protv.ro/x.mp4"}</script>"# } else { "" };
+    format!("<html><head><meta property=\"og:title\" content=\"{title}\">{video}</head><body><article><h1>{title}</h1><p>Un urs a fost văzut lângă drum, spun martorii.</p></article></body></html>")
+}
+
+const MONTH: &str = "https://stirileprotv.ro/sitemap/2019.05.xml";
+
+#[test]
+fn a_month_of_one_part_of_the_site_needs_no_words_and_asks_only_that_site() {
+    block_on(async {
+        let stub = Arc::new(Stub::default());
+        // The list of the part, with a guest from another part of the site.
+        let card = |path: &str, title: &str, date: &str| {
+            format!("<article class=\"article-card\"><a href=\"https://stirileprotv.ro/{path}.html\"><h2>{title}</h2><time datetime=\"{date}T10:00:00+03:00\">{date}</time></a></article>")
+        };
+        let pages = [
+            card("stiri/inspectorul-pro/ce-am-gasit-ieri-in-piata-obor", "Ce am găsit ieri în Piața Obor", "2026-12-20"),
+            card("stiri/inspectorul-pro/ce-am-gasit-in-carnatii-din-piata", "Ce am găsit în cârnații din piață", "2019-05-14") + &card("stiri/politic/premierul-a-prezentat-noul-buget", "Premierul a prezentat noul buget", "2019-05-13"),
+            card("emisiuni-integrale/inspectorul-pro/editia-din-doua-mai", "Ediția din 2 mai", "2019-05-02") + &card("stiri/inspectorul-pro/ce-am-gasit-in-aprilie", "Ce am găsit în aprilie", "2019-04-14"),
+        ];
+        for (index, cards) in pages.iter().enumerate() {
+            let page = index + 1;
+            let html = format!("<html><body><h1>Inspectorul PRO</h1>{cards}<ul class=\"pagination\"><a href=\"/stiri/inspectorul-pro/?page=2\">2</a><a href=\"/stiri/inspectorul-pro/?page=3\">3</a></ul></body></html>");
+            let first = "https://stirileprotv.ro/stiri/inspectorul-pro/";
+            stub.set(if page == 1 { first.to_string() } else { format!("{first}?page={page}") }, 200, html);
+        }
+        let engine = engine(stub.clone());
+        let q = Query { is_browsing: true, subsites: ["inspectorul-pro".to_string()].into(), sources: vec![Source::Protv], sort: Sort::Newest, ..query("", MatchMode::All, range((2019, 5, 1), (2019, 5, 31))) };
+        let mut search = Running::start(&engine, q, None);
+        let done = search.until("the month", |s| s.progress.is_none() && s.found > 0).await;
+        assert_eq!(done.articles.iter().map(|a| a.title.as_str()).collect::<Vec<_>>(), ["Ce am găsit în cârnații din piață", "Ediția din 2 mai"]);
+        let asked = stub.asked.lock().unwrap();
+        assert!(asked.iter().all(|url| url.contains("//stirileprotv.ro/")), "{asked:?}");
+    });
+}
+
+#[test]
+fn hidden_rows_of_a_site_without_room_wait_for_older_and_hold_nobody_up() {
+    block_on(async {
+        let stub = Arc::new(Stub::default());
+        stub.is_full.store(true, Ordering::SeqCst);
+        let bear = "https://stirileprotv.ro/stiri/actualitate/un-urs-a-coborat-in-oras-la-brasov.html";
+        stub.set(MONTH, 200, sitemap(&[("stiri/actualitate/un-urs-a-coborat-in-oras-la-brasov", "2019-05-14T10:00:00+03:00")]));
+        stub.set(bear, 200, story_page("Un urs a coborât în oraș la Brașov", true));
+        stub.answer_with(|url| {
+            let found = r#"[{"date":"2019-05-14T10:00:00","link":"https://hotnews.ro/urs-1234567","title":{"rendered":"Un urs pe pârtie"},"excerpt":{"rendered":""}}]"#;
+            (url.starts_with("https://hotnews.ro/wp-json/") && url.contains("page=1&")).then(|| found.to_string())
+        });
+        stub.set("https://hotnews.ro/urs-1234567", 200, story_page("Un urs pe pârtie", false));
+        let engine = engine(stub.clone());
+        let q = Query { video_only: true, sort: Sort::Newest, ..query("urs", MatchMode::All, range((2019, 5, 1), (2019, 5, 31))) };
+        let mut search = Running::start(&engine, q, None);
+        let was_read = |url: &str| stub.asked.lock().unwrap().iter().any(|u| u == url);
+        let done = search.until("the other outlet's page", |s| s.progress.is_none() && s.checking == 0 && was_read("https://hotnews.ro/urs-1234567")).await;
+        assert!(done.found == 0 && done.can_load_older && !was_read(bear));
+        stub.is_full.store(false, Ordering::SeqCst);
+        search.commands.send(Command::Older).unwrap();
+        let found = search.until("the video", |s| s.found == 1).await;
+        assert_eq!(found.articles[0].url, bear);
     });
 }

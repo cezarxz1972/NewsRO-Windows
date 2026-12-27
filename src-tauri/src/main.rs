@@ -58,11 +58,11 @@ fn commands() -> Commands {
     Box::new(tauri::generate_handler![
         commands::get_feed,
         commands::get_latest,
-        commands::detect_date,
         research::research_start,
         research::research_command,
         research::research_end,
         research::parse_period,
+        research::read_search,
         research::period_years,
         commands::hydrate_visible,
         commands::check_edits,

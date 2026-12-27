@@ -107,19 +107,6 @@ pub fn check_edits(app: AppHandle, state: State<'_, AppState>, articles: Vec<Art
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct DetectedDate {
-    pub day: String,
-    pub title: String,
-    pub keywords: String,
-}
-
-#[tauri::command]
-pub fn detect_date(query: String) -> Option<DetectedDate> {
-    Engine::detect_date(&query).map(|q| DetectedDate { day: q.day.iso(), title: q.day.title(), keywords: q.keywords })
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct OpenedPayload {
     pub content: ExtractedArticle,
     pub updated: Option<Article>,

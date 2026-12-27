@@ -7,10 +7,11 @@ use std::sync::{Arc, Mutex};
 
 use newsro_core::dates::now_ms;
 use newsro_core::model::Source;
-use newsro_core::period::{older_years, recent_years, Period};
+use newsro_core::period::{older_years, recent_years, Period, PeriodQuery};
 use newsro_core::plan::Query;
 use newsro_core::research::{self, Command, Snapshot};
 use newsro_core::search::{MatchMode, Sort};
+use newsro_core::service::Engine;
 use newsro_core::subsites;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
@@ -64,10 +65,11 @@ pub struct QueryArg {
 impl QueryArg {
     pub fn read(self) -> Query {
         let text: String = self.text.trim().chars().take(120).collect();
+        let subsites = subsites::known(self.subsites);
         Query {
-            // Without words, everything published in the period is wanted.
-            is_browsing: text.is_empty() && !self.period.is_all(),
-            subsites: subsites::known(self.subsites),
+            // Without words, everything the period or the parts of the site hold is wanted.
+            is_browsing: text.is_empty() && (!self.period.is_all() || !subsites.is_empty()),
+            subsites,
             text,
             mode: self.mode,
             period: self.period,
@@ -151,12 +153,46 @@ pub fn research_end(state: State<'_, AppState>) {
 pub struct NamedPeriod {
     period: Period,
     label: String,
+    /// As a heading: "Decembrie 2014".
+    title: String,
+}
+
+impl NamedPeriod {
+    fn new(period: Period) -> NamedPeriod {
+        NamedPeriod { label: period.label(), title: period.title(), period }
+    }
+}
+
+#[derive(Serialize)]
+pub struct TypedDay {
+    title: String,
+    keywords: String,
+}
+
+/// What the text of the search field asks for.
+#[derive(Serialize)]
+pub struct TypedSearch {
+    /// "5 dec 2023 buget": the archives of that day.
+    day: Option<TypedDay>,
+    /// "inundații mai 2012"
+    period: Option<NamedPeriod>,
+    /// The words searched for, without the period. Empty: everything published in it.
+    words: String,
+}
+
+#[tauri::command]
+pub fn read_search(query: String) -> TypedSearch {
+    if let Some(typed) = PeriodQuery::parse(&query, now_ms()) {
+        return TypedSearch { day: None, period: Some(NamedPeriod::new(typed.period)), words: typed.keywords };
+    }
+    let day = Engine::detect_date(&query).map(|q| TypedDay { title: q.day.title(), keywords: q.keywords });
+    TypedSearch { day, period: None, words: query }
 }
 
 /// "mai 2022", "14.08.2023", "1.03.2021 - 15.03.2021"; None when it says no period.
 #[tauri::command]
 pub fn parse_period(text: String) -> Option<NamedPeriod> {
-    Period::parse(&text, now_ms()).map(|period| NamedPeriod { label: period.label(), period })
+    Period::parse(&text, now_ms()).map(NamedPeriod::new)
 }
 
 #[derive(Serialize)]

@@ -330,7 +330,7 @@ function viewMenu() {
     return [...(v === 'saved' ? [select] : []), { label: 'Exportă toată lista (Markdown)…', run: () => exportShelf(v) },
       ...(v === 'history' ? ['-', { label: 'Șterge istoricul', run: () => invoke('library_clear', { shelf: 'history' }).then(render).catch((err) => toast(String(err))) }] : [])];
   }
-  if (v === 'search') return [...(search.timeline ? [] : [select]), ...(search.date ? [] : [{ label: 'Salvează ca dosar…', run: folderFromSearch }])];
+  if (v === 'search') return [...(search.timeline && search.words && !search.date ? [] : [select]), ...(search.date || !search.words ? [] : [{ label: 'Salvează ca dosar…', run: folderFromSearch }])];
   if (v === 'latest') return [{ label: 'Actualizează singur la 60 s', checked: state.autoRefresh, run: toggleAutoRefresh }];
   if (v.startsWith('folder:')) {
     const f = personal.folders.find((x) => x.id === folderView.id);

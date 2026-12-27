@@ -1002,13 +1002,6 @@ function bind() {
     if (item) { openArticle(item.dataset.id); return; }
     const lf = e.target.closest('[data-lfilter]');
     if (lf) { state.latestFilter = lf.dataset.lfilter; state.latestShown = 120; render(); return; }
-    const ss = e.target.closest('[data-ssrc]');
-    if (ss) {
-      const s = ss.dataset.ssrc;
-      if (s === 'all') search.sources.clear(); else if (search.sources.has(s)) search.sources.delete(s); else search.sources.add(s);
-      if (search.date) runSearch(); else filterSearch();
-      return;
-    }
     const id = e.target.closest('button')?.id;
     switch (id) {
       case 'refresh-btn': forceRefresh(); break;
