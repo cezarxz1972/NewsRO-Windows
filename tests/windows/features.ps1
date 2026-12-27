@@ -29,7 +29,13 @@ Save-Desktop 'desktop.png'
 Start-Monitor
 $log = Join-Path (Resolve-Path report) 'probe.log'
 $run = Start-AsTester (Get-Command node).Source "C:\Lucru\smoke.mjs `"$exe`" C:\Lucru\raport" $log
-$ended = $run.WaitForExit(28 * 60 * 1000)
+# smoke.mjs leaves this file when it needs NewsRO in front: its account may not take that from a
+# window of the administrator's.
+$front = 'C:\Lucru\raport\in-fata'
+$until = (Get-Date).AddMinutes(28)
+while (-not ($ended = $run.WaitForExit(1000)) -and (Get-Date) -lt $until) {
+  if (Test-Path $front) { Set-Front; Remove-Item $front }
+}
 Get-Content $log, "$log.err" -Encoding utf8 | Write-Host
 if (-not $ended) { Save-Desktop 'features.png' }
 $isolated = Stop-Monitor (Split-Path $exe), 'C:\Lucru\raport'

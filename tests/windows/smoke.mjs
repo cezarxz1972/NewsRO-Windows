@@ -558,8 +558,10 @@ await check('Two outlets side by side', async () => {
 
 await check('The headline archive reads while NewsRO is in front, and only then', async () => {
   const figures = async () => { const { titles } = await invoke('gathered'); return `${titles.stories}/${titles.done}`; };
-  // The windows opened by the checks before this one are gone: NewsRO comes in front again.
-  powershell(`(New-Object -ComObject WScript.Shell).AppActivate(${app.pid})`);
+  // The windows opened by the checks before this one are gone: NewsRO comes in front again, by
+  // the hand of features.ps1.
+  writeFileSync(join(out, 'in-fata'), '');
+  for (let i = 0; i < 20 && existsSync(join(out, 'in-fata')); i++) await sleep(500);
   await sleep(1000);
   await invoke('set_gathering', { kind: 'titles', isOn: true });
   await view('settings');

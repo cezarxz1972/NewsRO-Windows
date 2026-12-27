@@ -11,6 +11,8 @@ Add-Type -Namespace NewsRO -Name Win32 -MemberDefinition @'
 [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
 [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint id);
 [DllImport("user32.dll")] public static extern IntPtr GetDlgItem(IntPtr h, int id);
+[DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+[DllImport("user32.dll")] public static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
 '@
 
 function New-Tester {
@@ -70,6 +72,15 @@ function Close-App($Process) {
   if ($h -eq [IntPtr]::Zero) { throw 'The NewsRO window is gone' }
   [NewsRO.Win32]::PostMessageW($h, 0x10, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
   if (-not $Process.WaitForExit(15000)) { Save-Desktop 'not-closed.png'; throw 'NewsRO did not close when asked' }
+}
+
+# What a click on its taskbar button does. Windows lets a program change the window in front only
+# after a key was pressed: here that is Alt.
+function Set-Front {
+  $h = [NewsRO.Win32]::FindWindowW([NullString]::Value, 'NewsRO')
+  [NewsRO.Win32]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero)
+  [NewsRO.Win32]::keybd_event(0x12, 0, 2, [UIntPtr]::Zero)
+  [NewsRO.Win32]::SetForegroundWindow($h) | Out-Null
 }
 
 function Wait-Window($Process, [int]$Seconds = 40) {
