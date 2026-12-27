@@ -9,16 +9,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest]
-    runs-on: ${{ matrix.os }}
+        pause: [300, 600, 1000]
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo run -q -p newsro-core --example probe --locked -- pictures
-      - shell: bash
-        run: |
-          for u in 'https://www.digi24.ro/cautare?q=guvern' 'https://www.digi24.ro/stiri/actualitate'; do
-            curl -s -o /dev/null -m 25 --compressed -w "$u: %{http_code}, HTTP/%{http_version}, first byte %{time_starttransfer} s, total %{time_total} s, %{size_download} bytes\n" "$u" || echo "$u: curl $?"
-            sleep 3
-          done
+      - run: cargo build -q -p newsro-core --example probe --locked
+      - run: cargo run -q -p newsro-core --example probe --locked -- ${{ matrix.pause }}
