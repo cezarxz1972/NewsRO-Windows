@@ -21,7 +21,7 @@ jobs:
     name: Core tests (Linux)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -33,7 +33,7 @@ jobs:
     name: Build the portable folder
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@v2
@@ -41,8 +41,8 @@ jobs:
           tool: cargo-binstall
       - shell: pwsh
         run: cargo binstall -y --force "tauri-cli@^2"
-      - name: Shell unit tests
-        run: cargo test -p newsro --locked
+      - name: All unit tests, with the parts only Windows has
+        run: cargo test --workspace --locked
       - name: Build NewsRO.exe
         working-directory: src-tauri
         run: cargo tauri build --no-bundle -- --locked
@@ -60,7 +60,7 @@ jobs:
           Copy-Item target/release/NewsRO.exe, portabil/CITESTE-MA.txt dist/NewsRO
           Compress-Archive dist/NewsRO dist/NewsRO-Portabil.zip
           Get-FileHash dist/NewsRO-Portabil.zip, dist/NewsRO/NewsRO.exe | Format-List
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: zip
           path: dist/NewsRO-Portabil.zip
@@ -77,8 +77,8 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           name: zip
           path: zip
@@ -111,7 +111,7 @@ jobs:
           python tests/windows/isolation.py report C:\monitor\log.pml $folder | Tee-Object report/izolare.txt
           if ($LASTEXITCODE) { $smoke = 1 }
           exit $smoke
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: report-${{ matrix.part }}

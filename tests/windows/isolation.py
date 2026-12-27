@@ -18,9 +18,19 @@ def filter_file(target):
         dump_configuration({"DestructiveFilter": 1, "FilterRules": rules}, f)
 
 
+# Not a change: a handle's settings, NTFS keeping its own books, a device or a pipe.
+NOTHING = re.compile(r"^(\\\\\.\\|\\device\\namedpipe|.:\\device\\namedpipe|.:\\\$(LogFile|Mft|Extend|BitMap|Directory)\b)", re.I)
+
+
 def shorten(path):
     path = re.sub(r"\{?[0-9A-Fa-f]{8}-[0-9A-Fa-f-]{27}\}?", "{guid}", path)
     return re.sub(r"S-1-5-21-[\d-]+", "{sid}", path)
+
+
+def who(process):
+    kind = re.search(r"--type=(\S+)", process.command_line or "")
+    part = re.search(r"--utility-sub-type=(\S+)", process.command_line or "")
+    return " ".join([process.process_name] + ([part.group(1).split(".")[0] if part else kind.group(1)] if kind else []))
 
 
 def changes(log, folder):
@@ -32,13 +42,13 @@ def changes(log, folder):
             events += 1
             if event.process.process_name.lower() not in (p.lower() for p in PROGRAMS) or event.result != 0:
                 continue
-            if not (event.category or "").startswith("Write"):
+            operation = event.operation.name
+            if not (event.category or "").startswith("Write") or operation == "RegSetInfoKey" or NOTHING.match(event.path):
                 continue
-            path = event.path
-            if path.lower().startswith(folder):
+            if event.path.lower().startswith(folder):
                 inside += 1
-            elif not re.match(r"^(\\\\\.\\pipe|\\device\\namedpipe|.:\\device\\namedpipe|\\\\\.\\)", path, re.I):
-                found[(event.process.process_name, event.operation.name, shorten(path))] += 1
+            else:
+                found[(who(event.process), operation, shorten(event.path))] += 1
     return events, inside, found
 
 
@@ -46,7 +56,7 @@ def report(log, folder):
     events, inside, found = changes(log, folder)
     print(f"{events} events, {inside} changes inside {folder}, {sum(found.values())} outside:")
     for (program, operation, path), count in sorted(found.items(), key=lambda x: (x[0][0], x[0][2])):
-        print(f"  {program:20} {operation:32} x{count:<5} {path}")
+        print(f"  {program:34} {operation:32} x{count:<5} {path}")
 
 
 if __name__ == "__main__":

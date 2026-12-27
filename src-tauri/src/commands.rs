@@ -18,8 +18,8 @@ use newsro_core::store::Shelf;
 use newsro_core::video::{is_hls, observator};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
-use tauri_plugin_dialog::DialogExt;
 
+use crate::dialogs;
 use crate::power::{self, PowerStatus};
 use crate::protocols::proxy_url;
 use crate::AppState;
@@ -218,11 +218,7 @@ pub fn citation(state: State<'_, AppState>, kind: String, article: Article) -> C
 #[tauri::command]
 pub async fn save_markdown(app: AppHandle, name: String, content: String) -> CmdResult<Option<String>> {
     let file = citation::file_name(&name);
-    let picked = tauri::async_runtime::spawn_blocking(move || app.dialog().file().add_filter("Markdown", &["md"]).set_file_name(file).blocking_save_file())
-        .await
-        .map_err(|e| e.to_string())?;
-    let Some(picked) = picked else { return Ok(None) };
-    let path = picked.into_path().map_err(|e| e.to_string())?;
+    let Some(path) = dialogs::save(&app, "Markdown", "md", &file).await? else { return Ok(None) };
     std::fs::write(&path, content).map_err(|e| e.to_string())?;
     Ok(Some(path.display().to_string()))
 }

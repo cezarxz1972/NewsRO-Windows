@@ -4,9 +4,12 @@
    (Documente, Desktop sau un stick USB). Nu porni programul direct din arhivă.
 2. Deschide NewsRO.exe. Nu se instalează nimic și nu îți trebuie parolă de administrator.
 
-Articolele salvate, setările, imaginile și arhiva citită stau în folderul NewsRO-Date, lângă NewsRO.exe.
+Articolele salvate, setările, imaginile și arhiva citită stau în folderul data, lângă NewsRO.exe.
 Ca să muți NewsRO pe alt calculator, închide-l și copiază tot folderul.
 Ca să îl ștergi, închide-l și șterge folderul.
+
+Ca să treci la o versiune nouă, închide NewsRO și pune noul NewsRO.exe peste cel vechi, în același folder.
+Datele rămân, iar un folder NewsRO-Date de la o versiune mai veche devine data la prima pornire.
 
 Dacă Windows sau departamentul IT blochează programul, NewsRO nu are cum să pornească:
 doar IT îl poate permite.

@@ -16,9 +16,8 @@ use newsro_core::store::Shelf;
 use newsro_core::wayback::Snapshot;
 use serde::Serialize;
 use tauri::{AppHandle, State};
-use tauri_plugin_dialog::DialogExt;
 
-use crate::AppState;
+use crate::{dialogs, AppState};
 
 type CmdResult<T> = Result<T, String>;
 
@@ -29,10 +28,8 @@ fn text(e: impl std::fmt::Display) -> String {
 }
 
 /// The Windows "Save as" window; the chosen path, or None when cancelled.
-async fn save_as(app: AppHandle, kind: &'static str, extension: &'static str, name: String, content: String) -> CmdResult<Option<String>> {
-    let picked = tauri::async_runtime::spawn_blocking(move || app.dialog().file().add_filter(kind, &[extension]).set_file_name(name).blocking_save_file()).await.map_err(text)?;
-    let Some(picked) = picked else { return Ok(None) };
-    let path = picked.into_path().map_err(text)?;
+async fn save_as(app: AppHandle, kind: &str, extension: &str, name: String, content: String) -> CmdResult<Option<String>> {
+    let Some(path) = dialogs::save(&app, kind, extension, &name).await? else { return Ok(None) };
     std::fs::write(&path, content).map_err(|e| format!("Fișierul nu a putut fi salvat: {e}"))?;
     Ok(Some(path.display().to_string()))
 }
@@ -121,9 +118,7 @@ pub async fn export_backup(app: AppHandle, state: State<'_, AppState>) -> CmdRes
 /// Reads and checks a file; nothing changes until `import_backup`. None when cancelled.
 #[tauri::command]
 pub async fn choose_backup(app: AppHandle, pending: State<'_, PendingBackup>) -> CmdResult<Option<BackupFile>> {
-    let picked = tauri::async_runtime::spawn_blocking(move || app.dialog().file().add_filter("Backup NewsRO", &["json"]).blocking_pick_file()).await.map_err(text)?;
-    let Some(picked) = picked else { return Ok(None) };
-    let path = picked.into_path().map_err(text)?;
+    let Some(path) = dialogs::pick(&app, "Backup NewsRO", &["json"]).await? else { return Ok(None) };
     let (file, checked) = tauri::async_runtime::spawn_blocking(move || (path.clone(), read_backup(&path))).await.map_err(text)?;
     let checked = checked?;
     let shown = BackupFile {

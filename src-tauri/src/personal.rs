@@ -8,10 +8,9 @@ use newsro_core::model::Article;
 use newsro_core::opml;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
-use tauri_plugin_dialog::DialogExt;
 
 use crate::alerts::{self, Target};
-use crate::AppState;
+use crate::{dialogs, AppState};
 
 type CmdResult<T> = Result<T, String>;
 
@@ -70,10 +69,8 @@ struct ImportProgress {
 /// "Importă OPML": None when the dialog was cancelled. Progress arrives as `import-progress`.
 #[tauri::command]
 pub async fn import_opml(app: AppHandle, state: State<'_, AppState>) -> CmdResult<Option<ImportReport>> {
-    let dialog = app.clone();
-    let picked = tauri::async_runtime::spawn_blocking(move || dialog.dialog().file().add_filter("OPML", &["opml", "xml"]).blocking_pick_file()).await.map_err(text)?;
-    let Some(picked) = picked else { return Ok(None) };
-    let bytes = std::fs::read(picked.into_path().map_err(text)?).map_err(text)?;
+    let Some(path) = dialogs::pick(&app, "OPML", &["opml", "xml"]).await? else { return Ok(None) };
+    let bytes = std::fs::read(path).map_err(text)?;
     let feeds = opml::parse(&String::from_utf8_lossy(&bytes)).ok_or("Fișierul nu este o listă OPML.")?;
     let total = feeds.len().min(MAX_IMPORT);
     let mut report = ImportReport { added: 0, already: 0, failed: Vec::new() };
@@ -92,9 +89,7 @@ pub async fn import_opml(app: AppHandle, state: State<'_, AppState>) -> CmdResul
 #[tauri::command]
 pub async fn export_opml(app: AppHandle, state: State<'_, AppState>) -> CmdResult<Option<String>> {
     let content = opml::export(&state.engine.store().custom_sources().map_err(text)?);
-    let picked = tauri::async_runtime::spawn_blocking(move || app.dialog().file().add_filter("OPML", &["opml"]).set_file_name("Surse NewsRO.opml").blocking_save_file()).await.map_err(text)?;
-    let Some(picked) = picked else { return Ok(None) };
-    let path = picked.into_path().map_err(text)?;
+    let Some(path) = dialogs::save(&app, "OPML", "opml", "Surse NewsRO.opml").await? else { return Ok(None) };
     std::fs::write(&path, content).map_err(text)?;
     Ok(Some(path.display().to_string()))
 }

@@ -68,7 +68,11 @@ async function check(name, fn, { required = true } = {}) {
     results.push({ name, ok: true, required, detail: detail ?? '', ms: Date.now() - t });
   } catch (e) {
     results.push({ name, ok: false, required, detail: String(e.message ?? e).split('\n')[0], ms: Date.now() - t });
-    if (page) await shot(`FAIL-${name.replace(/[^a-z0-9]+/gi, '-')}`);
+    if (page) {
+      await shot(`FAIL-${name.replace(/[^a-z0-9]+/gi, '-')}`);
+      // A window left open would fail every check after this one.
+      await page.evaluate(() => document.querySelectorAll('dialog[open]').forEach((d) => d.close())).catch(() => {});
+    }
   }
   const r = results.at(-1);
   console.log(`${r.ok ? 'ok  ' : 'FAIL'} ${name} (${r.ms} ms) ${r.detail}`);
@@ -180,6 +184,9 @@ await check('Comparison, topics, timeline and dossier', async () => {
 await check('Briefing', async () => {
   await view('briefing');
   await page.click('[data-period="allDay"]');
+  await page.waitForFunction(() => state.briefing.data && !state.briefing.loading, null, { timeout: 60000 });
+  // Before dawn today may still be empty.
+  if (!(await page.locator('.brief-item').count())) await page.fill('#brief-day', new Date(Date.now() - 86_400_000).toISOString().slice(0, 10));
   await page.waitForSelector('.brief-item', { timeout: 60000 });
   await shot('briefing');
   return `${await page.locator('.brief-item').count()} items`;

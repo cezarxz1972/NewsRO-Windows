@@ -116,13 +116,35 @@ pub fn with_temp<T>(temp: Option<&Path>, open: impl FnOnce() -> T) -> T {
     result
 }
 
+/// The Temp folder of the account itself, whatever the environment says.
+#[cfg(windows)]
+fn account_temp() -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::{FOLDERID_LocalAppData, SHGetKnownFolderPath};
+    let mut found: *mut u16 = std::ptr::null_mut();
+    // SAFETY: Windows returns a NUL-terminated text, or null, that is freed once copied.
+    let path = unsafe {
+        let path = (SHGetKnownFolderPath(&FOLDERID_LocalAppData, 0, std::ptr::null_mut(), &mut found) == 0).then(|| {
+            let length = (0..).take_while(|i| *found.add(*i) != 0).count();
+            PathBuf::from(std::ffi::OsString::from_wide(std::slice::from_raw_parts(found, length)))
+        });
+        CoTaskMemFree(found.cast());
+        path
+    };
+    path.map(|p| p.join("Temp"))
+}
+
+#[cfg(not(windows))]
+fn account_temp() -> Option<PathBuf> {
+    None
+}
+
 /// Whether Windows started NewsRO.exe from inside the zip: it unpacks only that file into the
 /// account's Temp folder, which it empties later, with everything saved there.
 fn runs_from_archive(base: &Path) -> bool {
-    match (base.canonicalize(), std::env::temp_dir().canonicalize()) {
-        (Ok(base), Ok(temp)) => base.starts_with(temp),
-        _ => false,
-    }
+    let Ok(base) = base.canonicalize() else { return false };
+    [Some(std::env::temp_dir()), account_temp()].into_iter().flatten().filter_map(|t| t.canonicalize().ok()).any(|temp| base.starts_with(temp))
 }
 
 /// Checks what the portable app needs before any window exists, and says plainly what is missing.
@@ -223,6 +245,12 @@ mod tests {
         assert!(runs_from_archive(&inside));
         assert!(!runs_from_archive(Path::new(env!("CARGO_MANIFEST_DIR"))));
         std::fs::remove_dir_all(inside.parent().unwrap()).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_accounts_own_temp_is_known() {
+        assert!(account_temp().unwrap().is_dir());
     }
 
     /// New code must ask `Places` for a folder instead of picking one of the account's.

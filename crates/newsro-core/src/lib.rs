@@ -59,6 +59,8 @@ pub mod store;
 pub mod tempdir;
 pub mod text;
 pub mod timeline;
+#[cfg(any(windows, test))]
+mod tls;
 pub mod topics;
 pub mod trends;
 pub mod video;

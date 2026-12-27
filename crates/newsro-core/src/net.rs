@@ -81,6 +81,11 @@ impl Http {
             Some(proxy) => builder.proxy(proxy),
             None => builder,
         };
+        #[cfg(windows)]
+        let builder = match crate::tls::config() {
+            Some(config) => builder.tls_backend_preconfigured(config),
+            None => builder,
+        };
         let client = builder.build().expect("HTTP client");
         Http { client, timeout, gate: Arc::default() }
     }

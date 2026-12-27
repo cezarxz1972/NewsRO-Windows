@@ -59,7 +59,7 @@ pub async fn open_site_check(app: AppHandle, source: String) -> Result<(), Strin
                 read_headlines(&window, source);
             }
         });
-    // Portable build: this second window shares the main window's profile inside NewsRO-Date, so
+    // Portable build: this second window shares the main window's profile inside its own folder, so
     // nothing is written to %LOCALAPPDATA% and both windows run in one WebView2 process.
     let places = crate::place::places(&app).map_err(|e| e.to_string())?;
     if crate::place::PORTABLE {

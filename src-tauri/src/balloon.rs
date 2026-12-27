@@ -38,6 +38,7 @@ pub use shell::show;
 
 #[cfg(windows)]
 mod shell {
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::{channel, Sender};
     use std::sync::Mutex;
 
@@ -80,9 +81,12 @@ mod shell {
     /// Shows the notification and waits only until Windows took it, not until it disappears.
     pub fn show(title: &str, body: &str, clicked: impl FnOnce() + Send + 'static) -> Result<(), String> {
         static WORKER: Mutex<Option<Sender<Request>>> = Mutex::new(None);
+        static BUSY: AtomicBool = AtomicBool::new(false);
         let (accepted, answer) = channel();
         let (title, body) = super::fit(title, body);
         let request = Request { title, body, clicked: Box::new(clicked), accepted };
+        // Behind another notification it waits its turn, but the caller doesn't.
+        let waits;
         {
             let mut worker = WORKER.lock().unwrap_or_else(|e| e.into_inner());
             let queue = worker.get_or_insert_with(|| {
@@ -90,16 +94,24 @@ mod shell {
                 let (queue, requests) = channel::<Request>();
                 std::thread::spawn(move || {
                     while let Ok(request) = requests.recv() {
+                        BUSY.store(true, Ordering::SeqCst);
                         run(request);
+                        BUSY.store(false, Ordering::SeqCst);
                     }
                 });
                 queue
             });
-            queue.send(request).map_err(|e| e.to_string())?;
+            waits = BUSY.load(Ordering::SeqCst);
+            if queue.send(request).is_err() {
+                *worker = None;
+                return Err("Windows nu a afișat notificarea.".into());
+            }
+        }
+        if waits {
+            return Ok(());
         }
         match answer.recv_timeout(std::time::Duration::from_secs(5)) {
             Ok(false) => Err("Windows nu a afișat notificarea.".into()),
-            // No answer yet: it waits behind another notification.
             _ => Ok(()),
         }
     }

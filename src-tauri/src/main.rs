@@ -11,6 +11,7 @@ mod alerts;
 #[cfg(feature = "portable")]
 mod balloon;
 mod commands;
+mod dialogs;
 mod editorial;
 mod place;
 mod extras;
@@ -142,7 +143,6 @@ fn main() {
             alerts::show_window(app);
         }))
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_dialog::init())
         .register_asynchronous_uri_scheme_protocol("thumb", protocols::thumb)
         .register_asynchronous_uri_scheme_protocol("media", protocols::media)
         .setup(|app| {

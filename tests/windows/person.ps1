@@ -41,6 +41,8 @@ $pictures = @(Get-ChildItem (Join-Path $data 'cache\thumbs') -Recurse -File).Cou
 if ($pictures -lt 1) { throw "No pictures were cached in the folder in $((2*$i)) s: the news did not load" }
 $size = [math]::Round((Get-ChildItem $folder -Recurse -File -Force | Measure-Object Length -Sum).Sum / 1MB)
 Say "Everything is in the folder: $pictures pictures, $size MB in total"
+Get-ChildItem $data -Recurse -Directory -Force | ForEach-Object { [pscustomobject]@{ MB = [math]::Round((Get-ChildItem $_.FullName -File -Force | Measure-Object Length -Sum).Sum / 1MB, 1); Folder = $_.FullName.Substring($data.Length + 1) } } |
+  Sort-Object MB -Descending | Select-Object -First 12 | ForEach-Object { Write-Host "  $($_.MB) MB  $($_.Folder)" }
 
 $new = & $list | Where-Object { $before -notcontains $_ }
 $ours = @($new | Where-Object { $_ -match 'newsro|EBWebView' })
