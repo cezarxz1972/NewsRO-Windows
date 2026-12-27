@@ -5,6 +5,7 @@
 //!   for a cooldown that doubles with every further refusal, then a single one is let through to
 //!   see whether the site answers normally again. The person can open the site and pass the check.
 //! - **Crawl delay:** pages of sites whose robots.txt asks for a pause are requested that far apart.
+//! - **Pages a second:** whatever asks for them, a site's pages never leave in one rush.
 //!
 //! Uses no timer: the clock is only read when a request is about to start.
 
@@ -40,6 +41,14 @@ fn paced_interval_ms(site: &str) -> i64 {
     if site == "stirileprotv.ro" { 2_000 } else { 1_000 }
 }
 
+/// Digi24's firewall drops every packet of a reader who asks for some 30 pages within two seconds,
+/// for more than ten minutes (measured from several networks, Dec 2026: 4 pages at a time without a
+/// pause were cut off at page 29; 80 pages in ten seconds and 160 in fifty were all answered).
+/// Bylines, results and the story on screen together could reach that, and Digi24 then read as
+/// "nu a răspuns" in every search. After [`RUSH_BURST`] pages at once, a site gets four a second.
+const RUSH_BURST: i64 = 8;
+const RUSH_INTERVAL_MS: i64 = 250;
+
 /// "foto.agerpres.ro" → "agerpres.ro": a site's subdomains share one block.
 fn site(url: &str) -> String {
     let host = url::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_lowercase)).unwrap_or_default();
@@ -66,8 +75,18 @@ struct State {
     next_slot: HashMap<String, i64>,
     /// Per site: when the allowance of a long reading is full again.
     full_at: HashMap<String, i64>,
+    /// The same for every page the app asks for, whatever the reason.
+    rush_full_at: HashMap<String, i64>,
     /// When the app last read a page of this site on its own.
     background_at: HashMap<String, i64>,
+}
+
+/// Takes one turn of an allowance of `burst` that fills up again by one every `interval`; returns
+/// how long to wait for it.
+fn take_turn(full_at: &mut HashMap<String, i64>, key: String, burst: i64, interval: i64, now: i64) -> Duration {
+    let full = now.max(full_at.get(&key).copied().unwrap_or(now)) + interval;
+    full_at.insert(key, full);
+    Duration::from_millis((full - now - burst * interval).max(0) as u64)
 }
 
 #[derive(Default)]
@@ -167,10 +186,12 @@ impl SiteGate {
     fn reserve_burst(&self, url: &str, burst: i64, now: i64) -> Duration {
         let key = site(url);
         let interval = paced_interval_ms(&key);
-        let mut state = self.state();
-        let full = now.max(state.full_at.get(&key).copied().unwrap_or(now)) + interval;
-        state.full_at.insert(key, full);
-        Duration::from_millis((full - now - burst * interval).max(0) as u64)
+        take_turn(&mut self.state().full_at, key, burst, interval, now)
+    }
+
+    /// Every page request takes a turn here right before it leaves; returns how long to wait.
+    pub fn reserve_page(&self, url: &str, now: i64) -> Duration {
+        take_turn(&mut self.state().rush_full_at, site(url), RUSH_BURST, RUSH_INTERVAL_MS, now)
     }
 }
 
@@ -250,5 +271,17 @@ mod tests {
         assert_eq!(gate.reserve_burst("https://www.stirileprotv.ro/stiri/a.html", 3, T).as_millis(), 6_000);
         // The allowance fills up again.
         assert!(gate.reserve_burst(page, 3, T + 60_000).is_zero());
+    }
+
+    #[test]
+    fn no_site_gets_its_pages_in_one_rush() {
+        let gate = SiteGate::default();
+        // 60 pages wanted at the same moment: when does each leave?
+        let sent: Vec<u128> = (0..60).map(|_| gate.reserve_page(OTHER, T).as_millis()).collect();
+        assert!(sent[..8].iter().all(|w| *w == 0) && sent[8] == 250);
+        let most = |window: u128| sent.iter().map(|from| sent.iter().filter(|w| (*from..from + window).contains(w)).count()).max().unwrap();
+        assert!(most(2_000) <= 16 && most(10_000) <= 48, "Digi24 closes at about 28 in two seconds");
+        assert!(gate.reserve_page(PAGE, T).is_zero(), "another site has its own");
+        assert!(gate.reserve_page(OTHER, T + 60_000).is_zero(), "and the allowance fills up again");
     }
 }

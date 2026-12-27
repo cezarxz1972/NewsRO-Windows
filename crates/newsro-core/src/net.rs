@@ -287,6 +287,10 @@ impl Http {
         if !self.breaker.admits(url, true, now_ms()) {
             return Err(NetError::Paused);
         }
+        let turn = self.gate.reserve_page(url, now_ms());
+        if !turn.is_zero() {
+            tokio::time::sleep(turn).await;
+        }
         let mut request = self.client.get(url);
         if let Some(timeout) = timeout {
             request = request.timeout(timeout);
