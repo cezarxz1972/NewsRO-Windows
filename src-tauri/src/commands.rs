@@ -18,7 +18,6 @@ use newsro_core::store::Shelf;
 use newsro_core::video::{is_hls, observator};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
-use tauri_plugin_dialog::DialogExt;
 
 use crate::power::{self, PowerStatus};
 use crate::protocols::proxy_url;
@@ -195,6 +194,7 @@ pub async fn get_briefing(state: State<'_, AppState>, day: Option<String>, perio
     let period = period.unwrap_or_else(|| BriefingPeriod::current(now));
     let briefing = state.engine.briefing(day, period, &self::sources(sources)).await;
     let markdown = briefing.markdown();
+    *state.briefing.lock().unwrap_or_else(|e| e.into_inner()) = Some(briefing.clone());
     Ok(BriefingView { markdown, briefing })
 }
 
@@ -217,14 +217,7 @@ pub fn citation(state: State<'_, AppState>, kind: String, article: Article) -> C
 /// Native "Save as" dialog; returns the chosen path or None when cancelled.
 #[tauri::command]
 pub async fn save_markdown(app: AppHandle, name: String, content: String) -> CmdResult<Option<String>> {
-    let file = citation::file_name(&name);
-    let picked = tauri::async_runtime::spawn_blocking(move || app.dialog().file().add_filter("Markdown", &["md"]).set_file_name(file).blocking_save_file())
-        .await
-        .map_err(|e| e.to_string())?;
-    let Some(picked) = picked else { return Ok(None) };
-    let path = picked.into_path().map_err(|e| e.to_string())?;
-    std::fs::write(&path, content).map_err(|e| e.to_string())?;
-    Ok(Some(path.display().to_string()))
+    crate::dialogs::save_text(&app, "Markdown", "md", &citation::file_name(&name), content).await
 }
 
 #[tauri::command]
@@ -388,6 +381,12 @@ pub fn get_setting(state: State<'_, AppState>, key: String) -> Option<String> {
 #[tauri::command]
 pub fn set_setting(state: State<'_, AppState>, key: String, value: String) -> CmdResult<()> {
     state.engine.store().set_setting(&key, &value).map_err(|e| e.to_string())
+}
+
+/// What went wrong with the database at startup, once; None on an ordinary start.
+#[tauri::command]
+pub fn startup_notice(state: State<'_, AppState>) -> Option<String> {
+    state.startup_notice.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
 #[tauri::command]

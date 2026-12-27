@@ -14,7 +14,7 @@ lto = true
 codegen-units = 1
 opt-level = "s"
 strip = true
-panic = "abort"
+# Panics unwind (the default): a fault while reading one page ends that task, never the whole app.
 
 [profile.dev.package."*"]
 opt-level = 1

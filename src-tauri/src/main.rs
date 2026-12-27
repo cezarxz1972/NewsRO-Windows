@@ -9,6 +9,7 @@
 
 mod alerts;
 mod commands;
+mod dialogs;
 mod editorial;
 mod extras;
 mod personal;
@@ -18,9 +19,11 @@ mod research;
 mod sitecheck;
 mod webview;
 
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
+use newsro_core::briefing::DailyBriefing;
 use newsro_core::service::{Engine, EngineConfig, THUMBNAIL_FOLDER};
 use newsro_core::maintenance::{CacheMaintenanceService, Trigger};
 use newsro_core::research::Command;
@@ -37,6 +40,12 @@ pub struct AppState {
     pub video_active: AtomicBool,
     /// When fresh articles were last compared with the alert rules (ms).
     pub last_alert_check: AtomicI64,
+    /// Wakes the background check when the alert settings change.
+    pub alerts_changed: Arc<tokio::sync::Notify>,
+    /// The Briefing on screen, for its export.
+    pub briefing: Mutex<Option<DailyBriefing>>,
+    /// Told once by the window: a damaged database was set aside.
+    pub startup_notice: Mutex<Option<String>>,
 }
 
 type Commands = Box<dyn Fn(tauri::ipc::Invoke) -> bool + Send + Sync>;
@@ -87,6 +96,7 @@ fn commands() -> Commands {
         commands::get_setting,
         commands::set_setting,
         commands::power_status,
+        commands::startup_notice,
         commands::app_info,
         commands::open_external,
         commands::set_active,
@@ -105,6 +115,7 @@ fn commands() -> Commands {
         personal::set_alert_settings,
         personal::test_alert,
         extras::export_review,
+        extras::export_briefing,
         extras::pressroom_stats,
         extras::source_health,
         extras::find_archived,
@@ -115,6 +126,36 @@ fn commands() -> Commands {
         extras::choose_backup,
         extras::import_backup,
     ])
+}
+
+/// The database, or a sentence the person can act on. A damaged file is set aside, never deleted,
+/// and what they made (saved stories, folders, sites, settings) is carried over.
+fn open_store(path: &Path) -> Result<(Store, Option<String>), String> {
+    let opened = Store::open_or_recover(path, newsro_core::dates::now_ms()).map_err(|e| {
+        format!(
+            "NewsRO nu poate deschide baza de date:\n{}\n\nMotiv: {e}\n\nVerifică dacă este loc liber pe disc și dacă alt program (antivirus, copie de siguranță) ține fișierul deschis, apoi pornește din nou NewsRO.",
+            path.display()
+        )
+    })?;
+    let notice = opened.damaged_copy.map(|copy| {
+        format!("Baza de date era deteriorată. NewsRO a pornit cu una nouă și a păstrat ce a putut citi din știrile salvate, dosare, site-uri și setări. Fișierul vechi este în {}.", copy.display())
+    });
+    Ok((opened.store, notice))
+}
+
+/// NewsRO cannot start: says why in a plain Windows message, then leaves. Without it the window
+/// would simply never appear.
+fn give_up(reason: &str) -> ! {
+    eprintln!("{reason}");
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK, MB_SETFOREGROUND};
+        let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+        let (body, title) = (wide(reason), wide("NewsRO nu a putut porni"));
+        // SAFETY: both strings are NUL-terminated UTF-16 buffers that outlive the call.
+        unsafe { MessageBoxW(std::ptr::null_mut(), body.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR | MB_SETFOREGROUND) };
+    }
+    std::process::exit(1)
 }
 
 fn main() {
@@ -131,8 +172,11 @@ fn main() {
         .setup(|app| {
             let data = app.path().app_data_dir()?;
             let cache = app.path().app_cache_dir()?;
-            std::fs::create_dir_all(&data)?;
-            let store = Arc::new(Store::open(&data.join("newsro.sqlite")).map_err(|e| e.to_string())?);
+            if let Err(e) = std::fs::create_dir_all(&data) {
+                give_up(&format!("NewsRO nu poate crea dosarul {}:\n{e}", data.display()));
+            }
+            let (store, startup_notice) = open_store(&data.join("newsro.sqlite")).unwrap_or_else(|reason| give_up(&reason));
+            let store = Arc::new(store);
             let engine = Arc::new(Engine::new(store.clone(), Some(&cache), EngineConfig::default()));
             engine.reload_sources();
             let alert_settings = store.alert_settings();
@@ -149,6 +193,9 @@ fn main() {
                 hydration_epoch: AtomicU64::new(0),
                 video_active: AtomicBool::new(false),
                 last_alert_check: AtomicI64::new(0),
+                alerts_changed: Arc::default(),
+                briefing: Mutex::default(),
+                startup_notice: Mutex::new(startup_notice),
             });
             // Launch + 5 s, low priority: never competes with the first feed load.
             let handle = app.handle().clone();
@@ -210,7 +257,7 @@ fn main() {
             commands(invoke)
         })
         .run(tauri::generate_context!())
-        .expect("NewsRO failed to start");
+        .unwrap_or_else(|e| give_up(&format!("NewsRO nu a putut porni:\n{e}\n\nDacă lipsește Microsoft Edge WebView2, instalează-l de pe site-ul Microsoft și pornește din nou.")));
 }
 
 /// Minimized ⇄ restored: suspend or resume background work and the WebView2 renderer.

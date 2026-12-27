@@ -17,6 +17,11 @@ impl PowerStatus {
     pub fn allows_background(&self) -> bool {
         !self.battery_saver
     }
+
+    /// Reading that goes on for hours (the headline archive, the name index) waits for the charger.
+    pub fn allows_long_reading(&self) -> bool {
+        !self.battery_saver && !self.on_battery
+    }
 }
 
 #[cfg(windows)]
