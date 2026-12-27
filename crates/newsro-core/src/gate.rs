@@ -4,14 +4,21 @@
 //!   `cf-mitigated: challenge`), NewsRO does not try to get past it. All requests to that site stop
 //!   for a cooldown that doubles with every further refusal, then a single one is let through to
 //!   see whether the site answers normally again. The person can open the site and pass the check.
+//! - **Allowance:** stirileprotv.ro asks for its check after a few dozen pages in a few minutes,
+//!   however slowly they follow each other. Every page counts, but only unhurried readings
+//!   (archives, thumbnails and bylines read ahead) wait when it runs low; what the person opens
+//!   never does.
 //! - **Crawl delay:** pages of sites whose robots.txt asks for a pause are requested that far apart.
 //! - **Pages a second:** whatever asks for them, a site's pages never leave in one rush.
 //!
 //! Uses no timer: the clock is only read when a request is about to start.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use std::time::Duration;
+
+use crate::dates::to_local;
+use crate::net::NetError;
 
 const BASE_COOLDOWN_MS: i64 = 30 * 60_000;
 const MAX_COOLDOWN_MS: i64 = 6 * 3_600_000;
@@ -33,13 +40,26 @@ fn background_delay_ms(site: &str) -> i64 {
 
 /// After a first handful, which a search needs at once, pages of a long reading follow one per
 /// second. Asked for hundreds at once, sites answer with a check meant for a person (seen on
-/// stirileprotv.ro in Dec 2026 after some 60 pages in half a minute, and again after two deep
-/// searches in a row, so its pages are twice as far apart).
-const PACED_BURST: i64 = 12;
+/// stirileprotv.ro in Dec 2026 after some 60 pages in half a minute, and again after about 25 in a
+/// minute and a half, so its pages are five times as far apart).
+pub const PACED_BURST: i64 = 10;
 
 fn paced_interval_ms(site: &str) -> i64 {
-    if site == "stirileprotv.ro" { 2_000 } else { 1_000 }
+    if site == "stirileprotv.ro" { 5_000 } else { 1_000 }
 }
+
+/// Most pages asked of a site within a window of milliseconds (measured in Dec 2026: 53 pages, 6 s
+/// apart, were too many, and once about 25 within a minute and a half; five minutes later the site
+/// answered again).
+fn allowance(site: &str) -> Option<(usize, i64)> {
+    (site == "stirileprotv.ro").then_some((32, 300_000))
+}
+
+/// Pages of an allowance that readings which only complete a page leave to the archive the person
+/// waits for.
+pub const COURTESY: usize = 16;
+/// The same for what a card on screen lacks (byline, picture).
+pub const VISIBLE_COURTESY: usize = 8;
 
 /// Digi24's firewall drops every packet of a reader who asks for some 30 pages within two seconds,
 /// for more than ten minutes (measured from several networks, Dec 2026: 4 pages at a time without a
@@ -54,6 +74,16 @@ fn site(url: &str) -> String {
     let host = url::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_lowercase)).unwrap_or_default();
     let labels: Vec<&str> = host.split('.').filter(|l| !l.is_empty()).collect();
     labels[labels.len().saturating_sub(2)..].join(".")
+}
+
+/// The first full minute after a moment: "05:53".
+pub fn clock(at: i64) -> String {
+    to_local(at + 59_000).format("%H:%M").to_string()
+}
+
+/// Whether only a few pages of this site may be read in a few minutes.
+pub fn is_slow(url: &str) -> bool {
+    allowance(&site(url)).is_some()
 }
 
 /// Whether the site asks crawlers to go slowly, so optional background reads skip it.
@@ -79,6 +109,8 @@ struct State {
     rush_full_at: HashMap<String, i64>,
     /// When the app last read a page of this site on its own.
     background_at: HashMap<String, i64>,
+    /// When pages of the sites with an [`allowance`] were asked for.
+    asked: HashMap<String, VecDeque<i64>>,
 }
 
 /// Takes one turn of an allowance of `burst` that fills up again by one every `interval`; returns
@@ -123,7 +155,15 @@ impl SiteGate {
         self.state().blocks.contains_key(&site(url))
     }
 
-    pub fn record_browser_check(&self, url: &str, now: i64) {
+    /// Why this site is not asked now, and until when, in words for the person; None when it may be.
+    pub fn refusal(&self, url: &str, now: i64) -> Option<String> {
+        let block = self.state().blocks.get(&site(url)).copied()?;
+        let check = NetError::BrowserCheck;
+        Some(if block.until > now { format!("{check}; NewsRO revine după {}", clock(block.until)) } else { check.to_string() })
+    }
+
+    /// `is_rate_limit`: the check came as "429 Too Many Requests", which passes sooner.
+    pub fn record_browser_check(&self, url: &str, is_rate_limit: bool, now: i64) {
         let mut state = self.state();
         let key = site(url);
         let previous = state.blocks.get(&key).copied();
@@ -132,7 +172,8 @@ impl SiteGate {
             return;
         }
         let refusals = previous.map_or(0, |p| p.refusals) + 1;
-        let cooldown = (BASE_COOLDOWN_MS << (refusals - 1).min(10)).min(MAX_COOLDOWN_MS);
+        let base = if is_rate_limit { BASE_COOLDOWN_MS / 3 } else { BASE_COOLDOWN_MS };
+        let cooldown = (base << (refusals - 1).min(10)).min(MAX_COOLDOWN_MS);
         let block = Block { refusals, until: now + cooldown, last_forced: previous.and_then(|p| p.last_forced), trial_start: previous.and_then(|p| p.trial_start) };
         state.blocks.insert(key, block);
     }
@@ -140,6 +181,39 @@ impl SiteGate {
     /// The site answered a page normally.
     pub fn record_answer(&self, url: &str) {
         self.state().blocks.remove(&site(url));
+    }
+
+    /// A page of this site is being asked for, by whoever.
+    pub fn record_request(&self, url: &str, now: i64) {
+        let key = site(url);
+        let Some((_, window)) = allowance(&key) else { return };
+        let mut state = self.state();
+        let asked = state.asked.entry(key).or_default();
+        asked.retain(|at| (0..window).contains(&(now - at)));
+        asked.push_back(now);
+    }
+
+    /// How long an unhurried reading should wait before its next page of this site. `spare`: pages
+    /// left to more pressing readings.
+    pub fn pause(&self, url: &str, spare: usize, now: i64) -> Duration {
+        let key = site(url);
+        let Some((pages, window)) = allowance(&key) else { return Duration::ZERO };
+        let state = self.state();
+        let recent: Vec<i64> = state.asked.get(&key).into_iter().flatten().copied().filter(|at| (0..window).contains(&(now - at))).collect();
+        let pages = pages.saturating_sub(spare).max(1);
+        match recent.len().checked_sub(pages) {
+            Some(first) => Duration::from_millis((recent[first] + window - now).max(100) as u64),
+            None => Duration::ZERO,
+        }
+    }
+
+    /// How many pages of this site may be asked for within the next moments, `spare` left to others.
+    pub fn room(&self, url: &str, spare: usize, now: i64) -> usize {
+        let key = site(url);
+        let Some((pages, window)) = allowance(&key) else { return usize::MAX };
+        let state = self.state();
+        let recent = state.asked.get(&key).into_iter().flatten().filter(|at| (0..window).contains(&(now - **at))).count();
+        pages.saturating_sub(spare).saturating_sub(recent)
     }
 
     /// The PC joined another network. Sites judge the connection, so what one network was refused
@@ -176,14 +250,11 @@ impl SiteGate {
         Duration::from_millis((start - now) as u64)
     }
 
-    /// Takes the next free moment for a page of an archive being read through; returns how long to
-    /// wait for it. Articles the person opens do not go through here and never wait.
-    /// Listings and the pages of single results share one allowance: the site counts them together.
-    pub fn reserve_paced(&self, url: &str, now: i64) -> Duration {
-        self.reserve_burst(url, PACED_BURST, now)
-    }
-
-    fn reserve_burst(&self, url: &str, burst: i64, now: i64) -> Duration {
+    /// Takes the next free moment for a page of an archive being read through, `burst` of them at
+    /// once at most; returns how long to wait for it. Articles the person opens do not go through
+    /// here and never wait. Listings and the pages of single results share one allowance: the site
+    /// counts them together.
+    pub fn reserve_paced(&self, url: &str, burst: i64, now: i64) -> Duration {
         let key = site(url);
         let interval = paced_interval_ms(&key);
         take_turn(&mut self.state().full_at, key, burst, interval, now)
@@ -192,6 +263,15 @@ impl SiteGate {
     /// Every page request takes a turn here right before it leaves; returns how long to wait.
     pub fn reserve_page(&self, url: &str, now: i64) -> Duration {
         take_turn(&mut self.state().rush_full_at, site(url), RUSH_BURST, RUSH_INTERVAL_MS, now)
+    }
+
+    /// A page nobody waits for any more takes no one's turn.
+    pub fn release_paced(&self, url: &str) {
+        let key = site(url);
+        let interval = paced_interval_ms(&key);
+        if let Some(full) = self.state().full_at.get_mut(&key) {
+            *full -= interval;
+        }
     }
 }
 
@@ -207,21 +287,24 @@ mod tests {
     #[test]
     fn a_check_stops_the_whole_site_pictures_included_and_no_other() {
         let gate = SiteGate::default();
-        gate.record_browser_check(PAGE, T);
+        gate.record_browser_check(PAGE, false, T);
         assert!(!gate.admits(PAGE, false, T + 10_000));
         assert!(gate.is_blocked(PHOTO));
+        assert!(gate.refusal(PHOTO, T + 10_000).is_some_and(|r| r == format!("site-ul cere o verificare în browser; NewsRO revine după {}", clock(T + 1_800_000))));
+        assert_eq!(gate.refusal(PAGE, T + 1_900_000).as_deref(), Some("site-ul cere o verificare în browser"));
+        assert_eq!(gate.refusal(OTHER, T), None);
         assert!(gate.admits(OTHER, false, T + 10_000) && !gate.is_blocked(OTHER));
     }
 
     #[test]
     fn one_trial_after_the_pause_then_doubling_then_an_answer_ends_it() {
         let gate = SiteGate::default();
-        gate.record_browser_check(PAGE, T);
-        gate.record_browser_check(PAGE, T + 1_000); // sent with the first one: the same refusal
+        gate.record_browser_check(PAGE, false, T);
+        gate.record_browser_check(PAGE, false, T + 1_000); // sent with the first one: the same refusal
         assert!(gate.admits(PAGE, false, T + 1_801_000));
         assert!(gate.admits(PAGE, false, T + 1_802_000), "the feed and Latest are one trial");
         assert!(!gate.admits(PAGE, false, T + 1_810_000));
-        gate.record_browser_check(PAGE, T + 1_803_000);
+        gate.record_browser_check(PAGE, false, T + 1_803_000);
         assert!(!gate.admits(PAGE, false, T + 1_803_000 + 3_500_000));
         assert!(gate.admits(PAGE, false, T + 1_803_000 + 3_601_000));
         gate.record_answer(PAGE);
@@ -231,7 +314,7 @@ mod tests {
     #[test]
     fn a_refresh_may_try_once_a_minute_and_another_network_starts_fresh() {
         let gate = SiteGate::default();
-        gate.record_browser_check(PAGE, T);
+        gate.record_browser_check(PAGE, false, T);
         assert!(gate.admits(PAGE, true, T + 5_000) && gate.admits(PAGE, true, T + 6_000));
         assert!(!gate.admits(PAGE, true, T + 20_000));
         assert!(gate.admits(PAGE, true, T + 70_000));
@@ -261,16 +344,47 @@ mod tests {
     }
 
     #[test]
-    fn a_long_reading_is_spaced_out_after_the_first_pages_protvs_twice_as_far() {
+    fn a_long_reading_is_spaced_out_after_the_first_pages_protvs_five_times_as_far() {
         let gate = SiteGate::default();
         let page = "https://stirileprotv.ro/autor/sabrina-saghin/";
-        let waits = |url: &str| -> Vec<u128> { (0..5).map(|_| gate.reserve_burst(url, 3, T).as_millis()).collect() };
-        assert_eq!(waits(page), [0, 0, 0, 2_000, 4_000]);
+        let waits = |url: &str| -> Vec<u128> { (0..5).map(|_| gate.reserve_paced(url, 3, T).as_millis()).collect() };
+        assert_eq!(waits(page), [0, 0, 0, 5_000, 10_000]);
         assert_eq!(waits(OTHER), [0, 0, 0, 1_000, 2_000]);
         // A result's own page waits behind the listings, and the subdomains count too.
-        assert_eq!(gate.reserve_burst("https://www.stirileprotv.ro/stiri/a.html", 3, T).as_millis(), 6_000);
+        assert_eq!(gate.reserve_paced("https://www.stirileprotv.ro/stiri/a.html", 3, T).as_millis(), 15_000);
         // The allowance fills up again.
-        assert!(gate.reserve_burst(page, 3, T + 60_000).is_zero());
+        assert!(gate.reserve_paced(page, 3, T + 60_000).is_zero());
+    }
+
+    #[test]
+    fn protv_gives_thirty_two_pages_in_five_minutes_to_everyone_together() {
+        let gate = SiteGate::default();
+        let page = "https://stirileprotv.ro/ultimele-stiri/?page=9000";
+        for i in 0..31 {
+            assert!(gate.pause(page, 0, T + i * 1_000).is_zero(), "{i}");
+            gate.record_request(if i % 2 == 0 { page } else { "https://www.stirileprotv.ro/stiri/a.html" }, T + i * 1_000);
+        }
+        // What only completes a page stopped earlier, so that one place is still free here.
+        assert!(!gate.pause(page, COURTESY, T + 40_000).is_zero() && gate.pause(page, 0, T + 40_000).is_zero());
+        gate.record_request(page, T + 40_000);
+        assert_eq!(gate.pause(page, 0, T + 40_000).as_millis(), 260_000, "until the first page is five minutes old");
+        assert!(gate.pause(page, 0, T + 300_000).is_zero());
+        gate.record_request(OTHER, T);
+        assert!(gate.pause(OTHER, 0, T).is_zero() && is_slow(page) && !is_slow(OTHER));
+        // Given back when nobody waits for the page any more.
+        let gate = SiteGate::default();
+        (0..PACED_BURST).for_each(|_| assert!(gate.reserve_paced(page, PACED_BURST, T).is_zero()));
+        assert_eq!(gate.reserve_paced(page, PACED_BURST, T).as_millis(), 5_000);
+        gate.release_paced(page);
+        assert_eq!(gate.reserve_paced(page, PACED_BURST, T).as_millis(), 5_000);
+    }
+
+    #[test]
+    fn a_check_for_too_many_pages_passes_sooner() {
+        let gate = SiteGate::default();
+        gate.record_browser_check(PAGE, true, T);
+        assert!(!gate.admits(PAGE, false, T + 599_000));
+        assert!(gate.admits(PAGE, false, T + 601_000));
     }
 
     #[test]

@@ -220,6 +220,7 @@ mod tests {
             has_video: None,
             video_duration: None,
             tagged_person: None,
+            archived_copy_url: None,
         }
     }
 

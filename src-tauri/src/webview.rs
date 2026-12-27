@@ -119,9 +119,18 @@ fn restart_once(app: &tauri::AppHandle) {
     app.request_restart();
 }
 
-/// Minimized: hide the WebView2 controller, lower its memory target and `TrySuspend` the
-/// renderer (timers, scripts and animations stop; memory is trimmed). Restored: undo it.
-pub fn set_suspended(window: &WebviewWindow, suspended: bool) {
+/// What the page is allowed to do.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Page {
+    OnScreen,
+    /// Nothing is drawn and memory is trimmed, but scripts run: an archive the person asked for is
+    /// still being read, and the page takes what it finds.
+    Hidden,
+    /// `TrySuspend`: timers, scripts and animations stop too.
+    Asleep,
+}
+
+pub fn set_page(window: &WebviewWindow, page: Page) {
     #[cfg(windows)]
     {
         let _ = window.with_webview(move |webview| unsafe {
@@ -130,28 +139,32 @@ pub fn set_suspended(window: &WebviewWindow, suspended: bool) {
             use windows_core::Interface;
             let controller = webview.controller();
             let Ok(core) = controller.CoreWebView2() else { return };
-            if suspended {
-                let _ = controller.SetIsVisible(false);
-                if let Ok(c19) = core.cast::<ICoreWebView2_19>() {
-                    let _ = c19.SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
-                }
-                if let Ok(c3) = core.cast::<ICoreWebView2_3>() {
-                    let handler = TrySuspendCompletedHandler::create(Box::new(|_, _| Ok(())));
-                    let _ = c3.TrySuspend(&handler);
-                }
-            } else {
+            if page != Page::Asleep {
                 if let Ok(c3) = core.cast::<ICoreWebView2_3>() {
                     let _ = c3.Resume();
                 }
+            }
+            if page == Page::OnScreen {
                 if let Ok(c19) = core.cast::<ICoreWebView2_19>() {
                     let _ = c19.SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL);
                 }
                 let _ = controller.SetIsVisible(true);
+                return;
+            }
+            let _ = controller.SetIsVisible(false);
+            if let Ok(c19) = core.cast::<ICoreWebView2_19>() {
+                let _ = c19.SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
+            }
+            if page == Page::Asleep {
+                if let Ok(c3) = core.cast::<ICoreWebView2_3>() {
+                    let handler = TrySuspendCompletedHandler::create(Box::new(|_, _| Ok(())));
+                    let _ = c3.TrySuspend(&handler);
+                }
             }
         });
     }
     #[cfg(not(windows))]
-    let _ = (window, suspended);
+    let _ = (window, page);
 }
 
 #[cfg(test)]

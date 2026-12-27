@@ -25,6 +25,8 @@ pub struct Found {
     pub probes: u32,
     /// false when the whole archive is newer than the period: there is nothing to read.
     pub reaches_period: bool,
+    /// false when not even the first page is there.
+    pub exists: bool,
 }
 
 /// `end` is the first instant after the period; the page wanted is the first one that holds a story
@@ -49,10 +51,10 @@ where
     while probes < MAX_PROBES {
         probes += 1;
         let is_older = match probe(next).await {
-            Probe::Failed => return Found { page: low, probes, reaches_period: true },
+            Probe::Failed => return Found { page: low, probes, reaches_period: true, exists: true },
             Probe::BeyondEnd => {
                 if next <= 1 {
-                    return Found { page: 1, probes, reaches_period: false };
+                    return Found { page: 1, probes, reaches_period: false, exists: false };
                 }
                 high = Some(next - 1);
                 (high_seen, high_guessed) = (false, true);
@@ -82,11 +84,11 @@ where
         was_older = Some(is_older);
         if let Some(high) = high {
             if low > high {
-                return Found { page: high, probes, reaches_period: high_seen };
+                return Found { page: high, probes, reaches_period: high_seen, exists: true };
             }
             // Walking through two pages costs no more than another probe or two.
             if high_seen && high - low <= 2 {
-                return Found { page: low, probes, reaches_period: true };
+                return Found { page: low, probes, reaches_period: true, exists: true };
             }
         }
         next = match (estimate, newer, older, high) {
@@ -105,5 +107,5 @@ where
             _ => low.max(newer.map_or(1, |n| n.0).saturating_mul(4)),
         };
     }
-    Found { page: low, probes, reaches_period: true }
+    Found { page: low, probes, reaches_period: true, exists: true }
 }

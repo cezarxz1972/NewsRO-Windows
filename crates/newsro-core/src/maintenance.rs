@@ -16,6 +16,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::service::{SITEMAP_FOLDER, THUMBNAIL_FOLDER};
+use crate::side_index::INDEX_FOLDER;
 use crate::store::{IndexStats, Store};
 
 pub const KEY_INTERVAL: &str = "cleanupInterval";
@@ -358,7 +359,7 @@ impl CacheMaintenanceService {
         // Last write of the pass, so the WAL is folded back and truncated to zero.
         self.store.compact();
         if let Some(root) = &self.cache_root {
-            report.stale_files_removed = remove_stale(root, &[THUMBNAIL_FOLDER, SITEMAP_FOLDER], Duration::from_secs(24 * 3600).as_millis() as i64, now);
+            report.stale_files_removed = remove_stale(root, &[THUMBNAIL_FOLDER, SITEMAP_FOLDER, INDEX_FOLDER], Duration::from_secs(24 * 3600).as_millis() as i64, now);
         }
         report.bytes_after = self.usage().total_bytes;
         report
@@ -420,7 +421,7 @@ mod tests {
             precision: None,
             previous_title: None,
             previous_summary: None,
-            content_updated_at: None, outlet_updated_at: None, has_video: None, video_duration: None, tagged_person: None,
+            content_updated_at: None, outlet_updated_at: None, has_video: None, video_duration: None, tagged_person: None, archived_copy_url: None,
         }
     }
 

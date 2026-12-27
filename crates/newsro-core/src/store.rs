@@ -7,7 +7,7 @@
 //! 1–2 letter fragments, so no query ever scans the articles. Diacritics (including the legacy cedillas ş/ţ) are folded into `title_norm`,
 //! `summary_norm`, `author_norm`, `body_norm`, `source` and `url_slug` columns.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -17,8 +17,10 @@ use serde::Serialize;
 use crate::dates::{now_ms, CalendarDay};
 use crate::period::Period;
 use crate::model::{Article, Block, Category, ExtractedArticle, ExtractionMethod, Precision, Source};
+use crate::protv;
 use crate::revisions::{is_meaningful_summary_change, is_meaningful_title_change};
 use crate::search::MatchMode;
+use crate::subsites;
 use crate::sync::Kind;
 use crate::sync_store::{note_change, note_deletion, write_shared_setting, Observer, CREATE_STATE, HISTORY_CLEARED_KEY};
 use crate::text::{fold, slug, title_from_slug};
@@ -45,11 +47,13 @@ pub const MAX_ARTICLES: i64 = 60_000;
 /// Unsaved article bodies: rolling cache of 7 days / 150 articles. Saved ones are permanent.
 pub const BODY_TTL_MS: i64 = 7 * 24 * 3600 * 1000;
 pub const BODY_MAX_UNSAVED: i64 = 150;
-const SCHEMA_VERSION: i64 = 8;
+const SCHEMA_VERSION: i64 = 9;
 /// Everything read, with its time: articles of the archive and marks that came before their article.
 pub(crate) const READS: &str = "SELECT id, MAX(read_at) FROM (SELECT id, read_at FROM articles WHERE read_at IS NOT NULL UNION ALL SELECT id, read_at FROM read_marks) GROUP BY id";
 /// "Found again" is noted at most this often, so an unchanged refresh writes next to nothing.
 const SEEN_AGAIN_MS: i64 = 6 * 3_600_000;
+/// A complete past day is asked for again after this long.
+const ARCHIVE_DAY_LIFETIME_MS: i64 = 60 * 24 * 3_600_000;
 /// Per-article body text cap (characters) so one huge page never bloats the database.
 const BODY_MAX_CHARS: usize = 60_000;
 
@@ -103,6 +107,12 @@ pub struct Filter<'a> {
     pub sources: &'a [Source],
     pub period: Period,
     pub video_only: bool,
+    /// Parts of the Știrile ProTV site; empty means all of it. Other outlets are not affected.
+    pub subsites: BTreeSet<String>,
+    /// Without words, everything the other limits leave is wanted, not nothing.
+    pub is_browsing: bool,
+    /// The first matches are the oldest ones, not the newest.
+    pub oldest_first: bool,
 }
 
 /// Live numbers for Settings › Stocare & Curățare automată.
@@ -164,7 +174,7 @@ impl ParsedQuery {
 }
 
 pub(crate) const ARTICLE_COLUMNS: &str = "a.id, a.source, a.title, a.summary, a.url, a.image_url, a.published_at, a.category, a.is_noise, a.author, a.video, \
-     a.precision, a.previous_title, a.previous_summary, a.content_updated_at, a.outlet_updated_at, a.has_video, a.video_duration";
+     a.precision, a.previous_title, a.previous_summary, a.content_updated_at, a.outlet_updated_at, a.has_video, a.video_duration, a.archived_copy_url";
 
 pub(crate) fn precision_to_i(p: Option<Precision>) -> Option<i64> {
     p.map(|p| p as i64)
@@ -423,6 +433,10 @@ impl Store {
             tx.execute_batch(CREATE_STATE)?;
             add_column(&tx, "library", "content_at", "INTEGER")?;
         }
+        if from < 9 {
+            Self::add_archive_columns(&tx)?;
+            Self::set_aside_mistaken(&tx)?;
+        }
         tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
         tx.commit()?;
         Ok(())
@@ -497,7 +511,15 @@ impl Store {
                 a.previous_title = old.previous_title.clone().or(a.previous_title.take());
                 a.previous_summary = old.previous_summary.clone().or(a.previous_summary.take());
                 a.content_updated_at = old.content_updated_at.or(a.content_updated_at);
-                let placeholder = old.title == title_from_slug(&a.url);
+                let placeholder = old.is_bare();
+                // Once found on the outlet's own lists it is not gone; but a month's file, which
+                // gives no headline, still names what the site dropped.
+                if a.is_bare() {
+                    a.archived_copy_url.clone_from(&old.archived_copy_url);
+                } else if !placeholder && old.archived_copy_url.is_none() {
+                    a.archived_copy_url = None;
+                }
+                a.take_headline(old);
                 if !placeholder && is_meaningful_title_change(&old.title, &a.title) {
                     a.previous_title = Some(old.title.clone());
                     a.content_updated_at = Some(now);
@@ -535,15 +557,17 @@ impl Store {
             }
             tx.prepare_cached(
                 "INSERT INTO articles (id, source, title, summary, url, image_url, published_at, category, is_noise, author, video, precision,
-                    previous_title, previous_summary, content_updated_at, outlet_updated_at, has_video, video_duration, seen_at)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)
+                    previous_title, previous_summary, content_updated_at, outlet_updated_at, has_video, video_duration, seen_at,
+                    subsite_id, archived_copy_url)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)
                  ON CONFLICT(id) DO UPDATE SET title=excluded.title, summary=excluded.summary,
                     image_url=excluded.image_url, author=excluded.author,
                     published_at=excluded.published_at, precision=excluded.precision,
                     category=excluded.category, is_noise=excluded.is_noise,
                     previous_title=excluded.previous_title, previous_summary=excluded.previous_summary,
                     content_updated_at=excluded.content_updated_at, outlet_updated_at=excluded.outlet_updated_at,
-                    has_video=excluded.has_video, video_duration=excluded.video_duration, seen_at=excluded.seen_at",
+                    has_video=excluded.has_video, video_duration=excluded.video_duration, seen_at=excluded.seen_at,
+                    archived_copy_url=excluded.archived_copy_url",
             )?
             .execute(params![
                 a.id,
@@ -564,7 +588,9 @@ impl Store {
                 a.outlet_updated_at,
                 a.has_video,
                 a.video_duration,
-                now
+                now,
+                subsites::of_article(a).map(|p| p.id),
+                a.archived_copy_url
             ])?;
             let searchable_changed = existing.as_ref().is_none_or(|(old, ..)| old.title != a.title || old.summary != a.summary || old.author != a.author);
             if searchable_changed {
@@ -624,6 +650,7 @@ impl Store {
             has_video: row.get(16)?,
             video_duration: row.get(17)?,
             tagged_person: None,
+            archived_copy_url: row.get(18)?,
         })
     }
 
@@ -682,9 +709,10 @@ impl Store {
 
     /// [`Store::search`] kept to a period (a story of unknown date is in none) and to videos.
     pub fn search_filtered(&self, query: &str, filter: &Filter, limit: usize, offset: usize) -> Result<Vec<Article>> {
-        let Filter { mode, sources, period, video_only } = filter.clone();
+        let Filter { mode, sources, period, video_only, subsites, is_browsing, oldest_first } = filter.clone();
+        let order = if oldest_first { "a.published_at, a.id" } else { "a.published_at DESC, a.id DESC" };
         let parsed = ParsedQuery::parse(query);
-        if parsed.is_empty() {
+        if parsed.is_empty() && !is_browsing {
             return Ok(Vec::new());
         }
         let conn = self.conn();
@@ -706,6 +734,18 @@ impl Store {
         if video_only {
             source_sql += " AND COALESCE(a.has_video, a.video) = 1";
         }
+        // Parts of the Știrile ProTV site say nothing about the other outlets.
+        let parts = subsites::including(&subsites);
+        if !parts.is_empty() {
+            let list = parts.iter().map(|id| format!("'{id}'")).collect::<Vec<_>>().join(",");
+            source_sql += &format!(" AND (a.source <> 'protv' OR a.subsite_id IN ({list}))");
+        }
+        if parsed.is_empty() {
+            let sql = format!("SELECT {ARTICLE_COLUMNS} FROM articles a WHERE a.is_noise = 0{source_sql} ORDER BY {order} LIMIT ?1 OFFSET ?2");
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params![limit as i64, offset as i64], Self::row_to_article)?;
+            return Ok(rows.flatten().collect());
+        }
         let mut found: Vec<Article> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
 
@@ -718,7 +758,7 @@ impl Store {
         }
         let sql = format!(
             "SELECT {ARTICLE_COLUMNS} FROM articles_fts f JOIN articles a ON a.rowid = f.rowid
-             WHERE articles_fts MATCH ?1 AND a.is_noise = 0{source_sql} ORDER BY a.published_at DESC LIMIT ?2"
+             WHERE articles_fts MATCH ?1 AND a.is_noise = 0{source_sql} ORDER BY {order} LIMIT ?2"
         );
         if let Ok(mut stmt) = conn.prepare(&sql) {
             if let Ok(rows) = stmt.query_map(params![expr, want as i64], Self::row_to_article) {
@@ -744,7 +784,10 @@ impl Store {
                 }
             }
         }
-        found.sort_by(|a, b| b.published_at.cmp(&a.published_at).then_with(|| b.id.cmp(&a.id)));
+        found.sort_by(|a, b| {
+            let newest = b.published_at.cmp(&a.published_at).then_with(|| b.id.cmp(&a.id));
+            if oldest_first { newest.reverse() } else { newest }
+        });
         Ok(found.into_iter().skip(offset).take(limit).collect())
     }
 
@@ -757,6 +800,123 @@ impl Store {
         ))?;
         let rows = stmt.query_map(params![start, end], Self::row_to_article)?;
         Ok(rows.flatten().filter(|a| sources.is_empty() || sources.contains(&a.source)).collect())
+    }
+
+    // ---------- Archive days ----------
+
+    /// The part of stirileprotv.ro a story belongs to, the copy a lost story was read from, and the
+    /// past days already read whole. Nothing is removed.
+    fn add_archive_columns(tx: &Connection) -> Result<()> {
+        add_column(tx, "articles", "subsite_id", "TEXT")?;
+        add_column(tx, "articles", "archived_copy_url", "TEXT")?;
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS articles_subsite ON articles(subsite_id, published_at) WHERE subsite_id IS NOT NULL;
+             CREATE TABLE IF NOT EXISTS archive_days (day TEXT NOT NULL, outlet TEXT NOT NULL, stories INTEGER NOT NULL, read INTEGER NOT NULL,
+                PRIMARY KEY (day, outlet)) WITHOUT ROWID;",
+        )?;
+        let rows: Vec<(i64, String, i64, Option<i64>)> = tx
+            .prepare("SELECT rowid, url, published_at, precision FROM articles WHERE source = 'protv'")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .flatten()
+            .collect();
+        let first_exact = protv::first_exact_day().start();
+        for (rowid, url, published, precision) in rows {
+            if let Some(part) = subsites::of_url(&url) {
+                tx.prepare_cached("UPDATE articles SET subsite_id = ?2 WHERE rowid = ?1")?.execute(params![rowid, part.id])?;
+            }
+            // Days of 2008–2010 were kept as if every story had appeared at midnight.
+            let known = precision_from_i(precision).unwrap_or(Precision::Second);
+            if published < first_exact && known > Precision::Unknown {
+                let (at, precision) = protv::settled((published, known), &url).unwrap_or((published, Precision::Unknown));
+                tx.prepare_cached("UPDATE articles SET published_at = ?2, precision = ?3 WHERE rowid = ?1")?.execute(params![rowid, at, precision as i64])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// What older versions had taken for a name, a date or a picture. Only that is removed, here and
+    /// in the saved copies; the story's own page gives the real one.
+    fn set_aside_mistaken(tx: &Connection) -> Result<()> {
+        // "Data publicării: 26.05.2014 23:48" stands where Digi24's pages until 2020 have no reporter.
+        const LABEL: &str = "LIKE 'Data publi%' OR author LIKE 'Data actuali%'";
+        let signed: Vec<i64> = tx.prepare(&format!("SELECT rowid FROM articles WHERE author {LABEL}"))?.query_map([], |r| r.get(0))?.flatten().collect();
+        for rowid in signed {
+            tx.execute("UPDATE articles SET author = NULL WHERE rowid = ?1", params![rowid])?;
+            Self::reindex(tx, rowid)?;
+        }
+        tx.execute_batch(&format!(
+            "DELETE FROM enriched_authors WHERE author {LABEL};
+             UPDATE library SET json = json_set(json, '$.author', NULL)
+                WHERE json_extract(json, '$.author') LIKE 'Data publi%' OR json_extract(json, '$.author') LIKE 'Data actuali%';"
+        ))?;
+        // Kanal D's files gave the day of the last edit, for half of the stories another day.
+        tx.execute_batch(
+            "UPDATE articles SET precision = 0 WHERE source = 'kanald' AND precision = 1;
+             UPDATE library SET json = json_set(json, '$.precision', 'unknown')
+                WHERE json_extract(json, '$.source') = 'kanald' AND json_extract(json, '$.precision') = 'day';",
+        )?;
+        // The card HotNews shares for a story without a picture.
+        tx.execute_batch(
+            "UPDATE articles SET image_url = NULL WHERE source = 'hotnews' AND image_url LIKE '%/1200x630.%';
+             UPDATE library SET json = json_set(json, '$.imageUrl', NULL)
+                WHERE json_extract(json, '$.source') = 'hotnews' AND json_extract(json, '$.imageUrl') LIKE '%/1200x630.%';",
+        )?;
+        Ok(())
+    }
+
+    /// Stories of one outlet on one Bucharest day, newest first.
+    pub fn articles_on(&self, day: CalendarDay, source: Source) -> Result<Vec<Article>> {
+        self.between(day.start(), day.next_start(), &[source])
+    }
+
+    /// The stories of a past day already read whole; None when it has to be asked for. A day is
+    /// served from here only while the index still holds as many stories as the outlet gave, so a
+    /// cleanup never makes a day look emptier than it was.
+    pub fn archived_day(&self, day: CalendarDay, source: Source, now: i64) -> Result<Option<Vec<Article>>> {
+        let known: Option<(i64, i64)> = self
+            .conn()
+            .query_row("SELECT stories, read FROM archive_days WHERE day = ?1 AND outlet = ?2", params![day.iso(), source.id()], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        let Some((stories, _)) = known.filter(|(_, read)| (0..ARCHIVE_DAY_LIFETIME_MS).contains(&(now - read))) else { return Ok(None) };
+        let articles = self.articles_on(day, source)?;
+        Ok((!articles.is_empty() && articles.len() as i64 >= stories).then_some(articles))
+    }
+
+    /// Remembers that an outlet gave everything it has for a day, once its stories are indexed.
+    pub fn record_archive_day(&self, day: CalendarDay, source: Source, now: i64) -> Result<()> {
+        let count = self.articles_on(day, source)?.len();
+        if count > 0 {
+            self.conn().execute("INSERT OR REPLACE INTO archive_days (day, outlet, stories, read) VALUES (?1, ?2, ?3, ?4)", params![day.iso(), source.id(), count as i64, now])?;
+        }
+        Ok(())
+    }
+
+    /// The day an indexed story was given turned out not to be known: it stays findable by its
+    /// words, and leaves the day. An exact time is never touched.
+    pub fn forget_day(&self, id: &str) -> Result<()> {
+        self.conn().execute("UPDATE articles SET precision = 0 WHERE id = ?1 AND precision = 1", params![id])?;
+        Ok(())
+    }
+
+    /// Which of these stories are indexed with a date of their own.
+    pub fn dated_ids(&self, ids: &[String]) -> Result<HashSet<String>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare_cached("SELECT 1 FROM articles WHERE id = ?1 AND COALESCE(precision, 3) > 0")?;
+        let mut known = HashSet::new();
+        for id in ids {
+            if stmt.exists(params![id])? {
+                known.insert(id.clone());
+            }
+        }
+        Ok(known)
+    }
+
+    /// How many indexed stories each part of the Știrile ProTV site has.
+    pub fn subsite_counts(&self) -> Result<HashMap<String, i64>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare_cached("SELECT subsite_id, COUNT(*) FROM articles WHERE subsite_id IS NOT NULL GROUP BY subsite_id")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.flatten().collect())
     }
 
     pub fn article_count(&self) -> Result<i64> {
@@ -864,8 +1024,11 @@ impl Store {
         Ok(())
     }
 
-    /// Ids of `articles` whose page is worth reading: no author checked yet, or no exact date. A
-    /// page is read once for its byline and, when its date is still open, at most once an hour.
+    /// Ids of `articles` whose page is worth reading: no author checked yet, no exact date or no
+    /// picture. A
+    /// page is read once for its byline and, when its date is still open, at most once an hour. The
+    /// pages of old Știrile ProTV stories are not opened for what they do not say: a reporter before
+    /// November 2020, an hour before 2011.
     pub fn needs_hydration(&self, articles: &[Article]) -> Vec<String> {
         const RETRY_MS: i64 = 3_600_000;
         let conn = self.conn();
@@ -874,13 +1037,14 @@ impl Store {
             Err(_) => return Vec::new(),
         };
         let now = now_ms();
+        let lacks_time = |a: &Article, p: Precision| p == Precision::Unknown || (p == Precision::Day && protv::may_tell_the_time(a));
         articles
             .iter()
             .filter(|a| {
                 let checked = stmt.query_row(params![a.id], |r| r.get::<_, i64>(0)).optional().ok().flatten();
                 match (checked, a.precision.unwrap_or(Precision::Second)) {
-                    (None, p) => a.author.is_none() || p <= Precision::Day,
-                    (Some(at), p) if p <= Precision::Day => now - at >= RETRY_MS,
+                    (None, p) => (a.author.is_none() && !protv::is_unsigned(a)) || lacks_time(a, p) || a.is_bare() || a.image_url.is_none(),
+                    (Some(at), p) if lacks_time(a, p) => now - at >= RETRY_MS,
                     _ => false,
                 }
             })
@@ -889,14 +1053,16 @@ impl Store {
     }
 
     /// Articles in the archive still waiting for a byline check (background sweep), newest first.
+    /// Old Știrile ProTV pages that name nobody are left out.
     pub fn unchecked_articles(&self, limit: usize, skip: &[Source]) -> Result<Vec<Article>> {
         let skipped = skip.iter().map(|s| format!("'{}'", s.id())).collect::<Vec<_>>().join(",");
         let conn = self.conn();
         let mut stmt = conn.prepare(&format!(
             "SELECT {ARTICLE_COLUMNS} FROM articles a WHERE a.author IS NULL AND a.author_checked_at IS NULL AND a.is_noise = 0
-             AND a.source NOT IN ({skipped}) AND a.id NOT IN (SELECT id FROM enriched_authors) ORDER BY a.published_at DESC LIMIT ?1"
+             AND a.source NOT IN ({skipped}) AND NOT (a.source = 'protv' AND a.published_at < ?2 AND COALESCE(a.precision, 3) > 0)
+             AND a.id NOT IN (SELECT id FROM enriched_authors) ORDER BY a.published_at DESC LIMIT ?1"
         ))?;
-        let rows = stmt.query_map(params![limit as i64], Self::row_to_article)?;
+        let rows = stmt.query_map(params![limit as i64, protv::first_signed_day().start()], Self::row_to_article)?;
         Ok(rows.flatten().collect())
     }
 
@@ -1188,11 +1354,11 @@ impl Store {
             return Ok(Some(content));
         }
         let row = conn
-            .query_row("SELECT title, author, image_url, body_text FROM articles WHERE id = ?1 AND body_text IS NOT NULL", params![id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, String>(3)?))
+            .query_row("SELECT title, author, image_url, body_text, archived_copy_url FROM articles WHERE id = ?1 AND body_text IS NOT NULL", params![id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, String>(3)?, r.get::<_, Option<String>>(4)?))
             })
             .optional()?;
-        Ok(row.map(|(title, author, lead_image, body)| ExtractedArticle {
+        Ok(row.map(|(title, author, lead_image, body, archived_copy_url)| ExtractedArticle {
             title,
             author,
             published_at: None,
@@ -1201,6 +1367,8 @@ impl Store {
             gallery: Vec::new(),
             video: None,
             method: ExtractionMethod::SourceRules,
+            published_precision: None,
+            archived_copy_url,
         }))
     }
 
@@ -1324,7 +1492,7 @@ mod tests {
             precision: None,
             previous_title: None,
             previous_summary: None,
-            content_updated_at: None, outlet_updated_at: None, has_video: None, video_duration: None, tagged_person: None,
+            content_updated_at: None, outlet_updated_at: None, has_video: None, video_duration: None, tagged_person: None, archived_copy_url: None,
         }
     }
 
@@ -1439,6 +1607,12 @@ mod tests {
         up(&store, &[article("b", &slug_title, 1)]);
         let mut real = vec![article("b", "Titlul real al articolului", 1)];
         assert_eq!(store.upsert_articles_at(&mut real, 400).unwrap(), 0);
+        // Listed again by a sitemap that only gives its address and day, it keeps what is known.
+        let mut bare = article("b", &slug_title, 1);
+        (bare.summary, bare.image_url, bare.precision) = (String::new(), None, Some(Precision::Day));
+        let known = store.get("b").unwrap().unwrap();
+        assert_eq!(store.upsert_articles_at(&mut [bare], 500).unwrap(), 0);
+        assert_eq!(store.get("b").unwrap().unwrap(), known);
     }
 
     #[test]

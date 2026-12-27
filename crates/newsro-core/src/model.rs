@@ -253,6 +253,9 @@ pub struct Article {
     /// there. Known only while a search is open, never stored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tagged_person: Option<String>,
+    /// The Wayback Machine's copy this story was read from, when the outlet no longer has its page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_copy_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub precision: Option<Precision>,
     /// Headline before the outlet edited it on the same URL ("ACTUALIZAT").
@@ -286,9 +289,7 @@ impl Article {
     /// stays, unless it was only made from the address.
     pub fn merge(&mut self, other: &Article) {
         self.settle_date(other.published_at, other.precision, other.outlet_updated_at);
-        if self.title == crate::text::title_from_slug(&self.url) {
-            self.title.clone_from(&other.title);
-        }
+        self.take_headline(other);
         if self.summary.is_empty() {
             self.summary.clone_from(&other.summary);
         }
@@ -302,9 +303,25 @@ impl Article {
         self.has_video = self.has_video.max(other.has_video);
         self.video_duration = self.video_duration.or(other.video_duration);
         self.tagged_person = self.tagged_person.take().or_else(|| other.tagged_person.clone());
+        // Found on the outlet's own lists: it is not gone.
+        self.archived_copy_url = self.archived_copy_url.take().filter(|_| other.archived_copy_url.is_some());
         self.previous_title = self.previous_title.take().or_else(|| other.previous_title.clone());
         self.previous_summary = self.previous_summary.take().or_else(|| other.previous_summary.clone());
         self.content_updated_at = self.content_updated_at.or(other.content_updated_at);
+    }
+
+    /// The headline is only the words of the address: a list or a sitemap gave no other.
+    pub fn is_bare(&self) -> bool {
+        self.title == crate::text::title_from_slug(&self.url)
+    }
+
+    /// A headline read somewhere takes the place of one made from the address, with what was
+    /// concluded from it.
+    pub fn take_headline(&mut self, other: &Article) {
+        if self.is_bare() && !other.is_bare() {
+            self.title.clone_from(&other.title);
+            (self.category, self.is_noise) = (other.category, other.is_noise);
+        }
     }
 
     /// The hour of publication is known, not only the day.
@@ -410,14 +427,62 @@ pub enum Block {
     Quote { text: String },
     ListItem { text: String },
     Image { url: String, caption: Option<String> },
+    /// A data table. `headers` is empty when the page marks none; every row has the same width.
+    Table { headers: Vec<String>, rows: Vec<Vec<String>> },
+    /// An official data or information box set apart from the running text.
+    Callout { title: Option<String>, lines: Vec<String> },
+    /// A social post or an outside clip, shown as a static card.
+    EmbedCard { platform: EmbedPlatform, title: String, excerpt: String, url: String },
+}
+
+/// Where an embedded post or clip lives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum EmbedPlatform {
+    Youtube,
+    Facebook,
+    X,
+    Instagram,
+    Tiktok,
+}
+
+impl EmbedPlatform {
+    pub fn title(self) -> &'static str {
+        match self {
+            EmbedPlatform::Youtube => "YouTube",
+            EmbedPlatform::Facebook => "Facebook",
+            EmbedPlatform::X => "X (Twitter)",
+            EmbedPlatform::Instagram => "Instagram",
+            EmbedPlatform::Tiktok => "TikTok",
+        }
+    }
 }
 
 impl Block {
     pub fn text(&self) -> Option<&str> {
         match self {
             Block::Paragraph { text } | Block::Heading { text } | Block::Quote { text } | Block::ListItem { text } => Some(text),
-            Block::Image { .. } => None,
+            _ => None,
         }
+    }
+
+    /// Every readable string of the block, in display order: the find bar, the copied text and the
+    /// word count all read these, so a table cell is found like any paragraph.
+    pub fn text_parts(&self) -> Vec<&str> {
+        match self {
+            Block::Paragraph { text } | Block::Heading { text } | Block::Quote { text } | Block::ListItem { text } => vec![text],
+            Block::Image { caption, .. } => caption.iter().map(String::as_str).collect(),
+            Block::Table { headers, rows } => headers.iter().chain(rows.iter().flatten()).map(String::as_str).collect(),
+            Block::Callout { title, lines } => title.iter().chain(lines).map(String::as_str).collect(),
+            Block::EmbedCard { title, excerpt, .. } => vec![title, excerpt],
+        }
+    }
+
+    pub fn word_count(&self) -> usize {
+        if matches!(self, Block::Image { .. }) {
+            return 0;
+        }
+        self.text_parts().iter().map(|t| t.split_whitespace().count()).sum()
     }
 }
 
@@ -436,16 +501,22 @@ pub struct ExtractedArticle {
     pub title: String,
     pub author: Option<String>,
     pub published_at: Option<i64>,
+    /// How exactly the page says when; None in copies kept by older versions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_precision: Option<Precision>,
     pub lead_image: Option<String>,
     pub blocks: Vec<Block>,
     pub gallery: Vec<String>,
     pub video: Option<ArticleVideo>,
     pub method: ExtractionMethod,
+    /// The saved copy the text was read from, when the site no longer has the page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_copy_url: Option<String>,
 }
 
 impl ExtractedArticle {
     pub fn word_count(&self) -> usize {
-        self.blocks.iter().filter_map(Block::text).map(|t| t.split_whitespace().count()).sum()
+        self.blocks.iter().map(Block::word_count).sum()
     }
 
     pub fn reading_minutes(&self) -> usize {
@@ -472,7 +543,7 @@ pub(crate) fn sample(title: &str, source: Source, published_at: i64) -> Article 
         previous_title: None,
         previous_summary: None,
         content_updated_at: None,
-        outlet_updated_at: None, has_video: None, video_duration: None, tagged_person: None,
+        outlet_updated_at: None, has_video: None, video_duration: None, tagged_person: None, archived_copy_url: None,
     }
 }
 

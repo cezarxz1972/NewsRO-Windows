@@ -5,7 +5,7 @@ use crate::author::normalize_author;
 use crate::briefing::clean_headline;
 use crate::dates::to_local;
 use crate::model::{Article, Block, ExtractedArticle};
-use crate::text::collapse_whitespace;
+use crate::text::{collapse_whitespace, counted};
 
 /// "13.12.2026 14:05" in Europe/Bucharest.
 pub fn numeric_stamp(ms: i64) -> String {
@@ -73,6 +73,12 @@ pub fn clean_text(a: &Article, author: Option<&str>, content: Option<&ExtractedA
             Block::Quote { text } => Some(format!("„{}”", collapse_whitespace(text))),
             Block::ListItem { text } => Some(format!("• {}", collapse_whitespace(text))),
             Block::Image { .. } => None,
+            Block::Table { headers, rows } => Some(std::iter::once(headers).filter(|h| !h.is_empty()).chain(rows).map(|r| r.join("\t")).collect::<Vec<_>>().join("\n")),
+            Block::Callout { title, lines } => Some(title.iter().chain(lines).map(String::as_str).collect::<Vec<_>>().join("\n")),
+            Block::EmbedCard { platform, title, excerpt, url } => {
+                let words: Vec<&str> = [title, excerpt, url].into_iter().map(String::as_str).filter(|w| !w.is_empty()).collect();
+                Some(format!("[{}] {}", platform.title(), words.join(" · ")))
+            }
         })
         .filter(|t| !t.is_empty())
         .collect();
@@ -96,8 +102,7 @@ pub struct ExportEntry {
 /// A structured `.md` document: per article title, source, author, exact date, summary, URL.
 pub fn collection(title: &str, entries: &[ExportEntry], date_label: &str, now: i64) -> String {
     let mut lines = vec![format!("# {}", escape_markdown(title)), String::new()];
-    let count = if entries.len() == 1 { "1 articol".to_string() } else { format!("{} articole", entries.len()) };
-    lines.push(format!("_Exportat din NewsRO la {} · {count}_", numeric_stamp(now)));
+    lines.push(format!("_Exportat din NewsRO la {} · {}_", numeric_stamp(now), counted(entries.len(), "articol", "articole")));
     for e in entries {
         let a = &e.article;
         lines.extend([String::new(), format!("## {}", escape_markdown(&collapse_whitespace(&a.title))), String::new()]);
@@ -151,7 +156,7 @@ mod tests {
             precision: Some(Precision::Minute),
             previous_title: None,
             previous_summary: None,
-            content_updated_at: None, outlet_updated_at: None, has_video: None, video_duration: None, tagged_person: None,
+            content_updated_at: None, outlet_updated_at: None, has_video: None, video_duration: None, tagged_person: None, archived_copy_url: None,
         }
     }
 
@@ -181,7 +186,7 @@ mod tests {
             ],
             gallery: vec![],
             video: None,
-            method: ExtractionMethod::SourceRules,
+            method: ExtractionMethod::SourceRules, published_precision: None, archived_copy_url: None,
         };
         let text = clean_text(&a, Some("Ion Popescu"), Some(&content));
         assert!(text.starts_with("Titlu\nIon Popescu, HotNews, 13.12.2026 14:05\nhttps://hotnews.ro/a-(1)\n\nPrimul paragraf.\n\nSUBTITLU\n\n„Citat”"));

@@ -2,8 +2,9 @@
 //!
 //! The window shows a vanilla HTML/CSS/JS frontend. All networking, parsing, ranking, search,
 //! storage, thumbnail downsampling and video resolution run in compiled Rust; the frontend only
-//! renders. When the window is minimized the app cancels background work, drops its in-memory
-//! caches and asks WebView2 to suspend, so idle RAM and CPU drop to near zero.
+//! renders. When the window is minimized the app cancels background work and drops its in-memory
+//! caches; an archive the person asked for is read to its end, then WebView2 is asked to suspend,
+//! so idle RAM and CPU drop to near zero.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -11,10 +12,12 @@ mod alerts;
 #[cfg(feature = "portable")]
 mod balloon;
 mod commands;
+mod days;
 mod dialogs;
 mod editorial;
 mod place;
 mod extras;
+mod gathering;
 mod personal;
 mod power;
 mod protocols;
@@ -26,11 +29,12 @@ mod webview;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64};
 use std::sync::{Arc, Mutex};
 
-use newsro_core::briefing::DailyBriefing;
+use newsro_core::day_archive::Stopper;
 use newsro_core::service::{Engine, EngineConfig, THUMBNAIL_FOLDER};
 use newsro_core::maintenance::{CacheMaintenanceService, Trigger};
 use newsro_core::research::Command;
 use tauri::{Emitter, Manager, WindowEvent};
+use webview::Page;
 
 use place::give_up;
 
@@ -38,7 +42,10 @@ pub struct AppState {
     pub engine: Arc<Engine>,
     pub maintenance: Arc<CacheMaintenanceService>,
     pub research: research::Research,
-    pub extend_cancel: Arc<AtomicBool>,
+    pub days: days::Days,
+    pub gathering: gathering::Gathering,
+    /// "Extinde indexul local" while it runs.
+    pub extending: Mutex<Option<(u64, Stopper)>>,
     pub hydration_epoch: AtomicU64,
     /// A video is playing: the WebView2 cache must not be touched.
     pub video_active: AtomicBool,
@@ -46,9 +53,6 @@ pub struct AppState {
     pub last_alert_check: AtomicI64,
     /// Wakes the background check when the alert settings change.
     pub alerts_changed: Arc<tokio::sync::Notify>,
-    /// The Briefing on screen, for its export, and the turn it was asked in.
-    pub briefing: Mutex<Option<(u64, DailyBriefing)>>,
-    pub briefing_turn: AtomicU64,
     /// Told once by the window: a damaged database was set aside.
     pub startup_notice: Mutex<Option<String>>,
 }
@@ -63,11 +67,11 @@ fn commands() -> Commands {
         dialogs::files_cancel,
         commands::get_feed,
         commands::get_latest,
-        commands::detect_date,
         research::research_start,
         research::research_command,
         research::research_end,
         research::parse_period,
+        research::read_search,
         research::period_years,
         commands::hydrate_visible,
         commands::check_edits,
@@ -84,7 +88,7 @@ fn commands() -> Commands {
         commands::set_read,
         commands::soft_ids,
         commands::read_ids,
-        commands::get_briefing,
+        days::get_briefing,
         commands::citation,
         commands::save_markdown,
         commands::export_collection,
@@ -94,7 +98,9 @@ fn commands() -> Commands {
         commands::extend_index_start,
         commands::extend_index_cancel,
         commands::set_video_active,
-        commands::date_archive,
+        days::date_archive,
+        days::day_stop,
+        days::protv_parts,
         commands::get_article,
         commands::resolve_video,
         commands::library_list,
@@ -110,6 +116,7 @@ fn commands() -> Commands {
         commands::toggle_fullscreen,
         commands::open_external,
         commands::set_active,
+        commands::network_returned,
         personal::list_sources,
         personal::add_source,
         personal::update_source,
@@ -124,6 +131,9 @@ fn commands() -> Commands {
         personal::get_alert_settings,
         personal::set_alert_settings,
         personal::test_alert,
+        gathering::gathered,
+        gathering::set_gathering,
+        gathering::delete_gathered,
         extras::export_review,
         extras::export_briefing,
         extras::pressroom_stats,
@@ -191,6 +201,7 @@ fn main() {
                     // Focus changes only pause the frontend's timers; suspension is for minimize.
                     // Regaining focus always guarantees a resumed renderer.
                     let _ = app.emit("app-focus", *focused);
+                    gathering::set_in_front(app, *focused);
                     if *focused && !window.is_minimized().unwrap_or(false) {
                         set_active(app, &state, window.label(), true);
                     }
@@ -249,13 +260,13 @@ fn start(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         engine,
         maintenance,
         research: research::Research::default(),
-        extend_cancel: Arc::new(AtomicBool::new(false)),
+        days: days::Days::default(),
+        gathering: gathering::Gathering::default(),
+        extending: Mutex::default(),
         hydration_epoch: AtomicU64::new(0),
         video_active: AtomicBool::new(false),
         last_alert_check: AtomicI64::new(0),
         alerts_changed: Arc::default(),
-        briefing: Mutex::default(),
-        briefing_turn: AtomicU64::default(),
         startup_notice: Mutex::new(startup_notice),
     });
     // Launch + 5 s, low priority: never competes with the first feed load.
@@ -267,6 +278,7 @@ fn start(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     alerts::update_tray(app.handle(), &alert_settings)?;
     alerts::spawn_background_checks(app.handle().clone());
     sync::start(app.handle());
+    power::watch_sleep(app.handle());
     let mut window = tauri::WebviewWindowBuilder::from_config(app.handle(), &app.config().app.windows[0])?;
     if place::PORTABLE {
         window = window.data_directory(places.web.clone());
@@ -274,6 +286,7 @@ fn start(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let window = place::with_temp(places.temp.as_deref(), || window.build())?;
     webview::configure(&window);
     let _ = window.show();
+    gathering::set_in_front(app.handle(), window.is_focused().unwrap_or(false));
     Ok(())
 }
 
@@ -285,23 +298,73 @@ pub fn set_active(app: &tauri::AppHandle, state: &AppState, label: &str, active:
     }
     if active {
         state.engine.resume();
-        state.research.send(Command::Resume);
     } else {
         state.engine.suspend();
-        state.research.send(Command::Pause);
     }
+    state.research.send(Command::Hidden(!active));
     if !active {
+        gathering::set_in_front(app, false);
         let _ = app.emit("app-active", false);
         sync::flush(app);
         run_maintenance(app, Trigger::Hide);
     }
     if let Some(w) = app.get_webview_window(label) {
-        webview::set_suspended(&w, !active);
+        let page = if active { Page::OnScreen } else if is_reading(state) { Page::Hidden } else { Page::Asleep };
+        webview::set_page(&w, page);
     }
     // Only a resumed renderer runs the event.
     if active {
         let _ = app.emit("app-active", true);
     }
+}
+
+/// An archive the person asked for is still being read.
+fn is_reading(state: &AppState) -> bool {
+    state.days.is_reading() || state.research.is_reading() || state.extending.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+}
+
+/// A reading ended. Behind a hidden window the page sleeps from here on, a moment later, so that
+/// it still takes the answer.
+pub fn reading_ended(app: &tauri::AppHandle) {
+    let is_over = |app: &tauri::AppHandle| app.try_state::<AppState>().is_some_and(|s| s.engine.is_paused() && !is_reading(&s));
+    if !is_over(app) {
+        return;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        if let (true, Some(window)) = (is_over(&app), app.get_webview_window("main")) {
+            webview::set_page(&window, Page::Asleep);
+        }
+    });
+}
+
+/// The computer goes to sleep: requests would only fail, so archives stop where they are.
+pub fn going_to_sleep(app: &tauri::AppHandle) {
+    let Some(state) = app.try_state::<AppState>() else { return };
+    state.research.send(Command::Pause);
+    state.days.interrupt();
+    gathering::set_in_front(app, false);
+}
+
+/// Awake again: they go on from the same place, once the network has had a moment to return.
+pub fn woke_up(app: &tauri::AppHandle) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        let Some(state) = app.try_state::<AppState>() else { return };
+        state.engine.network_returned();
+        // A page asleep behind a hidden window hears nothing: it stays awake while it reads.
+        if let (true, Some(window)) = (state.engine.is_paused(), app.get_webview_window("main")) {
+            webview::set_page(&window, Page::Hidden);
+        }
+        state.research.send(Command::Resume);
+        if let Some(window) = app.get_webview_window("main") {
+            gathering::set_in_front(&app, window.is_focused().unwrap_or(false));
+        }
+        let _ = app.emit("awake", ());
+        reading_ended(&app);
+    });
 }
 
 /// Policy-gated cleanup on a blocking thread (skipped on Battery Saver unless well over the cap).

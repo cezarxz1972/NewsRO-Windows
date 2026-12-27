@@ -58,6 +58,7 @@ const state = {
   autoRefresh: false,
   savedCount: 0,
   active: true,
+  wasOffline: false, // the network came back while the window was hidden
   focused: document.hasFocus(),
   power: { onBattery: false, batterySaver: false, percent: null },
   loadingFeed: false,
@@ -67,8 +68,9 @@ const state = {
   soft: new Set(),
   clickbait: new Set(),
   filters: { hardNews: false, hideRead: false, clickbait: false },
-  briefing: { period: null, day: null, sources: new Set(), data: null, error: null, token: 0 },
-  edition: { day: null, sources: new Set(), data: null, error: null, token: 0, shown: 120 },
+  // `parts`: of the Știrile ProTV site. `ask`: reads the day; the outlets named are asked again.
+  briefing: { period: null, day: null, sources: new Set(), parts: new Set(), data: null, error: null, ask: (fresh) => askBriefing(fresh) },
+  edition: { day: null, sources: new Set(), parts: new Set(), data: null, error: null, shown: 120, ask: (fresh) => askEdition(fresh) },
   serif: false,
   storage: null,
 };
@@ -99,28 +101,30 @@ function ago(ms) {
   return shortFmt.format(ms);
 }
 
-const monthShort = fmt({ day: 'numeric', month: 'short', year: 'numeric' });
 /** Exact Romanian stamp: "13 dec. 2026 · 21:37" (date only when the outlet gave no time). */
 function exactWhen(a) {
   if (a.precision === 'unknown') return '';
-  const day = monthShort.format(a.publishedAt);
+  const day = shortFmt.format(a.publishedAt);
   return a.precision === 'day' ? day : `${day} · ${timeFmt.format(a.publishedAt)}`;
 }
 /** The outlet's hour of publication is known (not just the day, or nothing). */
 const hasTime = (a) => a.precision !== 'unknown' && a.precision !== 'day';
-/** "14:09" today, "23 dec., 14:09" earlier. */
+/** "14:09" today, "23 dec., 14:09" earlier, "23 dec. 2014, 14:09" in another year. */
 const stampDay = fmt({ day: 'numeric', month: 'short' });
-const stamp = (ms) => (isoDay(ms) === isoDay(Date.now()) ? timeFmt.format(ms) : `${stampDay.format(ms)}, ${timeFmt.format(ms)}`);
+function stamp(ms) {
+  const [day, today] = [isoDay(ms), isoDay(Date.now())];
+  return day === today ? timeFmt.format(ms) : `${(day.slice(0, 4) === today.slice(0, 4) ? stampDay : shortFmt).format(ms)}, ${timeFmt.format(ms)}`;
+}
 /** When the outlet itself last edited the story (changes in the first five minutes are still publishing). */
 const outletEdit = (a) => (a.outletUpdatedAt && a.precision !== 'unknown' && a.outletUpdatedAt - a.publishedAt >= 300000 ? a.outletUpdatedAt : null);
-const timesTooltip = (a) => [hasTime(a) ? `Publicat: ${stamp(a.publishedAt)}` : '', outletEdit(a) ? `Actualizat de redacție: ${stamp(outletEdit(a))}` : ''].filter(Boolean).join(' · ');
+const timesTooltip = (a) => [`Publicat: ${hasTime(a) ? stamp(a.publishedAt) : exactWhen(a) || 'dată necunoscută'}`, outletEdit(a) ? `Actualizat de redacție: ${stamp(outletEdit(a))}` : ''].filter(Boolean).join(' · ');
 const exactView = () => state.view === 'search' || state.view === 'date';
 /** Never prints a fake "chiar acum": unverified dates say so, day-only dates stay dates. */
 function whenHtml(a) {
   let text;
   if (a.precision === 'unknown') text = '<span class="verifying">Se verifică data…</span>';
   else if (exactView()) text = esc(exactWhen(a));
-  else if (a.precision === 'day') text = esc(monthShort.format(a.publishedAt));
+  else if (a.precision === 'day') text = esc(shortFmt.format(a.publishedAt));
   else text = esc(ago(a.publishedAt));
   return `<span data-when="${esc(a.id)}">${text}</span>`;
 }
@@ -146,7 +150,7 @@ const mark = (source) => {
 function coverage(story) {
   if (!story || story.sourceCount < 2) return '';
   const sources = [...new Set([story.lead, ...story.related].map((a) => a.source))].slice(0, 6);
-  return `<span class="coverage"><span class="stack">${sources.map(mark).join('')}</span>${story.sourceCount} surse</span>`;
+  return `<span class="coverage"><span class="stack">${sources.map(mark).join('')}</span>${counted(story.sourceCount, 'sursă', 'surse')}</span>`;
 }
 
 const authorSpan = (a, after = false) => {
@@ -167,7 +171,7 @@ const videoLength = (s) => [...(s >= 3600 ? [Math.floor(s / 3600)] : []), ...[Ma
 const videoBadge = (a, label = true) => (showsVideo(a) ? `<span class="video-badge">${PLAY}${a.videoDuration ? videoLength(a.videoDuration) : label ? 'Video' : ''}</span>` : '');
 
 /** Second line of a Latest row: outlet, author, how long ago and the outlet's last edit. */
-const wireMeta = (a) => `${mark(a.source)}<span>${esc(SOURCES[a.source]?.name)}</span>${authorSpan(a)}
+const wireMeta = (a) => `${mark(a.source)}<span>${esc(SOURCES[a.source]?.name)}</span>${partTag(a)}${authorSpan(a)}
   <span title="${esc(timesTooltip(a))}">· ${hasTime(a) ? `Publicat ${esc(ago(a.publishedAt))}` : '<span class="verifying">Se verifică ora publicării…</span>'}${outletEdit(a) ? ` · Actualizat ${esc(stamp(outletEdit(a)))}` : ''}</span>
   ${showsVideo(a) ? '<span>· ▶ Video</span>' : ''}${updatedPill(a)}${a.isNew ? '<span class="new-badge">NOU</span>' : ''}`;
 const wireTime = (a) => (hasTime(a) ? timeFmt.format(a.publishedAt) + (a.precision === 'second' ? `<small>:${secFmt.format(a.publishedAt).padStart(2, '0')}</small>` : '') : '<span class="verifying">…</span>');
@@ -180,20 +184,23 @@ function remember(a, story = null) {
   state.lookup.set(a.id, { article: a, story: story ?? known?.story ?? null });
 }
 
+const cardPicture = (a, isHero) => (a.imageUrl ? `<div class="media"><img src="${isHero ? wideThumb(a.imageUrl) : thumb(a.imageUrl)}" alt="" loading="lazy" decoding="async">${videoBadge(a)}</div>` : '');
+const rowPicture = (a) => (a.imageUrl ? `<div class="thumb"><img src="${thumb(a.imageUrl, 240)}" alt="" loading="lazy" decoding="async">${videoBadge(a, false)}</div>` : '');
+
 function card(a, story, hero = false) {
   remember(a, story);
-  const img = a.imageUrl ? `<div class="media"><img src="${hero ? wideThumb(a.imageUrl) : thumb(a.imageUrl)}" alt="" loading="lazy" decoding="async">${videoBadge(a)}</div>` : '';
+  const img = cardPicture(a, hero);
   return `<button class="card ${hero ? 'hero' : ''} ${state.read.has(a.id) ? 'read' : ''}" data-id="${esc(a.id)}">${img}
-    <div class="body">${logo(a.source, hero ? 1.1 : 0.9)}<h2 class="title">${esc(a.title)}</h2>
+    <div class="body"><div class="from">${logo(a.source, hero ? 1.1 : 0.9)}${partTag(a)}</div><h2 class="title">${esc(a.title)}</h2>
     ${a.summary ? `<p class="summary">${esc(a.summary)}</p>` : ''}${metaLine(a, story)}</div></button>`;
 }
 
 function row(a, story = null, highlight = '') {
   remember(a, story);
   const title = highlight ? highlightTerms(a.title, highlight) : esc(a.title);
-  const pic = a.imageUrl ? `<div class="thumb"><img src="${thumb(a.imageUrl, 240)}" alt="" loading="lazy" decoding="async">${videoBadge(a, false)}</div>` : '';
+  const pic = rowPicture(a);
   return `<button class="row ${a.imageUrl ? '' : 'no-thumb'} ${state.read.has(a.id) ? 'read' : ''}" data-id="${esc(a.id)}">
-    <div>${logo(a.source, 0.8)}<h3 class="title">${title}</h3>${!pic && showsVideo(a) ? `<div class="meta">▶ Video${a.videoDuration ? ` · ${videoLength(a.videoDuration)}` : ''}</div>` : ''}${metaLine(a, story)}</div>${pic}</button>`;
+    <div><div class="from">${logo(a.source, 0.8)}${partTag(a)}</div><h3 class="title">${title}</h3>${!pic && showsVideo(a) ? `<div class="meta">▶ Video${a.videoDuration ? ` · ${videoLength(a.videoDuration)}` : ''}</div>` : ''}${metaLine(a, story)}</div>${pic}</button>`;
 }
 
 const rows = (html) => (html ? `<div class="rows">${html}</div>` : '');
@@ -610,7 +617,7 @@ async function openArticle(id) {
     const opened = await invoke('get_article', { url: article.url, title: article.title, summary: article.summary });
     if (state.reader?.article.id !== article.id) return;
     const content = opened.content;
-    Object.assign(state.reader, { content, offline: opened.offline });
+    Object.assign(state.reader, { content, offline: opened.offline, archived: opened.archived });
     if (opened.updated) Object.assign(article, opened.updated);
     if (content.author && !article.author) applyAuthor(article.id, content.author);
   } catch (e) {
@@ -634,6 +641,37 @@ async function toggleSaved(article) {
     toast(saved ? 'Salvat în Bibliotecă' : 'Eliminat din salvate');
     if (state.view === 'saved') render();
   } catch (e) { toast(String(e)); }
+}
+
+const PLATFORMS = { youtube: 'YouTube', facebook: 'Facebook', x: 'X (Twitter)', instagram: 'Instagram', tiktok: 'TikTok' };
+const FIGURE = /^[+\-−#]?\d[\d.,\s:/]*\s*(?:%|lei|euro|€|\$)?$/;
+/** A part of a table, box or post, numbered as `Block::text_parts` does: the find bar marks it. */
+const part = (i, n) => `data-seg="b${i}.${n}"`;
+
+function blockWords(b) {
+  const parts = b.type === 'image' ? [] : b.type === 'table' ? [...b.headers, ...b.rows.flat()] : b.type === 'callout' ? [b.title, ...b.lines] : b.type === 'embedCard' ? [b.title, b.excerpt] : [b.text];
+  return parts.reduce((n, t) => n + (t ? t.split(/\s+/).length : 0), 0);
+}
+
+function tableHtml({ headers, rows }, i) {
+  const width = rows[0].length;
+  // Columns of figures read best aligned to the right.
+  const isFigures = Array.from({ length: width }, (_, c) => {
+    const values = rows.map((r) => r[c]).filter(Boolean);
+    return values.length > 0 && values.filter((v) => FIGURE.test(v)).length * 5 >= values.length * 4;
+  });
+  const row = (cells, tag, first) => `<tr>${cells.map((t, c) => `<${tag}${isFigures[c] ? ' class="num"' : ''}${tag === 'th' ? ' scope="col"' : ''} ${part(i, first + c)}>${esc(t)}</${tag}>`).join('')}</tr>`;
+  const head = headers.length ? `<thead>${row(headers, 'th', 0)}</thead>` : '';
+  return `<div class="table-box" tabindex="0" role="region" aria-label="Tabel cu ${rows.length} rânduri și ${width} coloane"><table>${head}<tbody>${rows.map((r, n) => row(r, 'td', headers.length + n * width)).join('')}</tbody></table></div>`;
+}
+
+function calloutHtml({ title, lines }, i) {
+  return `<aside class="info">${title ? `<strong ${part(i, 0)}>${esc(title)}</strong>` : ''}${lines.map((l, n) => `<p ${part(i, n + (title ? 1 : 0))}>${esc(l)}</p>`).join('')}</aside>`;
+}
+
+/** Somebody else's post: a static card, nothing is loaded from the platform. */
+function postHtml({ platform, title, excerpt, url }, i) {
+  return `<div class="post"><span class="post-from">${esc(PLATFORMS[platform] ?? platform)}</span><strong ${part(i, 0)}>${esc(title)}</strong>${excerpt ? `<p ${part(i, 1)}>${esc(excerpt)}</p>` : ''}<button class="btn" data-out="${esc(url)}">Deschide pe ${esc(PLATFORMS[platform] ?? 'site')} ↗</button></div>`;
 }
 
 /** Headline, byline and text of an opened article: the Reader shows it, and so does the pane beside it. */
@@ -662,11 +700,14 @@ function articleParts({ article, content }) {
         case 'quote': return `<blockquote data-seg="b${i}">${esc(b.text)}</blockquote>`;
         case 'listItem': return `<li data-seg="b${i}">${esc(b.text)}</li>`;
         case 'image': return `<figure><img src="${wideThumb(b.url)}" alt="" loading="lazy" decoding="async">${b.caption ? `<figcaption data-seg="b${i}">${esc(b.caption)}</figcaption>` : ''}</figure>`;
+        case 'table': return tableHtml(b, i);
+        case 'callout': return calloutHtml(b, i);
+        case 'embedCard': return postHtml(b, i);
         default: return '';
       }
     }).join('');
   }
-  const minutes = content?.blocks ? Math.max(1, Math.round(content.blocks.reduce((n, b) => n + (b.text ? b.text.split(/\s+/).length : 0), 0) / 220)) : 0;
+  const minutes = content?.blocks ? Math.max(1, Math.round(content.blocks.reduce((n, b) => n + blockWords(b), 0) / 220)) : 0;
   const edited = outletEdit(article);
   const head = `<h1 data-seg="t">${esc(content?.title || article.title)}</h1>
     <div class="byline">${author ? `<span class="author link" data-author="${esc(author)}" title="Toate articolele autorului">${esc(author)}</span><span>·</span>` : ''}<span title="${esc(timesTooltip(article))}">${esc(dateText)}</span>${edited ? `<span>· Actualizat ${esc(stamp(edited))}</span>` : ''}${minutes ? `<span>· ${minutes} min</span>` : ''}</div>`;
@@ -940,8 +981,7 @@ function toggleSerif() {
 
 async function forceRefresh() {
   if (state.view === 'search' && search.query) { runSearch(); return; }
-  if (state.view === 'date') { reloadEdition(); return; }
-  if (state.view === 'briefing' && state.briefing.day && state.briefing.day !== isoDay(Date.now())) { reloadBriefing(); return; }
+  if (state.view === 'date' || (state.view === 'briefing' && briefingDay() !== isoDay(Date.now()))) { reloadDay(); return; }
   await Promise.all([loadFeed(true), loadLatest()]);
 }
 
@@ -954,6 +994,8 @@ function bind() {
     hideMenu(e);
     const au = e.target.closest('[data-author]');
     if (au) { e.stopPropagation(); searchAuthor(au.dataset.author); return; }
+    const out = e.target.closest('[data-out]');
+    if (out) { openExternal(out.dataset.out); return; }
     const flt = e.target.closest('[data-filter]');
     if (flt) { toggleFilter(flt.dataset.filter); return; }
     const nav = e.target.closest('[data-view]');
@@ -962,13 +1004,6 @@ function bind() {
     if (item) { openArticle(item.dataset.id); return; }
     const lf = e.target.closest('[data-lfilter]');
     if (lf) { state.latestFilter = lf.dataset.lfilter; state.latestShown = 120; render(); return; }
-    const ss = e.target.closest('[data-ssrc]');
-    if (ss) {
-      const s = ss.dataset.ssrc;
-      if (s === 'all') search.sources.clear(); else if (search.sources.has(s)) search.sources.delete(s); else search.sources.add(s);
-      if (search.date) runSearch(); else filterSearch();
-      return;
-    }
     const id = e.target.closest('button')?.id;
     switch (id) {
       case 'refresh-btn': forceRefresh(); break;
@@ -1002,9 +1037,11 @@ function bind() {
   });
   bindFind();
   bindViewControls();
+  bindDays();
   bindPersonal();
   bindEditorial();
   bindExtras();
+  bindGathered();
   bindSearch();
 
   const input = $('#search-input');
@@ -1015,12 +1052,7 @@ function bind() {
 
   document.addEventListener('visibilitychange', () => { setIdle(); updateAutoRefresh(); });
   $('#scroller').addEventListener('scroll', () => { scrolled(); checkEditsSoon(); }, { passive: true });
-  // Back on a network (maybe another one): ask the outlets that did not answer again.
-  window.addEventListener('online', () => {
-    if (!state.active || !(state.failed.size || state.latest?.failed.length)) return;
-    loadFeed(true);
-    if (state.latest) loadLatest();
-  });
+  window.addEventListener('online', connectionReturned);
 }
 
 // ---------- Keyboard ----------
@@ -1111,6 +1143,7 @@ async function start() {
     invoke('read_ids').catch(() => []),
     invoke('get_setting', { key: 'quickFilters' }).catch(() => null),
     startPersonal(),
+    loadParts(),
   ]);
   state.read = new Set(readIds);
   try { Object.assign(state.filters, JSON.parse(filters ?? '{}')); } catch { /* defaults */ }
@@ -1126,12 +1159,20 @@ async function start() {
   watchPictures();
   listen('site-imported', (e) => onSiteImported(e.payload));
   listen('research', (e) => onResearch(e.payload));
+  listen('day', (e) => onDay(e.payload));
+  listen('awake', goOnReading);
   listen('extend-progress', (e) => onExtendProgress(e.payload));
   listen('sync', (e) => onSync(e.payload));
   listen('app-active', (e) => {
     state.active = !!e.payload;
     setIdle();
-    if (!state.active) stopVideo(); else rowsAskedAgain();
+    if (!state.active) stopVideo();
+    else {
+      rowsAskedAgain();
+      goOnReading();
+      if (state.view === 'settings') refreshGathered();
+      if (state.wasOffline) connectionReturned();
+    }
     updateAutoRefresh();
   });
   listen('app-focus', (e) => {

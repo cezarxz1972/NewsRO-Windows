@@ -176,7 +176,7 @@ function openFolderEditor(folder) {
 
 function folderFromSearch() {
   const byAuthor = search.mode === 'author';
-  openFolderEditor({ name: search.query, query: byAuthor ? '' : search.query, author: byAuthor ? search.query : null, sources: selectedSources() });
+  openFolderEditor({ name: search.words, query: byAuthor ? '' : search.words, author: byAuthor ? search.words : null, sources: selectedSources() });
 }
 
 // ---------- Alerts ----------

@@ -4,10 +4,11 @@
 use std::sync::LazyLock;
 
 use ego_tree::NodeId;
-use scraper::{ElementRef, Html, Node, Selector};
+use scraper::{ElementRef, Html, Selector};
 use regex::Regex;
 use serde_json::Value;
 
+use crate::blocks;
 use crate::author::{best_author, is_desk, is_initials};
 use crate::dates::parse_romanian_date;
 use crate::model::{ArticleVideo, Block, ExtractedArticle, ExtractionMethod, Source, VideoKind};
@@ -60,17 +61,19 @@ fn rules(source: Option<Source>) -> Rules {
             lead: &[],
             body: &[".article-single-content", ".entry-content"],
             author: &[".author-name", "a[href*=\"/author/\"]", "[rel=author]"],
-            remove: &[".hn-related", ".wp-block-embed", "[class*=hn2-as]"],
+            remove: &[".hn-related", "[class*=hn2-as]"],
         },
         // User-added sites: the containers most news themes (WordPress first) use for the text.
         Some(Source::Custom(_) | Source::Web(_)) | None => Rules {
-            lead: &[],
+            lead: &[".entry-summary", ".article-lead", ".lead"],
             body: &[
-                "[itemprop=articleBody]", ".entry-content", ".post-content", ".article-content", ".article-body", ".article__body", ".single-content",
-                ".td-post-content", "article", "main",
+                ".single__text", ".entry-content", ".post-content", ".article-content", ".article-body", ".article__body", ".single-content",
+                ".td-post-content", "[itemprop=articleBody]", "article", "main",
             ],
-            author: &["[rel=author]", ".author"],
-            remove: &[".wp-block-embed", ".jp-relatedposts", ".post-tags", ".entry-meta", ".post-navigation", ".author-box"],
+            author: &[
+                ".author-name", "[rel=author]", ".byline a", ".byline", "a[href*=\"/author/\"]", "a[href*=\"/autor/\"]", ".post-author", ".author",
+            ],
+            remove: &[".single__summary", ".jp-relatedposts", ".sharedaddy", ".yarpp-related", ".entry-meta", ".post-navigation"],
         },
     }
 }
@@ -84,16 +87,13 @@ const GLOBAL_REMOVE: &[&str] = &[
     "[class*=popular]", "[class*=comments]", "[class*=widget]", "[class*=sponsor]", "[class*=promo]", "[class*=taboola]",
     "[id*=taboola]", "[class*=outbrain]", "[class*=paywall]", "[class*=subscribe]", "[class*=follow]", "[class*=breadcrumb]",
     "[class*=tags]", "[class*=recommended]", "[class*=most-read]", "[class*=read-also]",
-];
-
-const SECTION_BREAKS: &[&str] = &[
-    "video recomandate", "recomandari", "recomandate", "citeste si", "citeste mai mult", "articole similare", "te ar putea interesa",
-    "mai multe stiri", "cele mai citite", "stiri similare", "vezi si",
-];
-
-const BOILERPLATE: &[&str] = &[
-    "citeste si", "citeste mai mult", "urmareste", "abonea", "descarca aplicatia", "aboneaza", "editor", "sursa foto", "foto shutterstock",
-    "google news", "whatsapp", "te ar putea interesa", "vezi si", "click aici", "loading", "publicitate", "foto ", "video ",
+    // Polls, comment boxes, tag clouds, wrappers of posts without text and site footers.
+    "[class*=poll]", "[id*=poll]", "[class*=sondaj]", "[id*=sondaj]", "[class*=quiz]", "[class*=survey]", "[class*=comment]", "#comments",
+    "#disqus_thread", "[class*=disqus]", "[class*=tag-cloud]", "[class*=tagcloud]", "[class*=citeste-si]", "[class*=vezi-si]",
+    "[class*=alte-stiri]", "[class*=google-news]", "[class*=gnews]", "[class*=whatsapp]", "[class*=telegram]", "[class*=app-download]",
+    "[class*=copyright]", "[class*=disclaimer]", "[class*=author-box]", "[class*=author-bio]", "[class*=avatar]",
+    ".twitter-tweet:not(:has(p))", ".instagram-media:not(:has(p))", ".tiktok-embed:not(:has(p))", ".fb-post", ".wp-embedded-content",
+    ".is-type-wp-embed",
 ];
 
 const TITLE_SUFFIXES: &[&str] = &[
@@ -292,128 +292,56 @@ fn meta(doc: &Html, name: &str) -> Option<String> {
     doc.select(&s).next()?.value().attr("content").map(str::trim).filter(|v| !v.is_empty()).map(str::to_string)
 }
 
-fn resolve(raw: &str, base: &str) -> Option<String> {
-    url::Url::parse(base).ok()?.join(raw.trim()).ok().map(|u| u.to_string())
-}
-
-fn image_block(img: ElementRef, caption: Option<String>, base: &str) -> Option<Block> {
-    let url = resolve(&crate::picture::of_element(img)?, base)?;
-    let size = |name: &str| img.value().attr(name).and_then(|w| w.trim().parse::<u32>().ok());
-    let attrs: Vec<&str> = ["class", "id", "alt"].iter().filter_map(|a| img.value().attr(a)).collect();
-    if !crate::cleanup::is_editorial_image(&url, size("width"), size("height"), &attrs) {
+/// The first photo inside the story itself, for pages that name none (or only the site's card).
+///
+/// Știrile ProTV shares its own card for many old stories whose picture is only in the JSON-LD, and
+/// what stands after the text there belongs to other stories: no picture is better than one of those.
+fn first_story_image(doc: &Html, source: Option<Source>, base: &str) -> Option<String> {
+    if source == Some(Source::Protv) {
         return None;
     }
-    Some(Block::Image { url, caption: caption.filter(|c| !c.is_empty()) })
-}
-
-/// The first photo inside the story itself, for pages that name none (or only the site's card).
-fn first_story_image(doc: &Html, source: Option<Source>, base: &str) -> Option<String> {
     static IMG: LazyLock<Selector> = LazyLock::new(|| Selector::parse("img").unwrap());
     let body = rules(source).body.iter().filter_map(|s| sel(s)).find_map(|s| doc.select(&s).next())?;
-    body.select(&IMG).take(12).find_map(|img| match image_block(img, None, base)? {
+    body.select(&IMG).take(12).find_map(|img| match crate::blocks::picture(img, None, base)? {
         Block::Image { url, .. } => Some(url),
         _ => None,
     })
 }
 
-fn is_boilerplate(text: &str) -> bool {
-    let n = crate::text::fold(text);
-    n.chars().count() < 140 && BOILERPLATE.iter().any(|p| n.starts_with(p) || n == p.trim())
-}
-
-/// Text of a `<p>`, split where the outlet separates paragraphs with a double `<br>` (Agerpres
-/// puts the whole article in one `<p>`).
-fn paragraph_texts(p: ElementRef) -> Vec<String> {
-    const BREAK: char = '\u{1}';
-    let mut raw = String::new();
-    for node in p.descendants() {
-        match node.value() {
-            Node::Text(t) => raw.push_str(t),
-            Node::Element(e) if e.name() == "br" => raw.push(BREAK),
-            _ => {}
-        }
-    }
-    let mut out = Vec::new();
-    let mut current = String::new();
-    let mut lines = raw.split(BREAK).peekable();
-    while let Some(line) = lines.next() {
-        current.push(' ');
-        current.push_str(line);
-        // An empty line between two breaks ends the paragraph.
-        if lines.peek().is_none_or(|next| next.trim().is_empty()) {
-            let text = collapse_whitespace(&current);
-            if !text.is_empty() {
-                out.push(text);
-            }
-            current.clear();
-        }
-    }
-    out
-}
-
-fn walk(el: ElementRef, base: &str, out: &mut Vec<Block>) {
-    static IMG: LazyLock<Selector> = LazyLock::new(|| Selector::parse("img").unwrap());
-    static FIGCAPTION: LazyLock<Selector> = LazyLock::new(|| Selector::parse("figcaption").unwrap());
-    for child in el.children().filter_map(ElementRef::wrap) {
-        let push = |out: &mut Vec<Block>, make: fn(String) -> Block, t: String| {
-            if t.chars().count() > 1 && !is_boilerplate(&t) {
-                out.push(make(t));
-            }
-        };
-        match child.value().name() {
-            "p" => {
-                for img in child.select(&IMG) {
-                    if let Some(b) = image_block(img, None, base) {
-                        out.push(b);
-                    }
-                }
-                for text in paragraph_texts(child) {
-                    push(out, |text| Block::Paragraph { text }, text);
-                }
-            }
-            "h2" | "h3" | "h4" => push(out, |text| Block::Heading { text }, element_text(child)),
-            "blockquote" => {
-                let q = element_text(child);
-                let l = q.to_lowercase();
-                if !l.contains("pic.twitter.com") && !l.contains("instagram") {
-                    push(out, |text| Block::Quote { text }, q);
-                }
-            }
-            "ul" | "ol" => {
-                for li in child.children().filter_map(ElementRef::wrap).filter(|c| c.value().name() == "li") {
-                    push(out, |text| Block::ListItem { text }, element_text(li));
-                }
-            }
-            "img" => {
-                if let Some(b) = image_block(child, None, base) {
-                    out.push(b);
-                }
-            }
-            "figure" => {
-                let caption = child.select(&FIGCAPTION).next().map(element_text);
-                if let Some(b) = child.select(&IMG).next().and_then(|img| image_block(img, caption, base)) {
-                    out.push(b);
-                }
-            }
-            "table" | "h1" => {}
-            _ => walk(child, base, out),
-        }
-    }
-}
-
-fn blocks_from(el: ElementRef, base: &str) -> Vec<Block> {
-    let mut out = Vec::new();
-    walk(el, base, &mut out);
-    if let Some(cut) = out.iter().position(|b| matches!(b, Block::Heading { text } if SECTION_BREAKS.iter().any(|s| crate::text::fold(text).starts_with(s)))) {
-        out.truncate(cut);
-    }
-    crate::cleanup::clean_blocks(out)
+/// The picture the page names for itself, else the frame its video starts with.
+fn page_picture(doc: &Html, sd: &Structured, video: Option<&ArticleVideo>, url: &str) -> Option<String> {
+    let poster = || video.and_then(|v| v.poster_url.clone()).filter(|p| !crate::hygiene::is_promo_image(p));
+    crate::picture::of_page(doc, sd.image.as_deref(), url).or_else(poster)
 }
 
 fn is_substantial(blocks: &[Block]) -> bool {
     let paragraphs = blocks.iter().filter(|b| matches!(b, Block::Paragraph { .. })).count();
-    let words: usize = blocks.iter().filter_map(Block::text).map(|t| t.split_whitespace().count()).sum();
+    let words: usize = blocks.iter().map(Block::word_count).sum();
     paragraphs >= 2 && words >= 60
+}
+
+/// A few sentences, the lead included; beside a video even one ("Aflați din video…") is the whole
+/// story, as in many reports of 2009–2014.
+fn is_short_story(blocks: &[Block], lead: &str, has_video: bool) -> bool {
+    let words = |t: &str| t.split_whitespace().count();
+    let has_text = blocks.iter().any(|b| matches!(b, Block::Paragraph { .. })) || (has_video && !lead.is_empty());
+    has_text && words(lead) + blocks.iter().map(Block::word_count).sum::<usize>() >= if has_video { 8 } else { 35 }
+}
+
+/// Runs of four or more photos in a row without captions.
+fn gallery_runs(blocks: &[Block]) -> Vec<std::ops::Range<usize>> {
+    let mut runs = Vec::new();
+    let mut start = None;
+    for i in 0..=blocks.len() {
+        if matches!(blocks.get(i), Some(Block::Image { caption: None, .. })) {
+            start.get_or_insert(i);
+        } else if let Some(first) = start.take() {
+            if i - first >= 4 {
+                runs.push(first..i);
+            }
+        }
+    }
+    runs
 }
 
 fn densest_block(doc: &Html) -> Option<ElementRef<'_>> {
@@ -519,7 +447,8 @@ pub fn extract_page_meta(html: &str, url: &str) -> PageMeta {
     let ld = json_ld(&doc);
     let sd = structured(&ld);
     let author = story_author(&doc, &sd, Source::of_url(url));
-    let has_video = detect_video(&doc, url, &ld).is_some();
+    let video = detect_video(&doc, url, &ld);
+    let has_video = video.is_some();
     let video_duration = if has_video { video_seconds(&ld) } else { None };
     let time_tag = || sel("time[datetime]").and_then(|s| doc.select(&s).next().and_then(|t| t.value().attr("datetime").map(str::to_string)));
     let published = [sd.date.clone(), meta(&doc, "article:published_time"), meta(&doc, "og:article:published_time"), meta(&doc, "datePublished")]
@@ -529,7 +458,8 @@ pub fn extract_page_meta(html: &str, url: &str) -> PageMeta {
         .or_else(|| printed_label(html))
         .or_else(|| upload_date(&ld))
         // Last: on some pages the first <time> belongs to another story.
-        .or_else(|| time_tag().and_then(|d| parse_romanian_date(&d)));
+        .or_else(|| time_tag().and_then(|d| parse_romanian_date(&d)))
+        .and_then(|d| crate::protv::settled(d, url));
     let modified = [meta(&doc, "article:modified_time"), meta(&doc, "og:updated_time"), sd.modified.clone()]
         .into_iter()
         .flatten()
@@ -547,7 +477,7 @@ pub fn extract_page_meta(html: &str, url: &str) -> PageMeta {
         .or_else(|| meta(&doc, "description"))
         .map(|t| plain_text(&t))
         .filter(|t| !t.is_empty() && !crate::protv::is_video_page(url));
-    let image = crate::picture::of_page(&doc, sd.image.as_deref(), url).or_else(|| first_story_image(&doc, Source::of_url(url), url));
+    let image = page_picture(&doc, &sd, video.as_ref(), url).or_else(|| first_story_image(&doc, Source::of_url(url), url));
     PageMeta { author, published, modified, title, summary, image, has_video, video_duration }
 }
 
@@ -556,18 +486,6 @@ pub fn extract_author(html: &str, url: &str) -> Option<String> {
     let doc = Html::parse_document(html);
     let sd = structured(&json_ld(&doc));
     story_author(&doc, &sd, Source::of_url(url))
-}
-
-fn remove_matching(doc: &mut Html, selectors: &[&str]) {
-    let mut ids: Vec<NodeId> = Vec::new();
-    for s in selectors.iter().filter_map(|s| sel(s)) {
-        ids.extend(doc.select(&s).map(|e| e.id()));
-    }
-    for id in ids {
-        if let Some(mut node) = doc.tree.get_mut(id) {
-            node.detach();
-        }
-    }
 }
 
 /// Clean article from raw HTML; falls back to the feed title/summary when nothing readable is found.
@@ -585,56 +503,75 @@ pub fn extract_article(html: &str, url: &str, fallback_title: &str, fallback_sum
         .map(|t| crate::protv::headline(decode_entities(&t).trim(), url).to_string())
         .find(|t| !t.is_empty())
         .unwrap_or_else(|| fallback_title.to_string());
-    let lead_image = crate::picture::of_page(&doc, sd.image.as_deref(), url);
     let author = story_author(&doc, &sd, source);
-    let published_at = meta(&doc, "article:published_time").or(sd.date.clone()).and_then(|d| parse_romanian_date(&d)).map(|p| p.0);
+    let published = meta(&doc, "article:published_time").or(sd.date.clone()).and_then(|d| parse_romanian_date(&d)).and_then(|d| crate::protv::settled(d, url));
+    let (published_at, published_precision) = (published.map(|p| p.0), published.map(|p| p.1));
     let lead_text = first_text(&doc, r.lead).unwrap_or_default();
     let video = detect_video(&doc, url, &ld);
+    let lead_image = page_picture(&doc, &sd, video.as_ref(), url);
 
-    remove_matching(&mut doc, GLOBAL_REMOVE);
-    remove_matching(&mut doc, r.remove);
+    // Posts and boxes first: the junk pass would take them along.
+    let bodies: Vec<NodeId> = r.body.iter().filter_map(|s| sel(s)).filter_map(|s| doc.select(&s).next().map(|e| e.id())).collect();
+    let marks = blocks::mark(&mut doc, bodies.first().copied(), video.as_ref(), url);
+    blocks::strip(&mut doc, GLOBAL_REMOVE.iter().chain(r.remove).copied(), &bodies, &marks);
 
-    let mut blocks = Vec::new();
+    let mut blocks: Vec<Block> = Vec::new();
     let mut method = ExtractionMethod::SourceRules;
-    for s in r.body.iter().filter_map(|s| sel(s)) {
-        let Some(el) = doc.select(&s).next() else { continue };
-        let candidate = blocks_from(el, url);
-        if is_substantial(&candidate) {
+    let mut found = false;
+    for name in r.body {
+        let Some(el) = sel(name).and_then(|s| doc.select(&s).next()) else { continue };
+        let candidate = blocks::read(el, &marks, url);
+        // An outlet's own container is trusted with a short story; `article` and `main` are guesses.
+        let is_guess = ["article", "main"].contains(name);
+        if is_substantial(&candidate) || (!is_guess && is_short_story(&candidate, &lead_text, video.is_some())) {
             blocks = candidate;
+            found = true;
             break;
         }
     }
-    if !is_substantial(&blocks) {
+    if !found {
         if let Some(body) = sd.body.as_deref().filter(|b| b.chars().count() > 200) {
             blocks = body.split('\n').map(plain_text).filter(|t| !t.is_empty()).map(|text| Block::Paragraph { text }).collect();
             method = ExtractionMethod::StructuredData;
         }
     }
-    if !is_substantial(&blocks) {
+    if !found && !is_substantial(&blocks) {
         if let Some(el) = densest_block(&doc) {
-            blocks = blocks_from(el, url);
+            blocks = blocks::read(el, &marks, url);
             method = ExtractionMethod::Readability;
         }
     }
-    if !is_substantial(&blocks) {
+    if !found && !is_substantial(&blocks) {
         let summary = fallback_summary.trim();
         let blocks = if summary.is_empty() { Vec::new() } else { vec![Block::Paragraph { text: summary.to_string() }] };
-        return ExtractedArticle { title, author, published_at, lead_image, blocks, gallery: Vec::new(), video, method: ExtractionMethod::FeedSummary };
+        let method = ExtractionMethod::FeedSummary;
+        return ExtractedArticle { title, author, published_at, published_precision, lead_image, blocks, gallery: Vec::new(), video, method, archived_copy_url: None };
     }
     if !lead_text.is_empty() && !blocks.iter().any(|b| matches!(b, Block::Paragraph { text } if *text == lead_text)) {
         blocks.insert(0, Block::Paragraph { text: lead_text });
     }
-    let mut gallery = Vec::new();
+    // The lead is often the first sentence of the text again.
+    blocks = crate::cleanup::clean_blocks(blocks);
+    if source == Some(Source::Agerpres) {
+        blocks = crate::cleanup::without_agency_credit(blocks);
+    }
+    let mut gallery: Vec<String> = Vec::new();
     blocks.retain(|b| match b {
         Block::Image { url: img, .. } => {
             if lead_image.as_deref().is_some_and(|l| same_image(img, l)) {
                 return false;
             }
-            gallery.push(img.clone());
+            if !gallery.iter().any(|g| same_image(g, img)) {
+                gallery.push(img.clone());
+            }
             true
         }
         _ => true,
     });
-    ExtractedArticle { title, author, published_at, lead_image, blocks, gallery, video, method }
+    // A long run of bare photos is a gallery: shown once, under the text.
+    for run in gallery_runs(&blocks).into_iter().rev() {
+        blocks.drain(run);
+    }
+    ExtractedArticle { title, author, published_at, published_precision, lead_image, blocks, gallery, video, method, archived_copy_url: None }
 }
 

@@ -101,6 +101,12 @@ await check('Astăzi shows stories', async () => {
   return `${n} stories on screen`;
 });
 
+// Its reading would use up the pages Știrile ProTV gives this machine; it has its own check below.
+await check('The headline archive can be turned off', async () => {
+  const off = await invoke('set_gathering', { kind: 'titles', isOn: false });
+  need(!off.titlesOn && !off.namesOn, JSON.stringify(off));
+});
+
 const failed = await page.evaluate(() => [...state.failed]).catch(() => []);
 for (const s of ['digi24', 'protv', 'observator', 'agerpres', 'kanald', 'hotnews']) {
   await check(`Source answers: ${s}`, async () => { need(!failed.includes(s), 'no articles from this machine'); }, { required: false });
@@ -189,7 +195,7 @@ await check('Comparison, topics, timeline and dossier', async () => {
 await check('Briefing', async () => {
   await view('briefing');
   await page.click('[data-period="allDay"]');
-  await page.waitForFunction(() => state.briefing.data && !state.briefing.loading, null, { timeout: 60000 });
+  await page.waitForFunction(() => state.briefing.data && !state.briefing.reading, null, { timeout: 60000 });
   // Before dawn today may still be empty.
   if (!(await page.locator('.brief-item').count())) await page.fill('#brief-day', new Date(Date.now() - 86_400_000).toISOString().slice(0, 10));
   await page.waitForSelector('.brief-item', { timeout: 60000 });
@@ -217,17 +223,24 @@ for (const [year, address] of [
     } finally { await closeReader(); }
   }, { required: false });
 }
-await check('Briefing of a day in 2018, from one outlet', async () => {
-  await page.evaluate(() => { state.briefing.day = '2018-03-14'; state.briefing.sources.clear(); state.briefing.sources.add('protv'); reloadBriefing(); });
-  await page.waitForFunction(() => state.briefing.data || state.briefing.error, null, { timeout: 90000 });
-  await shot('briefing-2018');
-  const b = await page.evaluate(() => state.briefing.data?.briefing);
-  const all = b?.sections.flatMap((s) => s.items) ?? [];
-  need(all.length > 5 && all.every((i) => i.sources.every((s) => s === 'protv')), `${all.length} items`);
-  need(all.every((i) => new Date(i.publishedAt).toISOString().startsWith('2018-03-1')), 'an item of another day');
-  await page.evaluate(() => { state.briefing.day = null; state.briefing.sources.clear(); });
-  return `${all.length} items`;
-}, { required: false });
+/** A past day of Știrile ProTV, the way the person asks for it: year, outlet, then the whole reading. */
+for (const day of ['2018-03-14', '2012-05-14', '2009-05-14']) {
+  await check(`Briefing of ${day}, from Știrile ProTV`, async () => {
+    await view('briefing');
+    await page.evaluate((d) => { state.briefing.sources = new Set(['protv']); setBriefing({ day: d, period: 'allDay' }); }, day);
+    await page.waitForFunction((d) => state.briefing.day === d && !state.briefing.reading && (state.briefing.data || state.briefing.error), day, { timeout: 150000 });
+    await shot(`briefing-${day}`);
+    const { briefing, error } = await page.evaluate(() => ({ briefing: state.briefing.data?.briefing, error: state.briefing.error }));
+    const all = briefing?.sections.flatMap((s) => s.items) ?? [];
+    const told = `${all.length} items${briefing?.silent.length ? ', the site did not answer to the end' : ''}`;
+    need(all.length > 5 && all.every((i) => i.sources.every((s) => s === 'protv')), error ?? told);
+    const inBucharest = new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/Bucharest' });
+    need(all.every((i) => inBucharest.format(new Date(i.publishedAt)) === day), 'an item of another day');
+    need(all.every((i) => !/protv\.md/i.test(i.article.url)), 'a story of protv.md');
+    return told;
+  }, { required: false });
+}
+await page.evaluate(() => { state.briefing.sources.clear(); setBriefing({ day: null }); });
 
 /** Fills the search box and waits until the archives were read as far as this search goes. */
 async function searchFor(text) {
@@ -285,7 +298,7 @@ await check('Leaving the search ends it', async () => {
 await check('Edition of a past day', async () => {
   await view('date');
   await page.click('[data-edition-shift="7"]');
-  await page.waitForFunction(() => !state.edition.loading && (state.edition.data || state.edition.error), null, { timeout: 90000 });
+  await page.waitForFunction(() => !state.edition.reading && (state.edition.data || state.edition.error), null, { timeout: 150000 });
   await sleep(1500);
   await shot('editie-pe-data');
   const n = await page.evaluate(() => state.edition.data?.articles.length ?? 0);
@@ -445,6 +458,18 @@ await check('Backup file is written and read back', async () => {
   return read.r.contents;
 });
 
+await check('Headlines of all years are gathered inside the folder', async () => {
+  await invoke('set_gathering', { kind: 'titles', isOn: true });
+  try {
+    let titles;
+    for (let i = 0; i < 40 && !titles?.stories; i++) { await sleep(3000); ({ titles } = await invoke('gathered')); }
+    const file = join(dirname(resolve(exe)), 'data', 'cache', 'index', 'titles.sqlite');
+    need(existsSync(file), `no ${file}`);
+    need(titles.stories > 0, 'nothing was read yet');
+    return `${titles.stories} headlines, ${Math.round(titles.bytes / 1024)} KB`;
+  } finally { await invoke('set_gathering', { kind: 'titles', isOn: false }); }
+}, { required: false });
+
 await check('One file in a shared folder keeps the computers together', async () => {
   const folder = join(resolve(out), 'sincronizare');
   mkdirSync(folder, { recursive: true });
@@ -522,7 +547,7 @@ await check('No errors inside the interface', async () => { need(!errors.length,
 await quit().catch(() => {});
 
 await check('Nothing is left outside the portable folder', () => {
-  for (const part of ['newsro.sqlite', 'cache/thumbs', 'cache/sitemaps', 'web/EBWebView', 'temp']) need(existsSync(join(dirname(exe), 'data', part)), `${part} is not next to NewsRO.exe`);
+  for (const part of ['newsro.sqlite', 'cache/thumbs', 'cache/sitemaps', 'cache/index', 'web/EBWebView', 'temp']) need(existsSync(join(dirname(exe), 'data', part)), `${part} is not next to NewsRO.exe`);
   for (const base of [process.env.APPDATA, process.env.LOCALAPPDATA]) {
     for (const id of ['ro.newsro.portable', 'ro.newsro.windows']) need(!existsSync(join(base, id)), `${base}\\${id} exists`);
   }

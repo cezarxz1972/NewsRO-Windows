@@ -23,14 +23,16 @@ pub struct Day {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Timeline {
     pub count: usize,
-    pub capped: bool,
+    /// More stories match than a timeline holds.
+    pub is_truncated: bool,
     pub days: Vec<Day>,
 }
 
 /// Newest day first (within a day too); the page turns it around for "Cele mai vechi întâi".
-pub fn build(articles: &[Article]) -> Timeline {
+pub fn build(articles: &[Article], is_truncated: bool) -> Timeline {
     // An unknown publication date cannot be placed on a day.
     let mut by_day: std::collections::BTreeMap<String, (CalendarDay, Vec<Article>)> = Default::default();
     for a in articles.iter().filter(|a| a.has_verified_date()) {
@@ -49,7 +51,7 @@ pub fn build(articles: &[Article]) -> Timeline {
             Day { day: iso, title: day.long_title(), count: clusters.iter().map(Vec::len).sum(), clusters }
         })
         .collect();
-    Timeline { count: days.iter().map(|d| d.count).sum(), capped: articles.len() >= LIMIT, days }
+    Timeline { count: days.iter().map(|d| d.count).sum(), is_truncated, days }
 }
 
 /// The core topic of a headline: names first (not the sentence's first word unless it is an
@@ -128,6 +130,27 @@ mod tests {
         assert_eq!(days, [("2026-12-20", 1, 1), ("2026-12-19", 2, 1), ("2026-12-18", 1, 1)]);
         assert_eq!(timeline.days[1].clusters[0][0].source, Source::Hotnews);
         assert_eq!(timeline.days[0].title, "Duminică, 20 decembrie 2026");
+        assert!(!timeline.is_truncated);
         assert_eq!(store.search_timeline("meci cluj", &Default::default()).unwrap().count, 1);
+    }
+
+    #[test]
+    fn the_timeline_of_an_old_story_is_about_its_own_time() {
+        let at = |n: i64, year| {
+            let mut a = sample("Parlamentul dezbate bugetul", Source::Protv, bucharest_time(year, 5, 14, 9, 0, 0).unwrap() + n * 86_400_000);
+            a.id = format!("https://stirileprotv.ro/stiri/politic/buget-{year}-{n}.html");
+            a.url.clone_from(&a.id);
+            a
+        };
+        let mut articles: Vec<Article> = (0..20).map(|n| at(n, 2012)).chain((0..LIMIT as i64 + 50).map(|n| at(n, 2025))).collect();
+        let store = Store::in_memory().unwrap();
+        store.upsert_articles(&mut articles).unwrap();
+        let timeline = store.topic_timeline(&articles[3]).unwrap();
+        assert!(timeline.is_truncated && timeline.count == LIMIT);
+        assert_eq!(timeline.days.iter().filter(|d| d.day.starts_with("2012")).count(), 20);
+        // A search starts at the end the person reads from.
+        let of = |oldest_first| store.search_timeline("bugetul", &crate::store::Filter { oldest_first, ..Default::default() }).unwrap();
+        assert!(of(false).is_truncated && of(false).days.iter().all(|d| d.day.as_str() > "2025"));
+        assert_eq!(of(true).days.last().unwrap().day, "2012-05-14");
     }
 }

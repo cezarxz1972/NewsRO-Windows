@@ -7,6 +7,7 @@ use std::time::Duration;
 use newsro_core::alerts::{AlertSettings, MAX_INDIVIDUAL};
 use newsro_core::dates::{now_ms, to_local};
 use newsro_core::model::Article;
+use newsro_core::text::counted;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager};
@@ -41,7 +42,7 @@ pub fn evaluate(app: &AppHandle, articles: &[Article]) {
     let Ok(items) = store.claim_alerts(settings.candidates(articles, now, hour), now) else { return };
     if items.len() > MAX_INDIVIDUAL {
         let headlines: Vec<&str> = items.iter().take(3).map(|i| i.article.title.as_str()).collect();
-        let _ = notify(app, &format!("{} știri noi pe subiectele tale", items.len()), &headlines.join("\n"), Target::View("latest"));
+        let _ = notify(app, &format!("{} pe subiectele tale", counted(items.len(), "știre nouă", "știri noi")), &headlines.join("\n"), Target::View("latest"));
         return;
     }
     for item in items {

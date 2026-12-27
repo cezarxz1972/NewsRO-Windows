@@ -3,6 +3,7 @@
 //! not print stay unknown (their own page decides), and a page that did not load is a failure that
 //! can be asked for again, never "no results".
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -15,8 +16,9 @@ use crate::archive::{self, SitemapEntry};
 use crate::author::best_author;
 use crate::dates::CalendarDay;
 use crate::feed::{feed_articles, parse_feed};
+use crate::id_range;
 use crate::model::{Article, Source};
-use crate::net::{Http, NetError, MAX_TEXT};
+use crate::net::{Http, NetError, MAX_TEXT, NOTICEABLE_WAIT};
 use crate::parse::{article_from_listing, search_listing_items, wordpress_articles};
 use crate::period::{Period, EARLIEST_YEAR};
 use crate::plan::{self, encode, ArchiveRoute, Cursor, Endpoint, Format, Kind, Listing, Lookups, Plan, Position, Query};
@@ -63,9 +65,31 @@ type Answer<'a, T> = BoxFuture<'a, Result<T, Refusal>>;
 /// The requests an archive needs (tests answer them without a network).
 pub trait Fetch: Send + Sync {
     fn page<'a>(&'a self, url: &'a str) -> Answer<'a, Vec<u8>>;
-    fn prefix<'a>(&'a self, url: &'a str, max: usize) -> Answer<'a, Vec<u8>>;
-    /// None: the copy at hand is still good.
-    fn if_changed<'a>(&'a self, url: &'a str, known: &'a Validators) -> Answer<'a, Option<(Vec<u8>, Validators)>>;
+    /// The first `max` bytes (by default of the whole answer).
+    fn prefix<'a>(&'a self, url: &'a str, max: usize) -> Answer<'a, Vec<u8>> {
+        Box::pin(async move {
+            let mut data = self.page(url).await?;
+            data.truncate(max);
+            Ok(data)
+        })
+    }
+    /// None: the copy at hand is still good (by default it never is).
+    fn if_changed<'a>(&'a self, url: &'a str, _known: &'a Validators) -> Answer<'a, Option<(Vec<u8>, Validators)>> {
+        Box::pin(async move { Ok(Some((self.page(url).await?, Validators::default()))) })
+    }
+    /// Why this site is not asked at all for now, and until when; None when it is.
+    fn refusal(&self, _url: &str) -> Option<String> {
+        None
+    }
+    /// About how long before a request for this address may start.
+    fn expected_wait(&self, _url: &str) -> Duration {
+        Duration::ZERO
+    }
+
+    /// How many pages of this site may be asked for before it needs a rest.
+    fn room(&self, _url: &str) -> usize {
+        usize::MAX
+    }
 }
 
 /// Pages of an archive leave spaced out (see [`Http::wait_paced`]); the wait does not count
@@ -73,6 +97,10 @@ pub trait Fetch: Send + Sync {
 pub struct Paced {
     pub http: Http,
     pub budget: Duration,
+    /// Pages of a site's allowance this reader leaves to others (see [`crate::gate::COURTESY`]).
+    pub spare: usize,
+    /// Pages it may ask for at once before they follow each other at the site's pace.
+    pub burst: i64,
 }
 
 /// How long a page waits before it is asked for once more after "too many requests", a server out
@@ -88,7 +116,7 @@ impl Paced {
     {
         let mut is_first = true;
         loop {
-            self.http.wait_paced(url).await;
+            self.http.wait_paced(url, self.spare, self.burst).await;
             let answer = tokio::time::timeout(limit, work()).await;
             let error = match answer {
                 Ok(Ok(found)) => return Ok(found),
@@ -116,6 +144,18 @@ impl Fetch for Paced {
 
     fn if_changed<'a>(&'a self, url: &'a str, known: &'a Validators) -> Answer<'a, Option<(Vec<u8>, Validators)>> {
         Box::pin(self.ask(url, Duration::from_secs(31), move || self.http.get_if_changed(url, known, MAX_SITEMAP)))
+    }
+
+    fn refusal(&self, url: &str) -> Option<String> {
+        self.http.gate().refusal(url, crate::dates::now_ms())
+    }
+
+    fn expected_wait(&self, url: &str) -> Duration {
+        self.http.gate().pause(url, self.spare, crate::dates::now_ms())
+    }
+
+    fn room(&self, url: &str) -> usize {
+        self.http.gate().room(url, self.spare, crate::dates::now_ms())
     }
 }
 
@@ -148,10 +188,10 @@ pub struct Step {
 
 /// One listing page as read.
 #[derive(Clone)]
-struct Loaded {
-    articles: Vec<Article>,
-    has_more: bool,
-    last_page: Option<u32>,
+pub(crate) struct Loaded {
+    pub articles: Vec<Article>,
+    pub has_more: bool,
+    pub last_page: Option<u32>,
     endpoint: usize,
     /// Known dates of all its stories, in the order of the page (newest first).
     dates: Vec<i64>,
@@ -159,7 +199,7 @@ struct Loaded {
 
 impl Loaded {
     /// Listings now and then pin or re-date one story, so the extreme of the last three counts.
-    fn oldest(&self) -> Option<i64> {
+    pub fn oldest(&self) -> Option<i64> {
         self.dates.iter().rev().take(3).max().copied()
     }
 }
@@ -178,7 +218,7 @@ struct Reading {
     was_missing: bool,
 }
 
-type PlanKey = (Source, Vec<String>, MatchMode, Period, bool);
+type PlanKey = (Source, Vec<String>, MatchMode, Period, bool, BTreeSet<String>, bool);
 
 pub struct ArchiveReader {
     fetch: Arc<dyn Fetch>,
@@ -218,7 +258,7 @@ impl ArchiveReader {
         let failed = |cursor: Cursor, reason: String| Step { articles: None, cursor, state: State::Failed(reason), note: None, did_read: true };
         let plan = match self.plan(source, query, signed, now).await {
             Ok(plan) => plan,
-            Err(refusal) => return failed(cursor, reason(refusal)),
+            Err(refusal) => return failed(cursor, self.reason(refusal, source)),
         };
         if cursor.positions.len() < plan.routes.len() {
             cursor.positions.resize(plan.routes.len(), Position::default());
@@ -226,7 +266,7 @@ impl ArchiveReader {
         let state = |cursor: &Cursor| if cursor.next(&plan, true).is_some() { State::HasMore } else { State::Complete };
         let mut did_read = false;
         for _ in 0..MAX_ROUTES_PER_STEP {
-            let Some(index) = cursor.next(&plan, deep) else { break };
+            let Some(index) = cursor.next(&plan, deep).map(|next| self.ready(next, &cursor, &plan, deep)) else { break };
             did_read = true;
             match self.read(&plan.routes[index], source, query.period, &mut cursor.positions[index], now).await {
                 Err(reason) => return failed(cursor, reason),
@@ -242,6 +282,23 @@ impl ArchiveReader {
             }
         }
         Step { articles: Some(Vec::new()), state: state(&cursor), cursor, note: None, did_read }
+    }
+
+    /// While the site must be left alone for a while, a route that asks nothing of its pages (the
+    /// sitemaps, mostly on disk already) goes first, so the wait is not spent looking at nothing.
+    fn ready(&self, next: usize, cursor: &Cursor, plan: &Plan, deep: bool) -> usize {
+        let Kind::Listing(listing) = &plan.routes[next].kind else { return next };
+        let waits = (listing.endpoints)(1).first().is_some_and(|e| self.fetch.expected_wait(&e.url) > NOTICEABLE_WAIT);
+        let is_ready = |i: &usize| !cursor.positions[*i].is_done && (deep || !plan.routes[*i].is_deep) && matches!(plan.routes[*i].kind, Kind::Sitemaps { .. });
+        if waits { (0..plan.routes.len()).find(is_ready).unwrap_or(next) } else { next }
+    }
+
+    /// A site that wants a person to pass a check is left alone, and says until when.
+    fn reason(&self, refusal: Refusal, source: Source) -> String {
+        match refusal {
+            Refusal::BrowserCheck => self.fetch.refusal(source.home()).unwrap_or_else(|| NetError::BrowserCheck.to_string()),
+            _ => NO_ANSWER.to_string(),
+        }
     }
 
     async fn read(&self, route: &ArchiveRoute, source: Source, period: Period, position: &mut Position, now: i64) -> Result<Reading, String> {
@@ -281,6 +338,7 @@ impl ArchiveReader {
                 position.page = position.page.max(found.page);
                 if !found.reaches_period {
                     position.is_done = true;
+                    position.is_missing = !found.exists;
                     return Ok(Reading::default());
                 }
             }
@@ -302,6 +360,7 @@ impl ArchiveReader {
                 }
                 Outcome::Missing => {
                     position.is_done = true;
+                    position.is_missing = page == 1;
                     if page == 1 {
                         return Ok(Reading { was_missing: true, ..Default::default() });
                     }
@@ -372,7 +431,7 @@ impl ArchiveReader {
         }
         match failure {
             None if is_missing => Outcome::Missing,
-            failure => Outcome::Failed(reason(failure.unwrap_or(Refusal::NoAnswer))),
+            failure => Outcome::Failed(self.reason(failure.unwrap_or(Refusal::NoAnswer), source)),
         }
     }
 
@@ -381,6 +440,19 @@ impl ArchiveReader {
     /// A sitemap's stories: from the copy on disk while it is good, else asked for again. A copy
     /// that is too old still beats no answer.
     pub async fn sitemap(&self, url: &str, closed_since: Option<i64>, now: i64) -> Result<Vec<SitemapEntry>, Refusal> {
+        let mut entries = self.listed(url, closed_since, now).await?;
+        if !id_range::lists_last_edits(url) {
+            return Ok(entries);
+        }
+        tokio::task::spawn_blocking(move || {
+            id_range::settle_last_edits(&mut entries);
+            entries
+        })
+        .await
+        .map_err(|_| Refusal::NoAnswer)
+    }
+
+    async fn listed(&self, url: &str, closed_since: Option<i64>, now: i64) -> Result<Vec<SitemapEntry>, Refusal> {
         let (cache, address) = (self.sitemaps.clone(), url.to_string());
         let known = tokio::task::spawn_blocking(move || cache.read(&address)).await.ok().flatten();
         if let Some(copy) = known.as_ref().filter(|k| k.is_fresh(closed_since, now)) {
@@ -444,7 +516,7 @@ impl ArchiveReader {
         .await;
         let failed: Vec<usize> = batch.iter().copied().filter(|i| results.iter().any(|(r, answer)| r == i && answer.is_err())).collect();
         if results.iter().all(|(_, answer)| answer.is_err()) {
-            return Err(reason(results.into_iter().find_map(|(_, answer)| answer.err()).unwrap_or(Refusal::NoAnswer)));
+            return Err(self.reason(results.into_iter().find_map(|(_, answer)| answer.err()).unwrap_or(Refusal::NoAnswer), source));
         }
         // A file that did not answer is a hole in the results: it is read again at the end, and
         // the outlet is not "read to the end" before that.
@@ -463,7 +535,7 @@ impl ArchiveReader {
         if let Some((_, volumes)) = known.as_ref().filter(|k| k.0.elapsed() < VOLUMES_FRESH) {
             return Ok(volumes.clone());
         }
-        let index = self.fetch.page(archive::OBSERVATOR_INDEX).await.map_err(reason)?;
+        let index = self.fetch.page(archive::OBSERVATOR_INDEX).await.map_err(|refusal| self.reason(refusal, Source::Observator))?;
         let files = archive::observator_article_sitemaps(&index);
         let starts: Vec<Option<i64>> = futures::stream::iter(files.clone().into_iter().map(|(_, url)| async move {
             let head = self.fetch.prefix(&url, 16_384).await.ok()?;
@@ -493,14 +565,14 @@ impl ArchiveReader {
     // ---------- Plans and lookups ----------
 
     async fn plan(&self, source: Source, query: &Query, signed: &[String], now: i64) -> Result<Arc<Plan>, Refusal> {
-        let key: PlanKey = (source, terms(&query.text), query.mode, query.period, query.sort == Sort::Relevance);
+        let key: PlanKey = (source, terms(&query.text), query.mode, query.period, query.sort == Sort::Relevance, query.subsites.clone(), query.is_browsing);
         // The routes must stay the same while a search goes on: a cursor counts them.
         if let Some((_, read, plan)) = lock(&self.plans).iter_mut().find(|(k, read, _)| *k == key && read.elapsed() < PLAN_FRESH) {
             *read = Instant::now();
             return Ok(plan.clone());
         }
         let is_author = query.mode == MatchMode::Author;
-        let lookups = if is_author || source == Source::Protv { self.look_up(source, query.text.trim(), is_author, signed, now).await? } else { Lookups::default() };
+        let lookups = if !query.is_browsing && (is_author || source == Source::Protv) { self.look_up(source, query.text.trim(), is_author, signed, now).await? } else { Lookups::default() };
         let plan = Arc::new(plan::plan(source, query, &lookups, now));
         let mut plans = lock(&self.plans);
         plans.retain(|(k, ..)| *k != key);
@@ -564,14 +636,6 @@ impl ArchiveReader {
     }
 }
 
-/// A site that wants a person to pass a check is left alone, and says so.
-fn reason(refusal: Refusal) -> String {
-    match refusal {
-        Refusal::BrowserCheck => NetError::BrowserCheck.to_string(),
-        _ => NO_ANSWER.to_string(),
-    }
-}
-
 /// The `autori` term of the first post signed by the journalist alone.
 fn hotnews_term(json: &[u8], name: &str) -> Option<i64> {
     let posts: Vec<Value> = serde_json::from_slice(json).ok()?;
@@ -588,7 +652,7 @@ fn hotnews_term(json: &[u8], name: &str) -> Option<i64> {
 }
 
 /// "sep – dec 2021", "2023", "2021–2022".
-fn span(first: CalendarDay, last: CalendarDay) -> String {
+pub(crate) fn span(first: CalendarDay, last: CalendarDay) -> String {
     match (first, last) {
         _ if first.year != last.year => format!("{}–{}", first.year, last.year),
         _ if (first.month, last.month) == (1, 12) => first.year.to_string(),
@@ -598,7 +662,7 @@ fn span(first: CalendarDay, last: CalendarDay) -> String {
 }
 
 /// None when the answer is not the listing asked for.
-fn parse(data: &[u8], page: u32, listing: &Listing, endpoint: &Endpoint, route: &ArchiveRoute, source: Source, now: i64) -> Option<Loaded> {
+pub(crate) fn parse(data: &[u8], page: u32, listing: &Listing, endpoint: &Endpoint, route: &ArchiveRoute, source: Source, now: i64) -> Option<Loaded> {
     let text = String::from_utf8_lossy(data);
     let (mut last_page, mut has_more) = (None, None);
     let mut credited = None;

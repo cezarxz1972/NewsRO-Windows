@@ -1,7 +1,7 @@
 //! The 100 % local daily briefing: a deterministic `DailyBriefingBuilder` over ranked stories
 //! (no network, no API), the "hard news" quick filters and headline cleanup.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -9,6 +9,7 @@ use crate::citation::escape_markdown;
 use crate::dates::{to_local, CalendarDay};
 use crate::model::{Article, Category, RankedStory, Source};
 use crate::parse::is_noise;
+use crate::subsites;
 use crate::text::{collapse_whitespace, counted, fold, stems};
 
 // ---------- Headline cleaning ----------
@@ -226,6 +227,14 @@ impl BriefingPeriod {
             BriefingPeriod::AllDay => (day.start(), day.next_start()),
         }
     }
+
+    /// Whether an article belongs to this part of `day`. One known only to the day (the archives of
+    /// 2008-2010 print no hour) belongs to both halves: which one is not known.
+    pub fn covers(self, article: &Article, day: CalendarDay) -> bool {
+        let part = if article.has_exact_time() { self } else { BriefingPeriod::AllDay };
+        let (from, to) = part.window(day);
+        article.has_verified_date() && (from..to).contains(&article.published_at)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -321,6 +330,39 @@ impl BriefingDomain {
     }
 }
 
+/// What a briefing is made of: the outlets chosen (none: all of them) and, while Știrile ProTV is
+/// one of them, the parts of its site (none: all of it).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BriefingScope {
+    pub sources: Vec<Source>,
+    pub subsites: BTreeSet<String>,
+}
+
+impl BriefingScope {
+    pub fn new(sources: Vec<Source>, subsites: BTreeSet<String>) -> BriefingScope {
+        let subsites = if sources.contains(&Source::Protv) { subsites } else { BTreeSet::new() };
+        BriefingScope { sources, subsites }
+    }
+
+    /// "Digi24, Știrile ProTV (Inspectorul PRO)"; None when every outlet is read.
+    pub fn title(&self) -> Option<String> {
+        let name = |s: &Source| match subsites::title(&self.subsites).filter(|_| *s == Source::Protv) {
+            Some(parts) => format!("{} ({parts})", s.display_name()),
+            None => s.display_name().to_string(),
+        };
+        (!self.sources.is_empty()).then(|| self.sources.iter().map(name).collect::<Vec<_>>().join(", "))
+    }
+
+    fn has(&self, a: &Article) -> bool {
+        (self.sources.is_empty() || self.sources.contains(&a.source)) && (a.source != Source::Protv || subsites::contains(&a.url, &self.subsites))
+    }
+
+    /// From a part of the site picked by hand, which is shown whole, its soft news included.
+    fn is_picked(&self, a: &Article) -> bool {
+        !self.subsites.is_empty() && a.source == Source::Protv && subsites::contains(&a.url, &self.subsites)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BriefingItem {
@@ -355,10 +397,15 @@ pub struct DailyBriefing {
     pub sections: Vec<BriefingSection>,
     pub generated_at: i64,
     pub story_count: usize,
-    /// Stories of that day whose hour nobody printed (old archives): they are only in "Toată ziua".
-    pub without_hour: usize,
     /// Outlets that did not answer: an empty Briefing says nothing about them.
     pub silent: Vec<Source>,
+    /// The chosen outlets by name; None for all of them.
+    pub scope: Option<String>,
+    /// Stories of this window in each part of the Știrile ProTV site.
+    pub subsite_counts: BTreeMap<&'static str, usize>,
+    /// Outlets are still being read, and what is read right now.
+    pub is_loading: bool,
+    pub progress: Option<String>,
 }
 
 impl DailyBriefing {
@@ -369,7 +416,8 @@ impl DailyBriefing {
     /// Clean Markdown for notes, mail or Slack.
     pub fn markdown(&self) -> String {
         let mut lines = vec![format!("# Briefing NewsRO — {} · {}", self.date_title, self.period_label), String::new()];
-        lines.push(format!("_Generat local la {} · {}_", to_local(self.generated_at).format("%H:%M"), counted(self.story_count, "știre", "știri")));
+        let of = self.scope.as_ref().map(|s| format!(" · {s}")).unwrap_or_default();
+        lines.push(format!("_Generat local la {} · {}{of}_", to_local(self.generated_at).format("%H:%M"), counted(self.story_count, "știre", "știri")));
         for section in &self.sections {
             lines.extend([String::new(), format!("## {}", section.title), String::new()]);
             for item in &section.items {
@@ -380,7 +428,7 @@ impl DailyBriefing {
                 lines.push(line);
                 let mut meta = vec![item.sources.iter().map(|s| s.display_name()).collect::<Vec<_>>().join(", ")];
                 if item.source_count > 1 {
-                    meta.push(format!("{} surse", item.source_count));
+                    meta.push(counted(item.source_count, "sursă", "surse"));
                 }
                 if let Some(a) = &item.article.author {
                     meta.push(a.clone());
@@ -435,23 +483,15 @@ fn best_summary(articles: &[&Article], lead: &Article) -> String {
 }
 
 impl DailyBriefingBuilder {
-    pub fn build(&self, stories: &[RankedStory], day: CalendarDay, period: BriefingPeriod, sources: &[Source], now: i64) -> DailyBriefing {
-        let (from, to) = period.window(day);
-        let allowed = |s: Source| sources.is_empty() || sources.contains(&s);
+    pub fn build(&self, stories: &[RankedStory], day: CalendarDay, period: BriefingPeriod, scope: &BriefingScope, now: i64) -> DailyBriefing {
+        // One outlet has the page to itself, so it gets twice the lines.
+        let depth = if scope.sources.len() == 1 { 2 } else { 1 };
+        let is_wanted = |a: &Article| scope.has(a) && (scope.is_picked(a) || !is_soft(a));
         let mut candidates: Vec<(BriefingItem, BriefingDomain)> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
-        let (day_from, day_to) = BriefingPeriod::AllDay.window(day);
-        let mut without_hour = 0;
         for story in stories {
-            let of_day = story.all_articles().filter(|a| a.published_at >= day_from && a.published_at < day_to && a.has_verified_date() && allowed(a.source) && !is_soft(a));
-            // The hour of a story known only to the day is a stand-in, never a reason to call it
-            // morning news.
-            let (placed, unplaced): (Vec<&Article>, Vec<&Article>) = of_day.partition(|a| period == BriefingPeriod::AllDay || a.has_exact_time());
-            let in_window: Vec<&Article> = placed.into_iter().filter(|a| a.published_at >= from && a.published_at < to).collect();
-            if in_window.is_empty() && !unplaced.is_empty() && !is_soft(&story.lead) {
-                without_hour += 1;
-            }
-            if in_window.is_empty() || is_soft(&story.lead) {
+            let in_window: Vec<&Article> = story.all_articles().filter(|a| period.covers(a, day) && is_wanted(a)).collect();
+            if in_window.is_empty() || (is_soft(&story.lead) && !in_window.iter().any(|a| scope.is_picked(a))) {
                 continue;
             }
             // A story split across two clusters must not appear twice.
@@ -490,7 +530,7 @@ impl DailyBriefingBuilder {
                     .then_with(|| b.0.published_at.cmp(&a.0.published_at))
                     .then_with(|| a.0.article.id.cmp(&b.0.article.id))
             });
-            let limit = if domain == BriefingDomain::Altele { self.max_other } else { self.max_per_domain };
+            let limit = depth * if domain == BriefingDomain::Altele { self.max_other } else { self.max_per_domain };
             let mut picked: Vec<BriefingItem> = Vec::new();
             let mut picked_stems: Vec<HashSet<String>> = Vec::new();
             for (item, _) in ranked {
@@ -510,7 +550,21 @@ impl DailyBriefingBuilder {
             }
         }
         let story_count = sections.iter().map(|s| s.items.len()).sum();
-        DailyBriefing { day: day.iso(), date_title: day.long_title(), period, period_label: period.label(), sections, generated_at: now, story_count, without_hour, silent: Vec::new() }
+        let in_window = stories.iter().flat_map(RankedStory::all_articles).filter(|a| period.covers(a, day));
+        DailyBriefing {
+            day: day.iso(),
+            date_title: day.long_title(),
+            period,
+            period_label: period.label(),
+            sections,
+            generated_at: now,
+            story_count,
+            silent: Vec::new(),
+            scope: scope.title(),
+            subsite_counts: subsites::counts(in_window),
+            is_loading: false,
+            progress: None,
+        }
     }
 }
 
@@ -537,7 +591,7 @@ mod tests {
             precision: Some(crate::model::Precision::Minute),
             previous_title: None,
             previous_summary: None,
-            content_updated_at: None, outlet_updated_at: None, has_video: None, video_duration: None, tagged_person: None,
+            content_updated_at: None, outlet_updated_at: None, has_video: None, video_duration: None, tagged_person: None, archived_copy_url: None,
         }
     }
 
@@ -560,7 +614,7 @@ mod tests {
         ];
         let now = bucharest_time(2026, 12, 15, 19, 0, 0).unwrap();
         let stories = rank(&list, &HashMap::new(), now, &RankingConfig::default());
-        DailyBriefingBuilder::default().build(&stories, day(), period, &[], now)
+        DailyBriefingBuilder::default().build(&stories, day(), period, &BriefingScope::default(), now)
     }
 
     #[test]

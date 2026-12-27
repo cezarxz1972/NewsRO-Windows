@@ -10,7 +10,7 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, ACCEPT_LANGUAG
 
 use crate::breaker::{retry_after, Breaker};
 use crate::dates::now_ms;
-use crate::gate::SiteGate;
+use crate::gate::{SiteGate, PACED_BURST};
 use crate::sitemap_cache::Validators;
 
 pub const USER_AGENT: &str =
@@ -21,6 +21,22 @@ pub const MAX_TEXT: usize = 12 * 1024 * 1024;
 
 /// A yearly sitemap is a few megabytes: longer than a page may take.
 const LARGE_FILE: Duration = Duration::from_secs(30);
+
+/// Told until when a page has to wait for its turn.
+pub type OnWait = Arc<dyn Fn(i64) + Send + Sync>;
+
+/// Waits shorter than this are part of the usual pace.
+pub const NOTICEABLE_WAIT: Duration = Duration::from_secs(5);
+
+tokio::task_local! {
+    static ON_WAIT: OnWait;
+}
+
+/// Runs `work`; `tell` hears when one of its pages must wait more than a moment, so that whoever
+/// waits can be told why nothing moves.
+pub async fn telling_waits<T>(tell: OnWait, work: impl std::future::Future<Output = T>) -> T {
+    ON_WAIT.scope(tell, work).await
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum NetError {
@@ -137,9 +153,12 @@ impl Http {
             .pool_idle_timeout(Duration::from_secs(20))
             .pool_max_idle_per_host(2)
             .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                // stirileprotv.ro never leads off its own hosts, and no site leads to protv.md: the
+                // request ends with its 3xx code.
+                let is_own = |u: &reqwest::Url| u.host_str().is_some_and(crate::subsites::is_allowed_host);
                 let is_foreign = |u: &reqwest::Url| u.host_str().is_some_and(crate::protv::is_foreign_host);
-                // stirileprotv.ro never leads to protv.md: the request ends with its 3xx code.
-                if is_foreign(attempt.url()) && !attempt.previous().last().is_some_and(is_foreign) {
+                let from = attempt.previous().last();
+                if (from.is_some_and(is_own) && !is_own(attempt.url())) || (is_foreign(attempt.url()) && !from.is_some_and(is_foreign)) {
                     return attempt.stop();
                 }
                 if attempt.previous().len() > 6 { attempt.error("prea multe redirecționări") } else { attempt.follow() }
@@ -174,13 +193,47 @@ impl Http {
     }
 
     /// Waits for the next free moment of a long reading of this site (see
-    /// [`SiteGate::reserve_paced`]), on top of the pause its robots.txt asks for.
-    pub async fn wait_paced(&self, url: &str) {
-        let wait = self.gate.reserve_paced(url, now_ms());
+    /// [`SiteGate::reserve_paced`]), for room in the site's allowance, leaving `spare` pages of it to
+    /// others, and for the pause its robots.txt asks for.
+    pub async fn wait_paced(&self, url: &str, spare: usize, burst: i64) {
+        /// Gives the turn back when the reading is dropped while it waits.
+        struct Turn<'a>(&'a SiteGate, &'a str, bool);
+        impl Drop for Turn<'_> {
+            fn drop(&mut self) {
+                if !self.2 {
+                    self.0.release_paced(self.1);
+                }
+            }
+        }
+        let wait = self.gate.reserve_paced(url, burst, now_ms());
+        let mut turn = Turn(&self.gate, url, false);
         if !wait.is_zero() {
             tokio::time::sleep(wait).await;
         }
+        loop {
+            let rest = self.gate.pause(url, spare, now_ms());
+            // Nothing is asked of a paused site: the request ends by itself, at once.
+            if rest.is_zero() || self.gate.is_blocked(url) {
+                break;
+            }
+            if rest > NOTICEABLE_WAIT {
+                let _ = ON_WAIT.try_with(|tell| tell(now_ms() + rest.as_millis() as i64));
+            }
+            tokio::time::sleep(rest).await;
+        }
+        turn.2 = true;
+        drop(turn);
         self.wait_turn(url).await;
+    }
+
+    /// The same for a page that only completes what is already shown: false when the site's
+    /// allowance is not free within `patience`, and the page is better read another time.
+    pub async fn wait_paced_briefly(&self, url: &str, spare: usize, patience: Duration) -> bool {
+        if self.gate.pause(url, spare, now_ms()) > patience {
+            return false;
+        }
+        self.wait_paced(url, spare, PACED_BURST).await;
+        true
     }
 
     /// Waits for the pause a site's robots.txt asks for. Callers with a time budget wait here
@@ -248,6 +301,11 @@ impl Http {
         Self::read_capped(self.send(url, force, extra, None).await?, max).await
     }
 
+    /// The same with a limit of its own, for a server that takes its time.
+    pub async fn get_within(&self, url: &str, extra: &[(&str, &str)], limit: Duration, max: usize) -> Result<Vec<u8>, NetError> {
+        Self::read_capped(self.send(url, false, extra, Some(limit)).await?, max).await
+    }
+
     /// The first `max` bytes of a file, whether or not the server honours the range asked for.
     pub async fn get_prefix(&self, url: &str, max: usize) -> Result<Vec<u8>, NetError> {
         let range = format!("bytes=0-{}", max.saturating_sub(1));
@@ -287,6 +345,7 @@ impl Http {
         if !self.breaker.admits(url, true, now_ms()) {
             return Err(NetError::Paused);
         }
+        self.gate.record_request(url, now_ms());
         let turn = self.gate.reserve_page(url, now_ms());
         if !turn.is_zero() {
             tokio::time::sleep(turn).await;
@@ -305,7 +364,7 @@ impl Http {
         }
         let response = Self::go(request).await?;
         if is_browser_check(response.headers()) {
-            self.gate.record_browser_check(url, now_ms());
+            self.gate.record_browser_check(url, response.status().as_u16() == 429, now_ms());
             return Err(NetError::BrowserCheck);
         }
         let status = response.status();

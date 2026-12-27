@@ -4,9 +4,15 @@
 'use strict';
 
 const ALL_TIME = { period: { kind: 'all' }, label: 'Oricând' };
-const freshFilters = () => ({ sources: new Set(), mode: 'all', sort: 'relevance', when: ALL_TIME, videoOnly: false, deep: null, timeline: false, showsOutlets: false });
-/** `data`: the last snapshot. `asked`: rows asked for. `appeared`: rows already reported as seen. */
-const search = { query: '', token: 0, date: null, data: null, asked: 0, appeared: new Set(), footSeen: false, years: null, ...freshFilters() };
+/** `parts`: the chosen parts of the Știrile ProTV site. `typed`: the period read from the text, while the search keeps to it. */
+const freshFilters = () => ({ sources: new Set(), parts: new Set(), mode: 'all', sort: 'relevance', when: ALL_TIME, typed: null, videoOnly: false, deep: null, timeline: false, showsOutlets: false });
+/**
+ * `query`: the text of the field. `words`: what is searched for, without a typed period ("inundații
+ * mai 2012"); none means everything published in it. `read`: what Rust read in the text.
+ * `data`: the last snapshot. `asked`: rows asked for. `appeared`: rows already reported as seen.
+ * `date`: the single day typed instead of words, read by `day` (see days.js).
+ */
+const search = { query: '', words: '', read: null, token: 0, date: null, day: { data: null, error: null, ask: (fresh) => askTypedDay(fresh) }, data: null, asked: 0, appeared: new Set(), footSeen: false, years: null, ...freshFilters() };
 const MODES = [['all', 'Toate'], ['title', 'După titlu'], ['author', 'Autori']];
 const SORTS = [['relevance', 'Relevanță'], ['newest', 'Cele mai noi'], ['oldest', 'Cele mai vechi']];
 let searchDebounce = null;
@@ -18,7 +24,7 @@ function scheduleSearch() {
 }
 
 const selectedSources = () => [...search.sources];
-const searchArgs = () => ({ text: search.query, mode: search.mode, period: search.when.period, sort: search.sort, sources: selectedSources(), videoOnly: search.videoOnly });
+const searchArgs = () => ({ text: search.words, mode: search.mode, period: search.when.period, sort: search.sort, sources: selectedSources(), videoOnly: search.videoOnly, subsites: [...search.parts] });
 const steer = (command) => invoke('research_command', { token: search.token, command }).catch((e) => toast(String(e)));
 
 async function runSearch() {
@@ -28,33 +34,45 @@ async function runSearch() {
   const token = ++search.token;
   if (query !== search.query) search.deep = null;
   search.appeared.clear();
+  forget(search.day);
   Object.assign(search, { query, date: null, data: null, asked: 0 });
   invoke('research_end').catch(() => {});
   if (state.view !== 'search') { state.view = 'search'; highlightNav(); closeReader(); updateAutoRefresh(); }
   $('#scroller').scrollTop = 0;
-  const [detected, years] = await Promise.all([invoke('detect_date', { query }).catch(() => null), search.years ?? invoke('period_years').catch(() => null)]);
+  const known = search.read?.query === query ? search.read : null;
+  const [read, years] = await Promise.all([known ?? invoke('read_search', { query }).catch(() => ({ day: null, period: null, words: query })), search.years ?? invoke('period_years').catch(() => null)]);
   if (token !== search.token) return;
   search.years = years;
-  if (detected) { searchDay(query, detected, token); return; }
+  if (!known) takeText({ ...read, query });
+  if (read.day) {
+    search.date = { ...read.day };
+    if (search.sort === 'relevance' && !read.day.keywords) search.sort = 'newest';
+    render();
+    search.day.ask([]);
+    return;
+  }
   render();
-  dossierButton(query, '#search-dossier');
+  // A period without words is about nothing in particular.
+  if (search.words) dossierButton(search.words, '#search-dossier');
   invoke('research_start', { token, query: searchArgs(), deep: search.deep }).catch((e) => toast(String(e)));
 }
 
+/** A period typed among the words replaces the chosen one, and goes when it is deleted. */
+function takeText(read) {
+  if (read.period) search.when = read.period;
+  else if (search.when === search.typed) search.when = ALL_TIME;
+  Object.assign(search, { read, typed: read.period, words: read.words });
+  // Without words nothing is more relevant than the rest.
+  if (!search.words && search.sort === 'relevance') search.sort = 'newest';
+}
+
 /** A typed day ("14 august 2023") opens the archives of that day. */
-async function searchDay(query, detected, token) {
-  search.date = { title: detected.title, keywords: detected.keywords, loading: true };
-  if (search.sort === 'relevance' && !detected.keywords) search.sort = 'newest';
-  render();
-  let day;
-  try {
-    day = await invoke('date_archive', { query, sources: selectedSources() });
-  } catch (e) {
-    day = { title: detected.title, error: String(e) };
-  }
-  if (token !== search.token) return;
-  search.date = day;
-  render();
+function askTypedDay(fresh) {
+  const { day } = search;
+  return readDay(day, 'date_archive', { query: search.query, sources: selectedSources(), fresh }, () => {
+    search.date = day.data ?? { ...search.date, error: day.error };
+    if (state.view === 'search') render();
+  });
 }
 
 /** The search view was left: nothing goes on behind it, and the next search starts unfiltered. */
@@ -63,7 +81,8 @@ function endSearch() {
   clearTimeout(searchDebounce);
   search.token++;
   search.appeared.clear();
-  Object.assign(search, { query: '', date: null, data: null }, freshFilters());
+  forget(search.day);
+  Object.assign(search, { query: '', words: '', read: null, date: null, data: null }, freshFilters());
   invoke('research_end').catch(() => {});
 }
 
@@ -89,8 +108,29 @@ function filterSearch() {
 
 function setPeriod(when) {
   search.when = when;
+  // "decembrie 2014" at any time: the words themselves are all there is to look for.
+  if (when === ALL_TIME && !search.words) search.words = search.query;
   runSearch();
 }
+
+function pickSearchOutlet(source) {
+  if (source === 'all') search.sources.clear(); else if (!search.sources.delete(source)) search.sources.add(source);
+  // The archives were asked only for the chosen parts of one site: other outlets need a new search.
+  const isOther = search.parts.size && (search.sources.size !== 1 || !search.sources.has('protv'));
+  if (isOther) search.parts.clear();
+  if (search.date || isOther) runSearch(); else filterSearch();
+}
+
+/** The archives of the chosen parts are read on their own; a typed day is already here whole. */
+function pickSearchParts() {
+  if (search.date) { render(); return; }
+  if (search.parts.size) search.sources = new Set(['protv']);
+  drawSearch();
+  clearTimeout(searchDebounce);
+  searchDebounce = setTimeout(runSearch, 450);
+}
+
+const searchTitle = () => (search.words ? `„${search.words}”` : search.when.title ?? `Anul ${search.when.label}`);
 
 /** Everything a journalist signed, at any time. */
 function searchAuthor(name) {
@@ -105,16 +145,21 @@ function searchAuthor(name) {
 /** Untouched parts stay as they are: an open menu or a picture is not rebuilt at every snapshot. */
 function fill(selector, html) {
   const el = $(selector);
-  if (el && el.drawn !== html) { el.innerHTML = html; el.drawn = html; }
+  if (!el || el.drawn === html) return;
+  const at = el.contains(document.activeElement) ? document.activeElement.id : '';
+  el.innerHTML = html;
+  el.drawn = html;
+  // The keyboard stays on the button or field it was on.
+  if (at) document.getElementById(at)?.focus({ preventScroll: true });
 }
 
 const pill = (attributes, isOn, html) => `<button class="pill ${isOn ? 'active' : ''}" aria-pressed="${!!isOn}" ${attributes}>${html}</button>`;
 
-/** One pill per outlet; none chosen means all of them. `name`: the data attribute that is clicked. */
-function outletChips(name, chosen, total = null, count = () => null, isFailed = () => false) {
+/** One pill per outlet; none chosen means all of them. `name`: the data attribute that is clicked. `parts`: the menu beside Știrile ProTV. */
+function outletChips(name, chosen, total = null, count = () => null, isFailed = () => false, parts = '') {
   const n = (x) => (x == null ? '' : ` (${x})`);
   return `<div class="pills" role="group" aria-label="Surse">${pill(`data-${name}="all"`, !chosen.size, `Toate${n(total)}`)}${SOURCE_IDS.map((s) =>
-    pill(`data-${name}="${esc(s)}"${isFailed(s) ? ' title="Arhiva nu a răspuns"' : ''}`, chosen.has(s), `${mark(s)}${esc(SOURCES[s].name)}${n(count(s))}${isFailed(s) ? ' ⚠' : ''}`)).join('')}</div>`;
+    pill(`data-${name}="${esc(s)}"${isFailed(s) ? ' title="Arhiva nu a răspuns"' : ''}`, chosen.has(s), `${mark(s)}${esc(SOURCES[s].name)}${n(count(s))}${isFailed(s) ? ' ⚠' : ''}`) + (s === 'protv' ? parts : '')).join('')}</div>`;
 }
 
 const sortMenu = () => `<select class="select" id="search-sort" aria-label="Sortare">${SORTS.map(([k, label]) => `<option value="${k}" ${search.sort === k ? 'selected' : ''}>${label}</option>`).join('')}</select>`;
@@ -143,17 +188,20 @@ function renderSearch() {
 
 function drawSearch() {
   const d = search.data;
-  const byAuthor = search.mode === 'author';
-  setTitle(byAuthor ? search.query : `„${search.query}”`, `${byAuthor ? 'articolele semnate' : 'în toate arhivele'} · ${search.when.label}`, true);
-  fill('#search-kind', `${byAuthor ? `<span class="date-pill">Autor: ${esc(search.query)}<button id="search-clear" title="Închide filtrul" aria-label="Închide filtrul">✕</button></span>` : ''}${MODES.map(([k, label]) => pill(`data-smode="${k}"`, search.mode === k, label)).join('')}
+  const byAuthor = !!search.words && search.mode === 'author';
+  const where = search.parts.size ? `Știrile ProTV · ${partsTitle(search.parts)}` : !search.words ? 'tot ce s-a publicat' : byAuthor ? 'articolele semnate' : 'în toate arhivele';
+  setTitle(byAuthor ? search.words : searchTitle(), search.words ? `${where} · ${search.when.label}` : where, true);
+  // Without words there is nothing to match, and no single subject to follow day by day.
+  fill('#search-kind', !search.words ? '' : `${byAuthor ? `<span class="date-pill">Autor: ${esc(search.words)}<button id="search-clear" title="Închide filtrul" aria-label="Închide filtrul">✕</button></span>` : ''}${MODES.map(([k, label]) => pill(`data-smode="${k}"`, search.mode === k, label)).join('')}
     <span class="divider"></span>${pill('data-layout="list"', !search.timeline, 'Listă')}${pill('data-layout="timeline"', search.timeline, 'Cronologie')}`);
   const outlet = (s) => d?.outlets.find((o) => o.source === s);
   fill('#search-filters', `${periodBar()}<div class="pills">${pill('id="search-video"', search.videoOnly, `${PLAY}Doar video`)}${pill('id="search-deep" title="Citește mai adânc în arhive: mai multe pagini și anii trecuți"', d?.isDeep ?? search.deep, 'Cercetare profundă')}</div>
-    ${outletChips('ssrc', search.sources, d?.total, (s) => outlet(s)?.count, (s) => outlet(s)?.state === 'failed')}`);
+    ${outletChips('ssrc', search.sources, d?.total, (s) => outlet(s)?.count, (s) => outlet(s)?.state === 'failed', partsButton('search', search.sources, search.parts))}`);
   fill('#search-status', statusHtml(d));
-  $('#search-list').hidden = $('#search-foot').hidden = search.timeline;
-  $('#timeline').hidden = !search.timeline;
-  if (search.timeline) { showSearchTimeline(); return; }
+  const isTimeline = search.timeline && !!search.words;
+  $('#search-list').hidden = $('#search-foot').hidden = isTimeline;
+  $('#timeline').hidden = !isTimeline;
+  if (isTimeline) { showSearchTimeline(); return; }
   drawRows($('#search-list'), d?.articles ?? []);
   fill('#search-foot', footHtml(d));
   if (picking.on) drawTicks();
@@ -188,6 +236,7 @@ function emptyHtml(d) {
   const empty = (title, text, action, label) => `<div class="empty"><strong>${esc(title)}</strong>${esc(text)}<br><button class="btn" ${action}>${label}</button></div>`;
   const silent = failed.find((s) => search.sources.has(s));
   if (silent) return empty(`${SOURCES[silent]?.name} nu a răspuns`, 'Arhiva acestei surse nu a putut fi citită acum.', `data-sretry="${esc(silent)}"`, 'Reîncearcă');
+  if (search.parts.size) return empty('Niciun rezultat', `${partsTitle(search.parts)} nu are nimic pentru această căutare.`, 'id="search-whole-site"', 'Caută pe tot site-ul Știrile ProTV');
   if (search.sources.size) return empty('Niciun rezultat', 'Sursa aleasă nu are nimic pentru această căutare.', 'data-ssrc="all"', 'Caută în toate sursele');
   if (search.videoOnly) return empty('Niciun videoclip', `Nicio știre găsită nu are un videoclip al ei.${unread}`, 'id="search-any"', 'Arată toate știrile');
   if (search.when.period.kind !== 'all') return empty('Niciun rezultat', `Nu am găsit nimic în perioada ${search.when.label}.${unread}`, 'data-year="all"', 'Caută oricând');
@@ -203,7 +252,7 @@ function drawRows(box, articles) {
   const template = document.createElement('template');
   let next = box.firstElementChild;
   for (const a of articles) {
-    const html = row(a, null, search.query);
+    const html = row(a, null, search.words);
     let el = known.get(a.id);
     if (el?.drawn !== html) {
       template.innerHTML = html;
@@ -243,7 +292,7 @@ const seenRows = new IntersectionObserver((entries) => {
 
 function askForMore() {
   const d = search.data;
-  if (!d || !search.footSeen || search.timeline || d.articles.length >= d.found || search.asked > d.articles.length) return;
+  if (!d || !search.footSeen || (search.timeline && search.words) || d.articles.length >= d.found || search.asked > d.articles.length) return;
   search.asked = d.articles.length + 60;
   steer({ kind: 'show', count: search.asked });
 }
@@ -256,11 +305,12 @@ function rowsAskedAgain() {
 
 function showSearchTimeline() {
   // Asked again once the archives are read: they brought more articles.
-  const key = JSON.stringify([searchArgs(), !!search.data?.progress]);
+  const query = { ...searchArgs(), sort: line.oldest ? 'oldest' : 'newest' };
+  const key = JSON.stringify([query, !!search.data?.progress]);
   if (line.query === key && line.data) { if (!$('#timeline').firstElementChild) drawTimeline(); return; }
   if (line.query === key) return;
   line.query = key;
-  loadTimeline({ query: searchArgs() });
+  loadTimeline({ query });
 }
 
 // ---------- "Interval de date…" ----------
@@ -309,10 +359,13 @@ function bindSearch() {
       runSearch();
     } else if (d.year) setPeriod(d.year === 'all' ? ALL_TIME : { period: { kind: 'year', year: Number(d.year) }, label: d.year });
     else if (d.layout) { search.timeline = d.layout === 'timeline'; render(); }
+    else if (d.ssrc) pickSearchOutlet(d.ssrc);
+    else if (d.parts === 'search') openPartsMenu(t, search.parts, () => search.date?.subsiteCounts, pickSearchParts);
     else if (d.sretry) steer({ kind: 'retry', source: d.sretry });
     else switch (t.id) {
       case 'search-range': openPeriodSheet(); break;
       case 'search-video': search.videoOnly = !search.videoOnly; filterSearch(); break;
+      case 'search-whole-site': search.parts.clear(); runSearch(); break;
       case 'search-any': search.videoOnly = false; filterSearch(); break;
       case 'search-deep':
         search.deep = !(search.data?.isDeep ?? search.deep);
@@ -353,23 +406,25 @@ function sortList(list, query) {
   return copy.sort((a, b) => score(b, query) - score(a, query) || b.publishedAt - a.publishedAt);
 }
 
-const STATUS_TEXT = { found: (s) => `${s.count}`, empty: () => 'nimic', failed: () => 'nu a răspuns', unavailable: (s) => s.reason };
-
 function renderDateSearch() {
   const d = search.date;
+  const articles = d.articles && (search.parts.size ? d.articles.filter((a) => isInParts(a, search.parts)) : d.articles);
   const counts = {};
   for (const a of d.articles ?? []) counts[a.source] = (counts[a.source] ?? 0) + 1;
-  const chips = outletChips('ssrc', search.sources, d.articles?.length, (s) => (d.articles ? counts[s] ?? 0 : null));
-  setTitle('Arhivă', d.keywords?.length ? `„${[].concat(d.keywords).join(' ')}”` : '', true);
-  let html = `<div class="search-head"><span class="date-pill">📅 Arhiva: ${esc(d.title)}</span>
+  setTitle('Arhivă', [d.keywords && `„${d.keywords}”`, search.parts.size && `Știrile ProTV · ${partsTitle(search.parts)}`].filter(Boolean).join(' · '), true);
+  const when = `<span class="date-pill">📅 Arhiva: ${esc(d.title)}</span>
     <span class="day-nav"><button class="btn" id="day-prev" ${d.previousQuery ? '' : 'disabled'}>◀ Ziua anterioară</button>
-    <button class="btn" id="day-next" ${d.nextQuery ? '' : 'disabled'}>Ziua următoare ▶</button></span></div>${chips}`;
-  if (d.loading) { $('#page').innerHTML = html + '<div class="skeleton sk-line"></div>'.repeat(8); return; }
-  if (d.error) { $('#page').innerHTML = html + `<p class="notice">${esc(d.error)}</p>`; return; }
-  const notes = Object.entries(d.statuses ?? {}).map(([s, st]) => `<span class="status-note" title="${esc(SOURCES[s]?.name)}">${mark(s)}${esc(STATUS_TEXT[st.state]?.(st) ?? '')}</span>`).join('');
-  html += `<div class="status-notes">${notes}</div>`;
-  const list = sortList(d.articles.filter((a) => !search.sources.size || search.sources.has(a.source)), d.keywords || '');
-  html += `<div class="search-section"><span>${list.length} articole</span><span>${esc(d.title)}</span></div>`;
-  html += list.length ? rows(list.slice(0, 400).map((a) => row(a, null, d.keywords)).join('')) : '<div class="empty"><strong>Niciun articol găsit</strong>Încearcă altă zi sau alte surse.</div>';
-  $('#page').innerHTML = html;
+    <button class="btn" id="day-next" ${d.nextQuery ? '' : 'disabled'}>Ziua următoare ▶</button></span>`;
+  const chips = outletChips('ssrc', search.sources, d.articles?.length, (s) => (d.articles ? counts[s] ?? 0 : null), (s) => isFailure(d.statuses?.[s]), partsButton('search', search.sources, search.parts));
+  let status = '', body = '';
+  if (d.error) status = retryNotice(d.error);
+  else if (!d.articles) body = '<div class="skeleton sk-line"></div>'.repeat(8);
+  else {
+    const list = sortList(articles, d.keywords || '');
+    status = `${dayStatus(d)}
+      <div class="search-section"><span>${counted(list.length, 'articol', 'articole')}</span><span>${esc(d.title)}</span></div>`;
+    body = list.length ? rows(list.slice(0, 400).map((a) => row(a, null, d.keywords)).join(''))
+      : d.isLoading ? '<div class="skeleton sk-line"></div>'.repeat(8) : '<div class="empty"><strong>Niciun articol găsit</strong>Încearcă altă zi sau alte surse.</div>';
+  }
+  dayPage(when, chips, status, body);
 }

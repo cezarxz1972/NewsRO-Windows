@@ -1,5 +1,5 @@
-// NewsRO views and helpers that sit on top of app.js: quick filters, hydration events, Briefing,
-// Ediție pe dată, Settings, the Reader's find bar and the copy / context menus.
+// NewsRO views and helpers that sit on top of app.js: quick filters, hydration events, Settings,
+// the Reader's find bar and the copy / context menus.
 // Loaded BEFORE app.js; everything here only runs on events, after app.js has defined its helpers.
 'use strict';
 
@@ -9,13 +9,14 @@ const softChecked = new Set();
 
 async function refreshSoft(articles) {
   const fresh = articles.filter((a) => !softChecked.has(a.id));
-  if (!fresh.length) return;
+  if (!fresh.length) return false;
   fresh.forEach((a) => softChecked.add(a.id));
   try {
     const [soft, bait] = await Promise.all([invoke('soft_ids', { articles: fresh }), invoke('clickbait_ids', { articles: fresh })]);
     soft.forEach((id) => state.soft.add(id));
     bait.forEach((id) => state.clickbait.add(id));
   } catch { /* the filter simply shows everything */ }
+  return true;
 }
 
 function toggleFilter(key) {
@@ -42,20 +43,21 @@ function resetHydration() { hydrateReset = true; hydrateSent.clear(); }
 function hydrationTargets() {
   const v = state.view;
   // Rust reads the rows of an archive search itself.
-  if (v === 'search') return search.date?.articles ?? [];
-  if (v === 'date') return state.edition.data?.articles ?? [];
   if (v === 'latest') return (state.latest?.items ?? []).slice(0, state.latestShown);
-  return $$('#page [data-id]').slice(0, 60).map((el) => state.lookup.get(el.dataset.id)?.article).filter(Boolean);
+  // In the order of the page: a site may allow only its first stories to be read.
+  const onPage = $$('#page [data-id]').map((el) => state.lookup.get(el.dataset.id)?.article).filter(Boolean);
+  if (v !== 'search' && v !== 'date') return onPage.slice(0, 60);
+  return [...new Map([...onPage, ...((v === 'search' ? search.date : state.edition.data)?.articles ?? [])].map((a) => [a.id, a])).values()];
 }
 
 /** PRIORITY 1: every loaded search / date-edition result and the visible cards. */
 function hydrateVisible(reset = false) {
   if (!state.active || document.visibilityState !== 'visible') return;
   if (reset === true) resetHydration();
-  const fresh = hydrationTargets().filter((a) => !hydrateSent.has(a.id) && (!a.author || !hasTime(a)));
+  const fresh = hydrationTargets().filter((a) => !hydrateSent.has(a.id) && (!a.author || !hasTime(a) || !a.imageUrl));
   if (!fresh.length) return;
   fresh.forEach((a) => hydrateSent.add(a.id));
-  const args = { articles: fresh.slice(0, 400), wanted: null, reset: hydrateReset };
+  const args = { articles: fresh.slice(0, 400), reset: hydrateReset };
   hydrateReset = false;
   invoke('hydrate_visible', args).catch(() => {});
 }
@@ -71,14 +73,9 @@ function patchLists(id, fn) {
   if (state.reader?.article.id === id) fn(state.reader.article);
 }
 
-function applyHydrated({ article, evicted }) {
+function applyHydrated(article) {
   const id = article.id;
   const sel = `[data-id="${CSS.escape(id)}"]`;
-  if (evicted) {
-    if (search.data) search.data.articles = search.data.articles.filter((a) => a.id !== id);
-    $$(`#page ${sel}`).forEach((el) => el.remove());
-    return;
-  }
   const row = state.latest?.items.find((x) => x.id === id);
   const before = row && `${row.publishedAt}|${isUndated(row)}`;
   patchLists(id, (a) => Object.assign(a, {
@@ -110,11 +107,20 @@ function applyHydrated({ article, evicted }) {
     if (el.classList.contains('wire-time')) {
       el.innerHTML = wireTime(a);
     } else {
-      el.innerHTML = a.precision === 'unknown' ? '<span class="verifying">Se verifică data…</span>' : exactView() ? esc(exactWhen(a)) : a.precision === 'day' ? esc(monthShort.format(a.publishedAt)) : esc(ago(a.publishedAt));
+      el.innerHTML = a.precision === 'unknown' ? '<span class="verifying">Se verifică data…</span>' : exactView() ? esc(exactWhen(a)) : a.precision === 'day' ? esc(shortFmt.format(a.publishedAt)) : esc(ago(a.publishedAt));
     }
   });
   $$(`[data-wire-meta="${aid}"]`).forEach((el) => { el.innerHTML = wireMeta(row ?? a); });
   $$(`[data-updated="${aid}"]`).forEach((el) => { el.innerHTML = updatedPill(row ?? a); });
+  // A picture found only on the story's own page.
+  if (a.imageUrl) {
+    $$(`#page .card${sel}:not(:has(.media))`).forEach((el) => el.insertAdjacentHTML('afterbegin', cardPicture(a, el.classList.contains('hero'))));
+    $$(`#page .row.no-thumb${sel}`).forEach((el) => {
+      if (lostPictures.some((p) => p.at === el)) return;
+      el.classList.remove('no-thumb');
+      el.insertAdjacentHTML('beforeend', rowPicture(a));
+    });
+  }
   // A corrected time moves the row to its place.
   if (row && before !== `${row.publishedAt}|${isUndated(row)}`) replaceLatestSoon();
   $$(`#page ${sel} .title, #page ${sel} .wire-title`).forEach((el) => { if (a.title && el.textContent !== a.title && !el.querySelector('mark')) el.textContent = a.title; });
@@ -159,25 +165,47 @@ function onSiteImported({ source, count }) {
 /** The Reader learns the byline from the opened page. */
 function applyAuthor(id, author) {
   const known = state.lookup.get(id);
-  if (known) applyHydrated({ article: { ...known.article, author }, evicted: false });
+  if (known) applyHydrated({ ...known.article, author });
 }
 
 // ---------- Pictures that cannot be shown ----------
+
+/** What puts back the pictures left out of the page: { at, again }. */
+let lostPictures = [];
 
 /** No empty boxes: a row closes over its picture, a card shows the outlet's mark instead. */
 function pictureFailed(img) {
   const small = img.closest('.thumb, .wire-thumb');
   const media = img.closest('.card .media');
+  const lose = (at, again) => { lostPictures = [...lostPictures.filter((p) => p.at.isConnected), { at, again }]; };
   if (small) {
-    small.closest('[data-id]')?.classList.add('no-thumb');
+    const row = small.closest('[data-id]'), next = small.nextSibling;
+    row?.classList.add('no-thumb');
     small.remove();
+    if (row) lose(row, () => { row.classList.remove('no-thumb'); row.insertBefore(small, next?.parentNode === row ? next : null); img.src = img.src; });
   } else if (media) {
     const source = state.lookup.get(media.closest('[data-id]')?.dataset.id)?.article.source;
+    const logo = document.createRange().createContextualFragment(mark(source)).firstElementChild ?? document.createElement('span');
     media.classList.add('blank');
-    img.outerHTML = mark(source);
+    img.replaceWith(logo);
+    lose(media, () => { media.classList.remove('blank'); logo.replaceWith(img); img.src = img.src; });
   } else if (img.matches('.reader-hero, .poster')) img.remove();
   else if (img.closest('.reader-text figure')) img.closest('figure').remove();
   else img.style.visibility = 'hidden';
+}
+
+/**
+ * Online again, maybe on another network: pictures and outlets that failed meanwhile are asked once
+ * more, now or as soon as the window is back.
+ */
+async function connectionReturned() {
+  state.wasOffline = !state.active;
+  if (state.wasOffline) return;
+  await invoke('network_returned').catch(() => {});
+  atRest(() => { for (const p of lostPictures.splice(0)) if (p.at.isConnected) p.again(); });
+  if (!state.failed.size && !state.latest?.failed.length) return;
+  loadFeed(true);
+  if (state.latest) loadLatest();
 }
 
 // ---------- Menus: "•••", copy, right click ----------
@@ -247,7 +275,7 @@ async function openContextMenu(id, x, y) {
     { label: state.read.has(id) ? 'Marchează ca necitit' : 'Marchează ca citit', run: () => markRead(id, !state.read.has(id)) },
     { label: saved ? 'Elimină din salvate' : 'Salvează', run: () => toggleSaved(a) },
     '-',
-    ...(outlets > 1 ? [{ label: `Compară relatările: ${outlets} surse`, run: () => openComparison(id) }] : []),
+    ...(outlets > 1 ? [{ label: `Compară relatările: ${counted(outlets, 'sursă', 'surse')}`, run: () => openComparison(id) }] : []),
     { label: 'Evoluția subiectului', run: () => openTimeline(a) },
     '-',
     { label: 'Copiază citarea', run: () => copyCitation('reference', a) },
@@ -302,7 +330,7 @@ function viewMenu() {
     return [...(v === 'saved' ? [select] : []), { label: 'Exportă toată lista (Markdown)…', run: () => exportShelf(v) },
       ...(v === 'history' ? ['-', { label: 'Șterge istoricul', run: () => invoke('library_clear', { shelf: 'history' }).then(render).catch((err) => toast(String(err))) }] : [])];
   }
-  if (v === 'search') return [...(search.timeline ? [] : [select]), ...(search.date ? [] : [{ label: 'Salvează ca dosar…', run: folderFromSearch }])];
+  if (v === 'search') return [...(search.timeline && search.words && !search.date ? [] : [select]), ...(search.date || !search.words ? [] : [{ label: 'Salvează ca dosar…', run: folderFromSearch }])];
   if (v === 'latest') return [{ label: 'Actualizează singur la 60 s', checked: state.autoRefresh, run: toggleAutoRefresh }];
   if (v.startsWith('folder:')) {
     const f = personal.folders.find((x) => x.id === folderView.id);
@@ -347,7 +375,7 @@ const exportBriefing = (format) => exported(() => {
 });
 
 /** The day as it is on screen: without what the quick filters hide. */
-const exportEdition = (format) => exported(() => invoke('export_review', { articles: state.edition.data.articles.filter((a) => !a.isNoise && passes(a)), format, day: state.edition.day }));
+const exportEdition = (format) => exported(() => invoke('export_review', { articles: editionArticles().filter(passes), format, day: state.edition.day }));
 
 // ---------- Reader: find in article (Ctrl+F) ----------
 
@@ -381,7 +409,7 @@ function closeFind() {
 }
 
 function segElement(seg) {
-  const key = seg.kind === 'title' ? 't' : seg.kind === 'lead' ? 'l' : `b${seg.index}`;
+  const key = seg.kind === 'title' ? 't' : seg.kind === 'lead' ? 'l' : `b${[seg.index].flat().join('.')}`;
   return $(`#reader-body [data-seg="${key}"]`);
 }
 
@@ -439,153 +467,6 @@ function bindFind() {
   });
 }
 
-// ---------- Briefing and Ediție pe dată: any day, any outlets ----------
-
-const FIRST_DAY = '2008-01-01';
-const PERIODS = [['morning', 'Dimineața'], ['evening', 'Seara'], ['allDay', 'Toată ziua']];
-const EDITION_DAYS = [['Ieri', 1, 0], ['Acum o săptămână', 7, 0], ['Acum un an', 0, 1], ['Acum 10 ani', 0, 10]];
-const hourFmt = new Intl.DateTimeFormat('en-GB', { timeZone: 'Europe/Bucharest', hour: '2-digit', hourCycle: 'h23' });
-const currentPeriod = () => (Number(hourFmt.format(Date.now())) < 13 ? 'morning' : 'evening');
-const shiftDay = (iso, days, years = 0) => {
-  const [y, m, d] = iso.split('-').map(Number);
-  return new Date(Date.UTC(y - years, m - 1, d + days)).toISOString().slice(0, 10);
-};
-const clampDay = (day) => [FIRST_DAY, day, isoDay(Date.now())].sort()[1];
-
-/** What was read no longer answers the question: the answer still on its way is dropped too. */
-function forget(p) {
-  p.token++;
-  Object.assign(p, { data: null, error: null });
-}
-
-/** `p`: state.briefing or state.edition. Only the answer to the last question is shown. */
-async function loadPage(p, view, ask) {
-  if (p.loading === p.token) return;
-  const token = p.loading = p.token;
-  // Several outlets picked in a row are asked for once.
-  if (p.isPicking) {
-    p.isPicking = false;
-    await new Promise((r) => { setTimeout(r, 450); });
-    if (p.token !== token) return;
-  }
-  let found;
-  try { found = { data: await ask() }; } catch (e) { found = { error: String(e) }; }
-  if (p.token !== token) return;
-  p.loading = null;
-  Object.assign(p, found);
-  if (state.view === view) render();
-}
-
-function pickOutlet(p, source) {
-  if (source === 'all') p.sources.clear(); else if (!p.sources.delete(source)) p.sources.add(source);
-  forget(p);
-  p.isPicking = true;
-  render();
-}
-
-/** "◀ [day] ▶" */
-const dayPicker = (name, day) => `<span class="day-nav"><button class="btn" id="${name}-prev" title="Ziua anterioară" aria-label="Ziua anterioară" ${day <= FIRST_DAY ? 'disabled' : ''}>◀</button>
-  <span class="date-pill"><input type="date" id="${name}-day" value="${day}" min="${FIRST_DAY}" max="${isoDay(Date.now())}" aria-label="Alege ziua"></span>
-  <button class="btn" id="${name}-next" title="Ziua următoare" aria-label="Ziua următoare" ${day >= isoDay(Date.now()) ? 'disabled' : ''}>▶</button></span>`;
-
-const names = (sources) => sources.map((s) => SOURCES[s]?.name ?? s).join(', ');
-const retryNotice = (text) => `<p class="notice">${esc(text)} <button class="btn" id="page-retry">Reîncearcă</button></p>`;
-
-const briefingDay = () => state.briefing.day ?? isoDay(Date.now());
-
-function reloadBriefing() {
-  forget(state.briefing);
-  if (state.view === 'briefing') render();
-}
-
-function renderBriefing() {
-  const b = state.briefing;
-  b.period ??= currentPeriod();
-  const found = b.data?.briefing;
-  setTitle('Briefing', found ? `${found.dateTitle} · ${found.periodLabel}` : '', true);
-  const head = `<div class="search-head">${dayPicker('brief', briefingDay())}<div class="pills">${PERIODS.map(([k, label]) => pill(`data-period="${k}"`, b.period === k, label)).join('')}</div></div>
-    ${outletChips('bsrc', b.sources)}`;
-  const page = $('#page');
-  if (b.error) { page.innerHTML = head + retryNotice(b.error); return; }
-  if (!found) {
-    page.innerHTML = head + '<div class="skeleton sk-line"></div>'.repeat(8);
-    loadPage(b, 'briefing', () => invoke('get_briefing', { day: b.day, period: b.period, sources: [...b.sources] }));
-    return;
-  }
-  const silent = found.silent.length ? retryNotice(`${found.silent.length === 1 ? 'Nu a răspuns' : 'Nu au răspuns'}: ${names(found.silent)}.`) : '';
-  const hourless = found.withoutHour && b.period !== 'allDay'
-    ? `<p class="notice">${counted(found.withoutHour, 'știre din această zi nu are', 'știri din această zi nu au')} ora publicării. <button class="btn" data-period="allDay">Arată toată ziua</button></p>` : '';
-  if (!found.sections.length) { page.innerHTML = `${head}${silent}${hourless}<div class="empty"><strong>Nicio știre în acest interval</strong>Alege altă perioadă, altă zi sau alte surse.</div>`; return; }
-  page.innerHTML = head + silent + found.sections.map((s) => `<h2 class="section-title">${esc(s.title)}</h2><div class="brief">${s.items.map((it) => {
-    remember(it.article);
-    return `<button class="brief-item ${state.read.has(it.article.id) ? 'read' : ''}" data-id="${esc(it.article.id)}"><span class="brief-time">${esc(it.time ?? '—')}</span>
-      <span><strong>${esc(it.headline)}</strong>${it.summary ? `<span class="brief-sum">${esc(it.summary)}</span>` : ''}
-      <span class="brief-src">${it.sources.map(mark).join('')}${it.sourceCount > 1 ? `${it.sourceCount} surse` : esc(SOURCES[it.sources[0]]?.name ?? '')}</span></span></button>`;
-  }).join('')}</div>`).join('') + hourless;
-}
-
-function setEdition(day) {
-  state.edition.day = clampDay(day);
-  reloadEdition();
-}
-
-function reloadEdition() {
-  forget(state.edition);
-  state.edition.shown = 120;
-  if (state.view === 'date') render();
-}
-
-async function askEdition() {
-  const { day, sources } = state.edition;
-  const data = await invoke('date_archive', { query: day, sources: [...sources] });
-  await refreshSoft(data.stories.flatMap((s) => [s.lead, ...s.related]));
-  if (state.view === 'date') resetHydration();
-  return data;
-}
-
-const monthLong = new Intl.DateTimeFormat('ro-RO', { month: 'long', timeZone: 'UTC' });
-
-function renderEdition() {
-  const e = state.edition;
-  e.day ??= isoDay(Date.now());
-  const d = e.data;
-  const [yy, mm, dd] = e.day.split('-').map(Number);
-  setTitle(`Știri ${dd} ${cap(monthLong.format(Date.UTC(yy, mm - 1, dd)))} ${yy}`, d ? d.title : '', true);
-  const statuses = d?.statuses ?? {};
-  const counts = {};
-  for (const a of d?.articles ?? []) if (!a.isNoise) counts[a.source] = (counts[a.source] ?? 0) + 1;
-  const head = `<div class="search-head">${dayPicker('edition', e.day)}
-    <div class="pills">${EDITION_DAYS.map(([label, days, years]) => `<button class="pill" data-edition-shift="${days}" data-years="${years}">${label}</button>`).join('')}</div></div>
-    ${outletChips('esrc', e.sources, d && Object.values(counts).reduce((n, x) => n + x, 0), (s) => (statuses[s] ? counts[s] ?? 0 : null), (s) => statuses[s]?.state === 'failed')}`;
-  const page = $('#page');
-  if (e.error) { page.innerHTML = head + retryNotice(e.error); return; }
-  if (!d) { page.innerHTML = head + skeleton(); loadPage(e, 'date', askEdition); return; }
-  const failed = Object.keys(statuses).filter((s) => statuses[s].state === 'failed');
-  const silent = failed.length ? retryNotice(`${failed.length === 1 ? 'Nu a răspuns' : 'Nu au răspuns'}: ${names(failed)}.`) : '';
-  const partial = Object.keys(statuses).filter((s) => statuses[s].state === 'unavailable').map((s) => `${SOURCES[s]?.name}: ${statuses[s].reason}`);
-  const notes = silent + (partial.length ? `<p class="notice">${esc(partial.join(' · '))}</p>` : '');
-  const stories = d.stories.filter((s) => !s.lead.isNoise && passes(s.lead));
-  let html = head + filterBar() + notes;
-  if (!stories.length) { page.innerHTML = html + '<div class="empty"><strong>Nicio știre găsită</strong>Încearcă altă zi sau alte surse.</div>'; return; }
-  const used = new Set();
-  const top = stories.slice(0, 7);
-  top.forEach((s) => used.add(s));
-  html += `<h2 class="section-title accent">Cele mai importante</h2><div class="top-grid">${card(top[0].lead, top[0], true)}<div class="side">${top.slice(1, 3).map((s) => card(s.lead, s)).join('')}</div></div>`;
-  if (top.length > 3) html += `<div class="grid" style="margin-top:16px">${top.slice(3, 7).map((s) => card(s.lead, s)).join('')}</div>`;
-  for (const [cat, label] of Object.entries(CATEGORIES)) {
-    const list = stories.filter((s) => !used.has(s) && s.lead.category === cat).slice(0, 4);
-    if (!list.length) continue;
-    list.forEach((s) => used.add(s));
-    html += `<h2 class="section-title">${esc(label)}</h2><div class="grid">${list.map((s) => card(s.lead, s)).join('')}</div>`;
-  }
-  const rest = stories.filter((s) => !used.has(s));
-  if (rest.length) {
-    html += `<h2 class="section-title">Toate știrile zilei</h2>${rows(rest.slice(0, e.shown).map((s) => row(s.lead, s)).join(''))}`;
-    if (rest.length > e.shown) html += `<button class="more-btn" id="edition-more">Mai multe (${rest.length - e.shown})</button>`;
-  }
-  page.innerHTML = html;
-}
-
 // ---------- Settings: Stocare & Curățare automată ----------
 
 const mb = (b) => `${(b / 1048576).toFixed(b < 10485760 ? 1 : 0)} MB`;
@@ -617,7 +498,7 @@ async function renderSettings() {
       ${bar('Cache WebView2', u.webBytes)}
       <div class="stor-row total"><span>Total</span><span>${mb(u.totalBytes)} din ${u.limitMb} MB</span></div>
       <div class="stor-meter"><span style="width:${Math.min(100, (u.totalBytes / (u.limitMb * 1048576)) * 100).toFixed(1)}%"></span></div>
-      <p class="notice">${u.index.articles} articole indexate · ${u.index.withBody} cu text integral · ${u.index.saved} salvate (nu se șterg niciodată)</p>
+      <p class="notice">${counted(u.index.articles, 'articol', 'articole')} în index · ${u.index.withBody} cu text integral · ${u.index.saved} salvate (nu se șterg niciodată)</p>
       <div class="status-notes">${perSource}</div>
     </div>
     <h2 class="section-title">Curățare automată</h2>
@@ -627,6 +508,7 @@ async function renderSettings() {
       <p class="notice">Se rulează la pornire (după 5 secunde) și când fereastra se ascunde sau se închide; nu rulează în Battery Saver decât peste 120% din limită. Articolele salvate, siglele proprii, sursele proprii, regulile de alertă și setările nu se șterg niciodată.${u.lastCleanup ? ` Ultima curățare: ${esc(cap(longFmt.format(u.lastCleanup)))}.` : ''}</p>
       <div><button class="btn primary" id="clean-now">Curăță cache-ul acum</button></div>
     </div>
+    ${gatheredSettings()}
     <h2 class="section-title">Index local</h2>
     <div class="card-flat form">
       <p class="notice">Adaugă în indexul local titlurile ultimelor 14 zile din arhivele publicațiilor, pentru căutare offline mai departe în timp.</p>
@@ -650,19 +532,10 @@ function onExtendProgress(p) {
 function bindViewControls() {
   bindMenu();
   document.addEventListener('click', async (e) => {
-    const t = e.target.closest('button, [data-period], [data-edition-shift]');
+    const t = e.target.closest('button');
     if (!t) return;
     if (t.dataset.siteCheck) { invoke('open_site_check', { source: t.dataset.siteCheck }).catch((err) => toast(String(err))); return; }
-    if (t.dataset.period) { state.briefing.period = t.dataset.period; reloadBriefing(); return; }
-    if (t.dataset.editionShift) { setEdition(shiftDay(isoDay(Date.now()), -Number(t.dataset.editionShift), Number(t.dataset.years))); return; }
-    if (t.dataset.bsrc) { pickOutlet(state.briefing, t.dataset.bsrc); return; }
-    if (t.dataset.esrc) { pickOutlet(state.edition, t.dataset.esrc); return; }
     switch (t.id) {
-      case 'brief-prev': case 'brief-next': state.briefing.day = clampDay(shiftDay(briefingDay(), t.id === 'brief-next' ? 1 : -1)); reloadBriefing(); break;
-      case 'edition-prev': setEdition(shiftDay(state.edition.day, -1)); break;
-      case 'edition-next': setEdition(shiftDay(state.edition.day, 1)); break;
-      case 'edition-more': state.edition.shown += 200; render(); break;
-      case 'page-retry': if (state.view === 'date') reloadEdition(); else reloadBriefing(); break;
       case 'clean-now': {
         t.disabled = true;
         const r = await invoke('clean_cache_now').catch((err) => { toast(String(err)); return null; });
@@ -678,13 +551,7 @@ function bindViewControls() {
   });
   document.addEventListener('change', async (e) => {
     const id = e.target.id;
-    // A year typed digit by digit is a real date long before it is the wanted one.
-    if (id === 'brief-day' || id === 'edition-day') {
-      if (!e.target.value || !e.target.validity.valid) return;
-      if (id === 'edition-day') setEdition(e.target.value);
-      else { state.briefing.day = e.target.value; reloadBriefing(); }
-    }
-    else if (id === 'set-interval') state.storage = await invoke('set_storage_settings', { interval: e.target.value }).catch(() => state.storage);
+    if (id === 'set-interval') state.storage = await invoke('set_storage_settings', { interval: e.target.value }).catch(() => state.storage);
     else if (id === 'set-limit') { state.storage = await invoke('set_storage_settings', { limitMb: Number(e.target.value) }).catch(() => state.storage); renderSettings(); }
   });
 }

@@ -13,6 +13,11 @@ const PREFIXES: &[&str] = &[
 
 const TRIM: &[char] = &[' ', ':', '-', '–', '—', '|', ',', '\t', '\n'];
 const EDGE: &[char] = &[' ', ',', '.', ';', ':', '-', '–', '—', '\t', '\n'];
+/// What stands where a name would on pages without one (Digi24 until 2020: "Data publicării: 26.05.2014 23:48").
+const DATE_LABELS: &[&str] = &["data publicarii", "data actualizarii", "data articolului", "ultima actualizare", "publicat", "actualizat"];
+/// What follows a name: "publicat la 12:00", "Data actualizării: …", or a date alone.
+static TAIL: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?is)\s(?:publicat\b|actualizat\b|data (?:public|actualiz)[aă]rii).*$|[,\s]+\d{1,2}[./ ]\S+[./ ]\d{4}.*$").unwrap());
 
 pub fn normalize_author(raw: &str) -> Option<String> {
     let mut name = plain_text(raw);
@@ -44,11 +49,8 @@ pub fn normalize_author(raw: &str) -> Option<String> {
     if let Some(cut) = name.find(['|', '•']) {
         name.truncate(cut);
     }
-    if let Some(pos) = name.to_lowercase().find(" publicat") {
-        // Only cut when the lowercase offset maps to the same byte offset (ASCII prefix).
-        if name.is_char_boundary(pos) {
-            name.truncate(pos);
-        }
+    if let Some(tail) = TAIL.find(&name) {
+        name.truncate(tail.start());
     }
     let name = collapse_whitespace(name.trim_matches(EDGE));
     let len = name.chars().count();
@@ -65,8 +67,9 @@ pub fn normalize_author(raw: &str) -> Option<String> {
     if name.split(' ').count() > 8 {
         return None;
     }
-    // "Data publicării: 01.09.2020 16:52" where older pages have no byline.
-    if name.chars().filter(char::is_ascii_digit).count() >= 6 || lower.starts_with("data public") || lower.starts_with("data actualiz") {
+    let folded = normalize(&name);
+    let is_label = |label: &&str| folded.strip_prefix(*label).is_some_and(|rest| !rest.starts_with(char::is_alphanumeric));
+    if name.chars().filter(char::is_ascii_digit).count() >= 6 || DATE_LABELS.iter().any(is_label) {
         return None;
     }
     if name.chars().all(|c| c.is_ascii_digit() || c.is_ascii_punctuation() || c.is_whitespace()) {
@@ -113,8 +116,13 @@ mod tests {
 
     #[test]
     fn a_printed_date_is_nobodys_name() {
-        assert_eq!(normalize_author("Data publicării: 01.09.2020 16:52"), None);
-        assert_eq!(normalize_author("Data publicării"), None);
+        for label in ["Data publicării: 01.09.2020 16:52", "Data publicării", "Data actualizării: 27.05.2019 20:25", "Data actualizarii", "Publicat: 12.12.2026 10:00", "Ultima actualizare 5 mai 2014"] {
+            assert_eq!(normalize_author(label), None, "{label}");
+        }
+        for signed in ["Ion Pop Data actualizării: 27.05.2019 20:25", "Ion Pop 12.12.2026", "Ion Pop, 5 decembrie 2023 14:20", "Ion Pop Publicat la 10:00"] {
+            assert_eq!(normalize_author(signed).as_deref(), Some("Ion Pop"), "{signed}");
+        }
+        assert_eq!(normalize_author("Publicațiile Flacăra").as_deref(), Some("Publicațiile Flacăra"));
         assert_eq!(normalize_author("Redacția Digi24").as_deref(), Some("Redacția Digi24"));
     }
 

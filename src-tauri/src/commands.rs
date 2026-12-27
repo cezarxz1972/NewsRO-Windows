@@ -2,21 +2,20 @@
 //! Results are plain serde structs (camelCase JSON); no network request ever leaves WebView2,
 //! so there are no CORS issues.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use newsro_core::dates::CalendarDay;
-use std::sync::atomic::Ordering;
-
-use newsro_core::briefing::{BriefingPeriod, DailyBriefing};
 use newsro_core::citation::{self, ExportEntry};
+use newsro_core::dates::CalendarDay;
+use newsro_core::day_archive::Stopper;
 use newsro_core::finder::Match;
-use newsro_core::hygiene::Wanted;
 use newsro_core::maintenance::{AutoClearInterval, MaintenanceReport, StorageLimit, StorageUsage};
 use newsro_core::model::{Article, ArticleVideo, ExtractedArticle, Source, VideoKind};
-use newsro_core::service::{DateArchiveResult, Engine, FeedResult, HydrationUpdate, LatestResult};
+use newsro_core::service::{Engine, FeedResult, LatestResult};
 use newsro_core::store::Shelf;
 use newsro_core::video::{is_hls, observator};
-use serde::{Deserialize, Serialize};
+use newsro_core::wayback::Snapshot;
+use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 
 use crate::power::{self, PowerStatus};
@@ -39,8 +38,8 @@ fn spawn_sweep(app: &AppHandle, engine: &Arc<Engine>) {
     let (app, engine) = (app.clone(), engine.clone());
     tauri::async_runtime::spawn(async move {
         engine
-            .sweep_authors(120, move |u| {
-                let _ = app.emit("hydrated", u);
+            .sweep_authors(120, || power::status().allows_background(), move |a| {
+                let _ = app.emit("hydrated", a);
             })
             .await;
     });
@@ -65,28 +64,19 @@ pub async fn get_latest(app: AppHandle, state: State<'_, AppState>) -> CmdResult
     Ok(latest)
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WantedArg {
-    /// "author" or "topic".
-    pub kind: String,
-    pub text: String,
-}
-
 /// PRIORITY 1: hydrate the articles the user is looking at (visible cards, every loaded search /
 /// date-edition result). `reset` cancels the previous generation (query or view changed).
 #[tauri::command]
-pub fn hydrate_visible(app: AppHandle, state: State<'_, AppState>, articles: Vec<Article>, wanted: Option<WantedArg>, reset: Option<bool>) {
+pub fn hydrate_visible(app: AppHandle, state: State<'_, AppState>, articles: Vec<Article>, reset: Option<bool>) {
     let engine = state.engine.clone();
     if reset.unwrap_or(false) {
         state.hydration_epoch.store(engine.begin_hydration(), Ordering::SeqCst);
     }
     let epoch = state.hydration_epoch.load(Ordering::SeqCst);
-    let wanted = wanted.map(|w| if w.kind == "author" { Wanted::Author(w.text) } else { Wanted::Topic(w.text) });
     tauri::async_runtime::spawn(async move {
         engine
-            .hydrate(articles, wanted, epoch, move |u| {
-                let _ = app.emit("hydrated", u);
+            .hydrate(articles, epoch, move |a| {
+                let _ = app.emit("hydrated", a);
             })
             .await;
     });
@@ -109,30 +99,11 @@ pub fn check_edits(app: AppHandle, state: State<'_, AppState>, articles: Vec<Art
     }
     tauri::async_runtime::spawn(async move {
         engine
-            .check_edits(articles, move |u| {
-                let _ = app.emit("hydrated", u);
+            .check_edits(articles, move |a| {
+                let _ = app.emit("hydrated", a);
             })
             .await;
     });
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DetectedDate {
-    pub day: String,
-    pub title: String,
-    pub keywords: String,
-}
-
-#[tauri::command]
-pub fn detect_date(query: String) -> Option<DetectedDate> {
-    Engine::detect_date(&query).map(|q| DetectedDate { day: q.day.iso(), title: q.day.title(), keywords: q.keywords })
-}
-
-#[tauri::command]
-pub async fn date_archive(state: State<'_, AppState>, query: String, sources: Option<Vec<String>>) -> CmdResult<DateArchiveResult> {
-    let parsed = Engine::detect_date(&query).ok_or_else(|| "Data nu a fost recunoscută.".to_string())?;
-    Ok(state.engine.date_archive(&parsed, &self::sources(sources)).await)
 }
 
 #[derive(Serialize)]
@@ -142,16 +113,19 @@ pub struct OpenedPayload {
     pub updated: Option<Article>,
     pub saved: bool,
     pub offline: bool,
+    /// The copy on web.archive.org the text was read from, when the site no longer has the page.
+    pub archived: Option<Snapshot>,
 }
 
 #[tauri::command]
 pub async fn get_article(app: AppHandle, state: State<'_, AppState>, url: String, title: Option<String>, summary: Option<String>) -> CmdResult<OpenedPayload> {
     let opened = state.engine.article(&url, title.as_deref().unwrap_or(""), summary.as_deref().unwrap_or("")).await?;
     if let Some(a) = &opened.updated {
-        let _ = app.emit("hydrated", HydrationUpdate { article: a.clone(), evicted: false });
+        let _ = app.emit("hydrated", a);
     }
     let saved = opened.updated.as_ref().map(|a| state.engine.store().contains(Shelf::Saved, &a.id).unwrap_or(false)).unwrap_or(false);
-    Ok(OpenedPayload { content: opened.content.as_ref().clone(), updated: opened.updated, saved, offline: opened.offline })
+    let archived = opened.content.archived_copy_url.as_deref().and_then(Snapshot::of_copy);
+    Ok(OpenedPayload { content: opened.content.as_ref().clone(), updated: opened.updated, saved, offline: opened.offline, archived })
 }
 
 #[tauri::command]
@@ -175,34 +149,7 @@ pub fn read_ids(state: State<'_, AppState>) -> Vec<String> {
     state.engine.store().read_ids(5000).map(|s| s.into_iter().collect()).unwrap_or_default()
 }
 
-// ---------- Briefing, citations, Markdown export ----------
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BriefingView {
-    pub briefing: DailyBriefing,
-    pub markdown: String,
-}
-
-#[tauri::command]
-pub async fn get_briefing(state: State<'_, AppState>, day: Option<String>, period: Option<BriefingPeriod>, sources: Option<Vec<String>>) -> CmdResult<BriefingView> {
-    let now = newsro_core::dates::now_ms();
-    let day = match day {
-        Some(d) => Engine::detect_date(&d).map(|q| q.day).ok_or_else(|| "Data nu a fost recunoscută.".to_string())?,
-        None => CalendarDay::containing(now),
-    };
-    let period = period.unwrap_or_else(|| BriefingPeriod::current(now));
-    let turn = state.briefing_turn.fetch_add(1, Ordering::SeqCst) + 1;
-    let briefing = state.engine.briefing(day, period, &self::sources(sources)).await;
-    let markdown = briefing.markdown();
-    let mut shown = state.briefing.lock().unwrap_or_else(|e| e.into_inner());
-    // A slow old day never takes the place of the one asked for after it.
-    if shown.as_ref().is_none_or(|(at, _)| *at < turn) {
-        *shown = Some((turn, briefing.clone()));
-    }
-    drop(shown);
-    Ok(BriefingView { markdown, briefing })
-}
+// ---------- Citations, Markdown export ----------
 
 /// Text for `Ctrl+Shift+C`: kind = "reference" | "link" | "text".
 #[tauri::command]
@@ -277,23 +224,32 @@ struct ExtendProgress {
 /// "Extinde indexul local (ultimele pagini)": progress arrives as `extend-progress` events.
 #[tauri::command]
 pub async fn extend_index_start(app: AppHandle, state: State<'_, AppState>, days: Option<u32>) -> CmdResult<usize> {
-    state.extend_cancel.store(false, Ordering::SeqCst);
-    let cancel = state.extend_cancel.clone();
+    static RUNS: AtomicU64 = AtomicU64::new(0);
+    let run = RUNS.fetch_add(1, Ordering::SeqCst);
+    let (stopper, stop) = Stopper::new();
+    // A run still going gives way to the new one.
+    if let Some((_, running)) = state.extending.lock().unwrap_or_else(|e| e.into_inner()).replace((run, stopper)) {
+        running.stop();
+    }
     let days = days.unwrap_or(14).clamp(1, 60);
-    let progress_app = app.clone();
-    let added = state
-        .engine
-        .extend_index(days, &cancel, move |day, days, added| {
-            let _ = progress_app.emit("extend-progress", ExtendProgress { day, days, added, done: false });
-        })
-        .await;
-    let _ = app.emit("extend-progress", ExtendProgress { day: days, days, added, done: true });
+    let tell = |day, added, done| {
+        let _ = app.emit("extend-progress", ExtendProgress { day, days, added, done });
+    };
+    let added = state.engine.extend_index(days, &stop, |day, _, added| tell(day, added, false)).await;
+    tell(days, added, true);
+    {
+        let mut extending = state.extending.lock().unwrap_or_else(|e| e.into_inner());
+        extending.take_if(|(at, _)| *at == run);
+    }
+    crate::reading_ended(&app);
     Ok(added)
 }
 
 #[tauri::command]
 pub fn extend_index_cancel(state: State<'_, AppState>) {
-    state.extend_cancel.store(true, Ordering::SeqCst);
+    if let Some((_, running)) = state.extending.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        running.stop();
+    }
 }
 
 #[tauri::command]
@@ -436,6 +392,12 @@ pub fn open_external(app: AppHandle, url: String) -> CmdResult<()> {
         return Err("Adresă nepermisă.".into());
     }
     app.opener().open_url(parsed.as_str(), None::<&str>).map_err(|e| e.to_string())
+}
+
+/// Online again: outlets and pictures that failed meanwhile may be asked at once.
+#[tauri::command]
+pub fn network_returned(state: State<'_, AppState>) {
+    state.engine.network_returned();
 }
 
 /// The frontend reports page visibility too (e.g. the window is covered or on another desktop).

@@ -164,6 +164,7 @@ const extraSettings = () => `<h2 class="section-title">Sincronizare</h2><div cla
 function refreshSettings() {
   refreshHealth();
   steerSync('sync_status');
+  refreshGathered();
 }
 
 async function refreshHealth() {

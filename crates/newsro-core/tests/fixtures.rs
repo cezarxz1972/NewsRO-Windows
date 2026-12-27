@@ -213,9 +213,11 @@ fn reader_metadata_dates_and_authors() {
 #[test]
 fn readability_fallback_and_garbage() {
     let p = "Acesta este un paragraf lung de test care descrie un eveniment important petrecut astăzi în oraș, cu multe detalii utile pentru cititor.";
+    let q = "Al doilea vorbește despre altceva: drumarii au închis două benzi ale autostrăzii, iar șoferii așteaptă de câteva ore într-o coloană de zece kilometri.";
+    let r = "Ultimul spune ce urmează: ministrul transporturilor vine mâine dimineață la fața locului, iar circulația se reia cel mai devreme miercuri seara.";
     let html = format!(
         "<html><head><title>T</title><meta property=\"og:title\" content=\"Titlu generic\"></head><body><div class=\"menu\"><p>Acasă</p></div>\
-         <div class=\"banner-top\"><p>Reclamă mare aici</p></div><div class=\"story\"><p>{p}</p><p>{p}</p><p>{p}</p></div><script>var ad = 1;</script></body></html>"
+         <div class=\"banner-top\"><p>Reclamă mare aici</p></div><div class=\"story\"><p>{p}</p><p>{q}</p><p>{r}</p></div><script>var ad = 1;</script></body></html>"
     );
     let a = extract_article(&html, "https://example.ro/a", "", "");
     assert_eq!(a.title, "Titlu generic");

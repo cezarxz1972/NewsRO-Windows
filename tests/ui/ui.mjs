@@ -92,9 +92,9 @@ await check('A Briefing of any day, from any outlets', async (page) => {
   await page.click('[data-period="allDay"]');
   await page.click('[data-bsrc="protv"]');
   await page.click('[data-bsrc="hotnews"]');
-  await until(page, () => document.querySelector('.brief-item') && backend.asked('get_briefing').at(-1).sources.length === 2);
-  same((await asked(page, 'get_briefing')).at(-1), { day: '2014-05-03', period: 'allDay', sources: ['protv', 'hotnews'] }, 'question');
-  same((await asked(page, 'get_briefing')).filter((q) => q.sources.length === 1).length, 0, 'questions while still choosing');
+  await until(page, () => document.querySelector('.brief-item') && backend.asked('get_briefing').at(-1).question.sources.length === 2);
+  same((await asked(page, 'get_briefing')).at(-1).question, { day: '2014-05-03', period: 'allDay', sources: ['protv', 'hotnews'], subsites: [], fresh: [] }, 'question');
+  same((await asked(page, 'get_briefing')).filter(({ question }) => question.sources.length === 1).length, 0, 'questions while still choosing');
   await shot(page, 'briefing');
   await choose(page, '#view-more', 'Exportă pentru Excel');
   const { generatedAt } = await page.evaluate(() => state.briefing.data.briefing);
@@ -119,7 +119,7 @@ await check('A slow old answer never replaces the newest', async (page) => {
   await page.evaluate(() => { setEdition('2012-01-01'); setEdition('2013-02-02'); });
   await until(page, () => state.edition.data?.day === '2013-02-02');
   await page.waitForTimeout(700);
-  same(await page.evaluate(() => [state.edition.data.day, document.querySelector('#view-subtitle').textContent]), ['2013-02-02', 'Ziua 2013-02-02'], 'edition');
+  same(await page.evaluate(() => [state.edition.data.day, document.querySelector('#view-title').textContent]), ['2013-02-02', 'Știri 2 Februarie 2013'], 'edition');
 });
 
 await check('An edition of any day, from any outlets', async (page) => {
@@ -140,6 +140,110 @@ await check('An edition of any day, from any outlets', async (page) => {
   const before = (await asked(page, 'date_archive')).length;
   await page.evaluate(() => { const f = document.querySelector('#edition-day'); f.value = '0201-05-03'; f.dispatchEvent(new Event('change', { bubbles: true })); });
   same((await asked(page, 'date_archive')).length, before, 'requests for year 201');
+});
+
+await check('A day is shown while it is read, and "Oprește" keeps what was found', async (page) => {
+  await page.evaluate(() => { backend.answers.date_archive = backend.slowDay; });
+  await view(page, 'date');
+  await page.waitForSelector('#day-stop');
+  await page.waitForSelector('#page .card');
+  same(await page.textContent('#day-status [role="status"]'), 'Arhivă Știrile ProTV · 14 mai 2012 · pagina 10118 · 18 articole găsite', 'progress');
+  await shot(page, 'editie-se-citeste');
+  // The date can be changed from the keyboard meanwhile.
+  await page.focus('#edition-prev');
+  await page.keyboard.press('Enter');
+  await until(page, () => backend.asked('date_archive').length === 2);
+  same(await page.evaluate(() => document.activeElement.id), 'edition-prev', 'focus');
+  await page.waitForSelector('#day-stop');
+  await page.click('#day-stop');
+  await page.waitForSelector('#page-retry');
+  same([await page.locator('#day-stop').count(), await page.textContent('#day-status .notice')], [0, 'Citită doar în parte: Știrile ProTV. Reîncearcă'], 'after the stop');
+  await page.click('#page-retry');
+  await until(page, () => backend.asked('date_archive').length === 3);
+  same((await asked(page, 'date_archive')).at(-1).fresh, ['protv'], 'asked again');
+});
+
+await check('A day is read behind a hidden window, and goes on after the computer slept', async (page) => {
+  await page.evaluate(() => { backend.answers.date_archive = backend.slowDay; });
+  await view(page, 'date');
+  await page.waitForSelector('#day-stop');
+  await page.evaluate(() => { backend.emit('app-active', false); backend.finish(); });
+  await until(page, () => !state.edition.reading && !state.edition.data.isLoading);
+  same([(await asked(page, 'date_archive')).length, (await asked(page, 'day_stop')).length], [1, 0], 'hidden');
+  await page.evaluate(() => backend.emit('app-active', true));
+  same((await asked(page, 'date_archive')).length, 1, 'read once');
+  await page.click('#edition-prev');
+  await until(page, () => state.edition.data?.isLoading);
+  await page.evaluate(() => backend.interrupt());
+  await until(page, () => state.edition.mustGoOn);
+  same((await asked(page, 'date_archive')).length, 2, 'requests while asleep');
+  await page.evaluate(() => backend.emit('awake', null));
+  await until(page, () => backend.asked('date_archive').length === 3);
+  same((await asked(page, 'date_archive')).at(-1).fresh, ['protv'], 'only what is missing');
+});
+
+await check('An outlet that refuses says why, and is asked again', async (page) => {
+  await page.evaluate(() => {
+    const whole = backend.answers.date_archive;
+    backend.answers.date_archive = (args) => ({ ...whole(args), statuses: { digi24: { state: 'found', count: 5 }, protv: { state: 'refused', reason: 'site-ul cere o verificare în browser; NewsRO revine după 05:53', count: 3 } } });
+  });
+  await view(page, 'date');
+  await page.waitForSelector('#page-retry');
+  same(await page.textContent('#day-status .notice'), 'Știrile ProTV: site-ul cere o verificare în browser; NewsRO revine după 05:53. Reîncearcă', 'the reason');
+  await page.click('#page-retry');
+  await until(page, () => backend.asked('date_archive').length === 2);
+  same((await asked(page, 'date_archive')).at(-1).fresh, ['protv'], 'asked again');
+});
+
+await check('Pictures that failed are tried again once the network is back', async (page) => {
+  let isOffline = true;
+  await page.route('http://thumb.localhost/**', (route) => (isOffline ? route.fulfill({ status: 404 }) : route.fallback()));
+  await view(page, 'latest');
+  await page.waitForSelector('#page .wire-item.no-thumb');
+  await view(page, 'today');
+  await page.waitForSelector('#page .card .media.blank');
+  isOffline = false;
+  await page.evaluate(() => { backend.emit('app-active', false); window.dispatchEvent(new Event('online')); });
+  need(await page.locator('#page .media.blank').count(), 'asked behind a hidden window');
+  await page.evaluate(() => backend.emit('app-active', true));
+  await until(page, () => !document.querySelector('#page .media.blank') && [...document.querySelectorAll('#page .card .media img')].some((i) => i.complete && i.naturalWidth));
+  same((await asked(page, 'network_returned')).length, 1, 'told once');
+});
+
+await check('The parts of the Știrile ProTV site', async (page) => {
+  await view(page, 'date');
+  await page.waitForSelector('#page .card');
+  need(!(await page.locator('[data-parts]').count()), 'the parts are offered without their outlet');
+  await page.click('[data-esrc="protv"]');
+  await until(page, () => state.edition.data);
+  await page.click('[data-parts="edition"]');
+  await page.waitForSelector('#menu button:has-text("Emisiuni")');
+  await shot(page, 'microsite-uri');
+  await page.click('#menu button:has-text("Emisiuni")');
+  await page.click('#menu button:has-text("Inspectorul PRO")');
+  same((await page.locator('#menu button').allTextContents()).map((t) => t.trim()), ['‹ Emisiuni', '✓Inspectorul PRO (2)', 'România, te iubesc! (2)'], 'the menu stays open');
+  await page.click('#menu button:has-text("te iubesc")');
+  await page.keyboard.press('Escape');
+  need(await page.evaluate(() => editionArticles().length && editionArticles().every((a) => /inspectorul|iubesc/.test(a.url))), 'another part is shown');
+  need((await page.$$eval('#page .part-tag', (all) => all.map((t) => t.textContent))).includes('· Inspectorul PRO'), 'no tag');
+  same(await page.textContent('#view-subtitle'), 'Știrile ProTV · Inspectorul PRO, România, te iubesc!', 'subtitle');
+  await shot(page, 'editie-emisiuni');
+  await view(page, 'briefing');
+  await page.click('[data-bsrc="protv"]');
+  await page.click('[data-parts="briefing"]');
+  await page.click('#menu button:has-text("Emisiuni")');
+  await page.click('#menu button:has-text("Inspectorul PRO")');
+  await until(page, () => backend.asked('get_briefing').at(-1)?.question.subsites.length === 1);
+  await page.click('[data-bsrc="protv"]');
+  same(await page.evaluate(() => state.briefing.parts.size), 0, 'parts without their outlet');
+});
+
+await check('The same day in another year', async (page) => {
+  await view(page, 'date');
+  await page.fill('#edition-day', '2024-02-29');
+  await page.selectOption('#edition-year', '2009');
+  same(await page.inputValue('#edition-day'), '2009-02-28', 'day');
+  same(await page.locator('#edition-year option').last().textContent(), '2008', 'the first year');
 });
 
 await check('Picking for the press review', async (page) => {
@@ -167,7 +271,7 @@ await check('A closed player gives its Play button back', async (page) => {
   await page.evaluate(() => { backend.emit('app-active', true); state.reader.content.video.embedUrl = null; backend.answers.resolve_video = () => ({ src: null, hls: false, embed: null, page: '' }); });
   await page.click('#play-btn');
   await page.click('#video-outside');
-  same(await asked(page, 'open_external'), [{ url: 'https://stirileprotv.ro/stire-1' }], 'the way out');
+  same(await asked(page, 'open_external'), [{ url: await page.evaluate(() => backend.items[1].url) }], 'the way out');
   await shot(page, 'video-indisponibil');
 });
 
@@ -201,6 +305,25 @@ await check('Two versions side by side', async (page) => {
   await page.waitForSelector('#reader', { state: 'hidden' });
 });
 
+await check('A copy from the archive says that it is one, and dates of other years show their year', async (page) => {
+  await page.evaluate(() => {
+    const real = window.__TAURI__.core.invoke;
+    window.__TAURI__.core.invoke = async (name, args) => {
+      const answer = await real(name, args);
+      return name === 'get_article' ? { ...answer, archived: { url: 'https://web.archive.org/web/20120514210000/http://www.stirileprotv.ro/x.html', timestamp: '20120514210000', day: '15 mai 2012' } } : answer;
+    };
+  });
+  await openStory(page, 0);
+  await page.waitForSelector('#wayback-site');
+  need(/Copie arhivată din Wayback Machine · 15 mai 2012/i.test(await page.innerText('#reader')), 'the copy is not named');
+  await shot(page, 'copie-arhivata');
+  const read = await page.evaluate(() => {
+    const at = Date.parse('2014-05-26T23:48:00+03:00');
+    return [stamp(at), timesTooltip({ publishedAt: at, precision: 'day' }), timesTooltip({ publishedAt: at, precision: 'unknown' }), /^\d\d:\d\d$/.test(stamp(Date.now()))];
+  });
+  same(read, ['26 mai 2014, 23:48', 'Publicat: 26 mai 2014', 'Publicat: dată necunoscută', true], 'dates');
+});
+
 await check('The Reader menu', async (page) => {
   await openStory(page, 0);
   await choose(page, '#reader-more', 'Font cu serife');
@@ -223,6 +346,29 @@ await check('The Reader menu', async (page) => {
   same((await asked(page, 'set_read')).at(-1).read, false, 'unread');
   await page.keyboard.press('Control+s');
   await until(page, () => document.querySelector('#reader-save').classList.contains('on'));
+});
+
+await check('Tables, boxes and posts are part of the text', async (page) => {
+  await page.evaluate(() => {
+    const content = backend.answers.get_article({ url: backend.stories[0].lead.url }).content;
+    content.blocks.splice(1, 0,
+      { type: 'table', headers: ['Județ', 'Sumă'], rows: [['Cluj', '12,5 lei'], ['Iași <1>', '9 lei']] },
+      { type: 'callout', title: 'De știut', lines: ['Plata se face online.'] },
+      { type: 'embedCard', platform: 'x', title: 'Ion Pop (@ionpop)', excerpt: 'Un mesaj „public”.', url: 'https://x.com/ionpop/status/1' });
+    backend.answers.get_article = () => ({ content, updated: null, saved: false, offline: false });
+    backend.answers.find_in_article = () => [{ segment: { kind: 'part', index: [1, 4] }, start: 0, len: 4 }, { segment: { kind: 'part', index: [2, 1] }, start: 0, len: 5 }];
+  });
+  await openStory(page, 0);
+  same(await page.$$eval('#reader-body th, #reader-body td', (all) => all.map((c) => c.textContent)), ['Județ', 'Sumă', 'Cluj', '12,5 lei', 'Iași <1>', '9 lei'], 'cells');
+  same(await page.$$eval('#reader-body tr > .num', (all) => all.length), 3, 'the column of figures');
+  await page.keyboard.press('Control+f');
+  await page.fill('#find-input', 'iasi');
+  await until(page, () => document.querySelectorAll('#reader-body mark').length === 2);
+  same(await page.$$eval('#reader-body mark', (all) => all.map((m) => m.textContent)), ['Iași', 'Plata'], 'words found');
+  await page.locator('.post').scrollIntoViewIfNeeded();
+  await shot(page, 'tabel-si-postare');
+  await page.click('.post button');
+  same(await asked(page, 'open_external'), [{ url: 'https://x.com/ionpop/status/1' }], 'the post opens outside');
 });
 
 await check('Shortcuts move between pages', async (page) => {
@@ -267,6 +413,23 @@ await check('Sync through a folder', async (page) => {
   await page.waitForSelector('#sync-choose:has-text("Alege folderul")');
 });
 
+await check('What is gathered little by little, in Settings', async (page) => {
+  await view(page, 'settings');
+  await page.waitForSelector('#gathered-titles-facts');
+  same(await page.locator('#gathered-titles-facts p').allTextContents(), ['Titluri: 412.345, 87 MB', 'Citit: 131 din 652 de liste', 'Acum: Știrile ProTV, Ultimele știri, pagina 7420'], 'headlines');
+  await page.locator('#gathered-names').scrollIntoViewIfNeeded();
+  await shot(page, 'arhive-adunate');
+  await page.click('[data-gather="names"]');
+  same(await asked(page, 'set_gathering'), [{ kind: 'names', isOn: true }], 'switched on');
+  need(await page.locator('[data-gather="names"]').isChecked(), 'the switch stays on');
+  // Deleting asks once more.
+  await page.click('[data-gather-delete="titles"]');
+  same(await asked(page, 'delete_gathered'), [], 'not deleted at the first click');
+  await page.click('[data-gather-delete="titles"]:has-text("Sigur o ștergi?")');
+  await page.waitForSelector('#gathered-titles-facts', { state: 'detached' });
+  need(!(await page.locator('[data-gather="titles"]').isChecked()), 'nothing more is gathered');
+});
+
 await check('Folders and lists keep their actions in the menu', async (page) => {
   await view(page, 'folder:f1');
   await page.waitForSelector('#page .row');
@@ -290,6 +453,45 @@ await check('Search shows its filters and its menu', async (page) => {
   await shot(page, 'cautare');
   await choose(page, '#view-more', 'Salvează ca dosar');
   same(await page.inputValue('#folder-query'), 'buget', 'folder words');
+});
+
+await check('A period typed among the words, and parts of the Știrile ProTV site', async (page) => {
+  const type = async (text) => { await page.fill('#search-input', text); await until(page, (t) => search.read?.query === t && !!search.data, text); };
+  const last = async () => { const { text, period, sources, subsites, sort } = (await asked(page, 'research_start')).at(-1).query; return { text, kind: period.kind, sources, subsites, sort }; };
+  await page.keyboard.press('Control+k');
+  await type('inundații mai 2012');
+  same(await last(), { text: 'inundații', kind: 'range', sources: [], subsites: [], sort: 'relevance' }, 'words and period');
+  // A month alone: everything published in it, and nothing that needs words.
+  await type('mai 2012');
+  same(await last(), { text: '', kind: 'range', sources: [], subsites: [], sort: 'newest' }, 'a month alone');
+  same(await page.locator('#view-title').innerText(), 'Mai 2012', 'title');
+  same(await page.locator('[data-smode], [data-layout], [data-dossier]').count(), 0, 'nothing about words');
+  await page.click('[data-ssrc="protv"]');
+  await page.click('[data-parts="search"]');
+  await page.click('#menu >> text=Emisiuni');
+  await page.click('#menu >> text=Inspectorul PRO');
+  await until(page, () => backend.asked('research_start').at(-1).query.subsites.length === 1);
+  same(await last(), { text: '', kind: 'range', sources: ['protv'], subsites: ['inspectorul-pro'], sort: 'newest' }, 'one part');
+  await page.keyboard.press('Escape');
+  await shot(page, 'cautare-luna');
+  // Another outlet was never asked for that part: the search starts again.
+  await page.click('[data-ssrc="digi24"]');
+  await until(page, () => backend.asked('research_start').at(-1).query.subsites.length === 0);
+  // Without the period in the text the search is about any time again.
+  await type('inundații');
+  same((await last()).kind, 'all', 'any time');
+});
+
+await check('A day typed in the search field', async (page) => {
+  await page.evaluate(() => { backend.answers.read_search = ({ query }) => ({ day: query === '14 mai 2012' ? { title: '14 mai 2012', keywords: '' } : null, period: null, words: query }); backend.answers.date_archive = backend.slowDay; });
+  await page.keyboard.press('Control+k');
+  await page.keyboard.type('14 mai 2012');
+  await page.waitForSelector('#day-stop');
+  await page.waitForSelector('#day-body .row');
+  await shot(page, 'cautare-zi');
+  await page.evaluate(() => backend.finish());
+  await page.waitForSelector('#day-stop', { state: 'detached' });
+  same(await page.locator('#page-retry').count(), 0, 'nothing to try again');
 });
 
 await check('A problem at launch stays on screen', async (page) => {
