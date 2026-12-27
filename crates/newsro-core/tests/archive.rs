@@ -23,7 +23,7 @@ use newsro_core::resolver::{attribute, heading, known_slugs, matches, slugs, Lis
 use newsro_core::search::{MatchMode, Sort};
 use newsro_core::seeker::{seek, Probe};
 use newsro_core::service::{Engine, EngineConfig, Fetchers};
-use newsro_core::signoff::journalist;
+use newsro_core::signoff::{journalist, of_bulletin};
 use newsro_core::sitemap_cache::Validators;
 use newsro_core::store::{Filter, Hydrated, Shelf, Store};
 
@@ -298,6 +298,13 @@ fn bylines_and_sign_offs() {
         ("Un reportaj de Cosmin Savu", "Cosmin Savu"),
         ("Rareș Năstase, corespondent Știrile PROTV: „Vedem ani secetoși”", "Rareș Năstase"),
         ("de Cristian Matei", "Cristian Matei"),
+        ("Reporter: Paula Herlo, imagine: Ion Pop", "Paula Herlo"),
+        ("Cosmin Savu, corespondentul Știrilor PRO TV, transmite de la Kiev", "Cosmin Savu"),
+        ("Paula Herlo, reporter:", "Paula Herlo"),
+        // The last line of Digi24 stories before 2020.
+        ("Vremea se strică de luni.\nRedactor: Adrian Ciucuriţă", "Adrian Ciucuriţă"),
+        ("Reporter: Ionuţ Suciu Car Digi Sport Oradea Editor web: Călin Țenche", "Călin Țenche"),
+        ("Editare web: Luana Păvălucă", "Luana Păvălucă"),
     ] {
         assert_eq!(journalist(text).as_deref(), Some(name), "{text}");
     }
@@ -307,9 +314,21 @@ fn bylines_and_sign_offs() {
         "Reporter: De ce a fost aprobat masterplanul?",
         "Material realizat de Știrile ProTV",
         "de la București la Iași",
+        // Real sentences: who a story is about is not who wrote it.
+        "potrivit proiectului prezentat de Impact Developer&Contractor, cu prilejul forumului arab-roman",
+        "pensia va fi reprezentată de Numărul Total de Puncte înmulţit cu Valoarea Punctului de Referinţă",
+        "Bugetul, prezentat de Ion Popescu în Parlament, va fi votat luni.",
+        "Andreea Esca, prezentatoarea Știrilor PRO TV, a povestit cum a început.",
+        "„Colegul nostru Ion Popescu va candida”, a spus liderul partidului.",
+        "Ion Popescu, reporter Antena 1, a fost agresat în timpul protestului.",
+        "Reporter: Ion Popescu, ce părere aveți despre buget?",
+        "Editor: Ion Popescu a publicat volumul în 2012.",
+        "Editor: Editura Humanitas",
     ] {
         assert_eq!(journalist(text), None, "{text}");
     }
+    assert_eq!(of_bulletin("Știrile PRO TV de la ora 19:00, prezentate de Andreea Esca").as_deref(), Some("Andreea Esca"));
+    assert_eq!(of_bulletin("Bugetul, prezentat de Ion Popescu în Parlament"), None);
 }
 
 #[test]
@@ -373,9 +392,15 @@ fn what_older_versions_had_mistaken_is_set_aside_once_and_nothing_else() {
     let exact = story("cu-ora-ei", Source::Kanald, None, may, Precision::Second);
     let mut card = story("cu-poza-redactiei", Source::Hotnews, Some("Ion Pop"), may, Precision::Second);
     card.image_url = Some("https://hotnews.ro/wp-content/uploads/2024/06/poza.jpg".into());
+    let section = story("semnata-cu-rubrica", Source::Hotnews, Some("Esențial"), may, Precision::Second);
+    let agency = story("semnata-de-agentie", Source::Agerpres, Some("agerpres.ro"), may, Precision::Second);
+    let desk = story("semnata-de-redactie", Source::Digi24, Some("Redacția Digi24"), may, Precision::Second);
     let store = Store::open(&file).unwrap();
-    store.upsert_articles(&mut [labelled.clone(), signed.clone(), edited.clone(), exact.clone(), card.clone()]).unwrap();
-    for a in [&labelled, &edited, &card] {
+    store.upsert_articles(&mut [&labelled, &signed, &edited, &exact, &card, &section, &agency, &desk].map(Article::clone)).unwrap();
+    for a in [&section, &agency, &desk] {
+        store.set_author(&a.id, a.author.as_deref(), now()).unwrap();
+    }
+    for a in [&labelled, &edited, &card, &section] {
         store.add(Shelf::Saved, a, now()).unwrap();
     }
     store.set_author(&labelled.id, Some("Ana Ionescu"), now()).unwrap();
@@ -397,9 +422,14 @@ fn what_older_versions_had_mistaken_is_set_aside_once_and_nothing_else() {
     assert!(store.author(&labelled.id).unwrap().is_none(), "its page is read again for the name");
     assert_eq!((get(&edited).precision, get(&exact).precision), (Some(Precision::Unknown), Some(Precision::Second)));
     assert_eq!((get(&card).image_url, get(&card).author.as_deref()), (None, Some("Ion Pop")));
+    for a in [&section, &agency] {
+        assert!(get(a).author.is_none() && store.author(&a.id).unwrap().is_none(), "{}", a.url);
+    }
+    assert_eq!(get(&desk).author.as_deref(), Some("Redacția Digi24"));
     let saved = store.list(Shelf::Saved).unwrap();
-    assert_eq!(saved.len(), 3);
+    assert_eq!(saved.len(), 4);
     let kept = |a: &Article| saved.iter().find(|s| s.id == a.id).unwrap();
+    assert_eq!(kept(&section).author, None);
     assert_eq!((kept(&labelled).author.as_deref(), kept(&edited).precision, kept(&card).image_url.as_deref()), (None, Some(Precision::Unknown), None));
     drop(store);
     let _ = std::fs::remove_dir_all(dir);

@@ -256,7 +256,7 @@ pub fn video_archive_articles(html: &str, now: i64) -> Vec<Article> {
             let day = picture.as_deref().and_then(upload_day);
             let mut a = make_article(ArticleInput {
                 url: &url,
-                author: crate::signoff::journalist(&title),
+                author: crate::signoff::of_bulletin(&title),
                 title,
                 summary: String::new(),
                 image_url: picture,

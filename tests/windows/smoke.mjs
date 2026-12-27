@@ -287,7 +287,10 @@ await check('Search in a past year, video only', async () => {
 
 await check('Everything a journalist signed', async () => {
   await page.evaluate(() => searchAuthor('Paula Herlo'));
-  await page.waitForFunction(() => search.data?.found > 0 || (search.data && !search.data.progress), null, { timeout: 60000 });
+  // Știrile ProTV is read at the pace it accepts: a career takes longer than this check waits.
+  await sleep(1500);
+  await page.waitForFunction(() => search.data && !search.data.progress, null, { timeout: 110000 }).catch(() => {});
+  if (await page.locator('#search-stop').count()) await page.click('#search-stop').catch(() => {});
   const r = await archivesRead();
   await shot('autor');
   need(r.found > 20, told(r));
@@ -325,27 +328,29 @@ await check('Video starts', async () => {
   const candidates = await page.evaluate(() => {
     const all = [...(state.latest?.items ?? []), ...(state.feed?.stories ?? []).flatMap((s) => [s.lead, ...s.related])];
     const seen = new Set();
-    // At most three of an outlet: some show their own player.
     const tried = {};
-    return all.filter((a) => a.video && !seen.has(a.id) && seen.add(a.id) && (tried[a.source] = (tried[a.source] ?? 0) + 1) <= 3).slice(0, 10);
+    return all.filter((a) => (a.hasVideo || a.video) && !seen.has(a.id) && seen.add(a.id) && (tried[a.source] = (tried[a.source] ?? 0) + 1) <= 6);
   });
   need(candidates.length, 'no article marked as video right now');
   await view('today');
   const why = [];
+  let opened = 0;
   for (const a of candidates) {
+    // A clip of the outlet's own, not a YouTube or Facebook post inside the story.
+    const kind = await invoke('get_article', { url: a.url, title: a.title, summary: a.summary }).then((r) => r.content.video?.kind ?? 'none', () => 'no answer');
+    if (kind !== 'stream') { why.push(`${a.source}: ${kind}`); continue; }
+    if (++opened > 4) break;
     await page.evaluate((x) => { remember(x); openArticle(x.id); }, a);
     await page.waitForFunction(() => state.reader?.content, null, { timeout: 20000 });
-    if (await page.locator('#play-btn').count()) {
-      await page.click('#play-btn');
-      const played = await page.waitForFunction(() => { const v = document.querySelector('#player video'); return v && v.currentTime > 1; }, null, { timeout: 25000 }).then(() => true, () => false);
-      await shot('video');
-      const embed = await page.locator('#player iframe').count();
-      await closeReader();
-      if (played) return `${a.source}, native player`;
-      why.push(`${a.source}: ${embed ? 'outlet player shown instead' : 'did not start'}`);
-    } else await closeReader();
+    await page.click('#play-btn');
+    const played = await page.waitForFunction(() => { const v = document.querySelector('#player video'); return v && v.currentTime > 1; }, null, { timeout: 25000 }).then(() => true, () => false);
+    await shot('video');
+    const embed = await page.locator('#player iframe').count();
+    await closeReader();
+    if (played) return `${a.source}, native player`;
+    why.push(`${a.source}: ${embed ? 'outlet player shown instead' : 'did not start'}`);
   }
-  throw new Error(why.join('; ') || 'no candidate page had a video');
+  throw new Error(why.join('; '));
 }, { required: false });
 
 await check('Settings', async () => {
@@ -553,15 +558,21 @@ await check('Two outlets side by side', async () => {
 
 await check('The headline archive reads while NewsRO is in front, and only then', async () => {
   const figures = async () => { const { titles } = await invoke('gathered'); return `${titles.stories}/${titles.done}`; };
+  // The windows opened by the checks before this one are gone: NewsRO comes in front again.
+  powershell(`(New-Object -ComObject WScript.Shell).AppActivate(${app.pid})`);
+  await sleep(1000);
   await invoke('set_gathering', { kind: 'titles', isOn: true });
   await view('settings');
   const before = await figures();
   let now = before;
-  for (let i = 0; i < 45 && now === before; i++) { await sleep(2000); now = await figures(); }
+  // Știrile ProTV, read first, may still ask for a pause of up to five minutes after the searches.
+  for (let i = 0; i < 170 && now === before; i++) { await sleep(2000); now = await figures(); }
+  const isFocused = await page.evaluate(() => window.__TAURI__.window.getCurrentWindow().isFocused());
+  const reading = (await invoke('gathered')).titles.current ?? 'nothing';
   await page.locator('#gathered-titles').scrollIntoViewIfNeeded();
   await shot('arhiva-de-titluri');
   await invoke('set_gathering', { kind: 'titles', isOn: false });
-  need(now !== before, `nothing was read in 90 s (${now})`);
+  need(now !== before, `nothing was read (${now}; in front: ${isFocused}; reading: ${reading})`);
   await sleep(5000);
   const stopped = await figures();
   await sleep(6000);

@@ -76,12 +76,16 @@ fn when(at: i64, precision: Precision) -> String {
     }
 }
 
-/// Two stories to open: one with a clip and one from another part of the site.
+/// Stories to open, best first: one with a video, one of another part of the site, then the rest, in
+/// case a page is gone.
 fn samples(articles: &[Article]) -> Vec<&Article> {
     let part = |a: &Article| subsites::of_article(a).map(|p| p.id);
     let first = articles.iter().find(|a| a.shows_video()).or(articles.first());
     let second = articles.iter().rev().find(|a| first.is_some_and(|f| f.id != a.id && (part(f) != part(a) || part(a).is_none())));
-    first.into_iter().chain(second).collect()
+    let mut picked: Vec<&Article> = first.into_iter().chain(second).collect();
+    let rest: Vec<&Article> = articles.iter().filter(|a| !picked.iter().any(|p| p.id == a.id)).take(3).collect();
+    picked.extend(rest);
+    picked
 }
 
 async fn open(engine: &Engine, a: &Article) -> Value {
@@ -132,6 +136,9 @@ async fn main() {
         let exact = found.articles.iter().filter(|a| a.has_exact_time()).count();
         let mut opened = Vec::new();
         for a in samples(&found.articles) {
+            if opened.iter().filter(|o: &&Value| o["failure"].is_null()).count() == 2 {
+                break;
+            }
             opened.push(open(&engine, a).await);
         }
         let text = |v: &Value, key: &str| v[key].as_str().unwrap_or("–").replace('|', "/");

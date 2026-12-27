@@ -194,6 +194,13 @@ fn is_related_label(text: &str) -> bool {
     text.chars().count() < 40 && text.ends_with(':') && is_boilerplate(text)
 }
 
+/// A paragraph that is only a link, with a bullet at most.
+fn is_bare_link(paragraph: ElementRef) -> bool {
+    static LINK: LazyLock<Selector> = LazyLock::new(|| selector("a"));
+    let linked: usize = paragraph.select(&LINK).map(|a| text_of(a).chars().count()).sum();
+    linked > 0 && text_of(paragraph).chars().count() <= linked + 3
+}
+
 fn is_noise(text: &str) -> bool {
     is_boilerplate(text) || is_orphan_filler(text)
 }
@@ -246,6 +253,8 @@ impl Walk<'_> {
             return;
         }
         match name_of(&child) {
+            // "Citește și:" and, each in its own paragraph, the headlines it leads to.
+            "p" if matches!(self.out.last(), Some(Block::Paragraph { text }) if is_related_label(text)) && is_bare_link(child) => {}
             "p" => {
                 self.pictures(child);
                 let lines = lines_of(child.children(), self.marks);
@@ -275,7 +284,8 @@ impl Walk<'_> {
                 }
             }
             "h1" | "caption" | "script" | "style" | "noscript" | "template" => {}
-            _ if child.value().classes().any(|c| c == "wp-caption") => self.figure(child),
+            // WordPress; Observator's pictures inside the text.
+            _ if child.value().classes().any(|c| c == "wp-caption" || c == "article-image") => self.figure(child),
             _ => self.children(child),
         }
     }
@@ -290,11 +300,12 @@ impl Walk<'_> {
     }
 
     fn figure(&mut self, figure: ElementRef) {
-        static CAPTIONS: LazyLock<Selector> = LazyLock::new(|| selector("figcaption, .wp-caption-text"));
+        static CAPTIONS: LazyLock<Selector> = LazyLock::new(|| selector("figcaption, .wp-caption-text, .photo-caption"));
         static IMG: LazyLock<Selector> = LazyLock::new(|| selector("img"));
         static TABLE: LazyLock<Selector> = LazyLock::new(|| selector("table"));
+        static PARAGRAPH: LazyLock<Selector> = LazyLock::new(|| selector("p"));
         let caption = figure.select(&CAPTIONS).next();
-        let words = caption.map(text_of).filter(|t| !t.is_empty());
+        let words = caption.map(|c| c.select(&PARAGRAPH).map(text_of).reduce(|all, next| format!("{all} {next}")).unwrap_or_else(|| text_of(c))).filter(|t| !t.is_empty());
         if figure.select(&TABLE).next().is_none() {
             if let Some(img) = figure.select(&IMG).next() {
                 self.out.extend(picture(img, words, self.base));
@@ -574,6 +585,10 @@ mod tests {
             ]
         );
         assert_eq!(blocks("<p>- un singur rând cu liniuță rămâne cum este scris</p>"), [text("- un singur rând cu liniuță rămâne cum este scris")]);
+        let links = "<p><strong>Citeşte şi:</strong></p><p>&nbsp;</p><p><a href=/a>USR: vizitele erau suspendate</a></p><p>* <a href=/b>Iohannis - mesaj către români</a></p>";
+        let story = "<p>Povestea merge mai departe, <a href=/c>cu o legătură</a>.</p>";
+        assert_eq!(blocks(&format!("{links}{story}")), [text("Povestea merge mai departe, cu o legătură.")]);
+        assert_eq!(blocks("<p><a href=/a>O propoziție întreagă care este legătură.</a></p>"), [text("O propoziție întreagă care este legătură.")]);
         // Agerpres lists other headlines under "Citiți și:", then the story goes on.
         assert_eq!(blocks("<p>Citiți și:</p><ul><li>Un titlu de altundeva</li></ul><p>Povestea merge mai departe aici.</p>"), [text("Povestea merge mai departe aici.")]);
     }
@@ -581,6 +596,17 @@ mod tests {
     #[test]
     fn a_story_about_whatsapp_keeps_its_short_paragraph() {
         assert_eq!(blocks("<p>WhatsApp introduce mesaje care dispar.</p><p>Urmărește-ne pe WhatsApp</p>"), [text("WhatsApp introduce mesaje care dispar.")]);
+    }
+
+    #[test]
+    fn a_picture_takes_the_words_under_it() {
+        let picture = |caption: &str| Block::Image { url: "https://a.ro/img/poza.jpg?w=800".into(), caption: Some(caption.into()) };
+        let story = "<p>Povestea merge mai departe aici.</p>";
+        // Observator's own markup.
+        let observator = r#"<div class="article-image"><div class="controller"><div class="thumb"><img src="https://a.ro/img/poza.jpg?w=800" width="800" height="600"></div><div class="photo-caption"><p>O nuntă în Kazahstan</p><p class="photo-credits">Instagram/yuri</p></div></div></div>"#;
+        assert_eq!(blocks(&format!("{observator}{story}")), [picture("O nuntă în Kazahstan Instagram/yuri"), text("Povestea merge mai departe aici.")]);
+        let figure = r#"<figure><img src="https://a.ro/img/poza.jpg?w=800"><figcaption>Piața Victoriei</figcaption></figure>"#;
+        assert_eq!(blocks(&format!("{figure}{story}")), [picture("Piața Victoriei"), text("Povestea merge mai departe aici.")]);
     }
 
     #[test]

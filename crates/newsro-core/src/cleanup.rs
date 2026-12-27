@@ -10,6 +10,7 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
+use crate::image_identity;
 use crate::model::Block;
 use crate::text::{collapse_whitespace, fold, plain_text};
 
@@ -151,16 +152,6 @@ pub fn clean_caption(caption: Option<&str>) -> Option<String> {
     Some(c)
 }
 
-fn same_image(a: &str, b: &str) -> bool {
-    if a == b {
-        return true;
-    }
-    match (url::Url::parse(a), url::Url::parse(b)) {
-        (Ok(x), Ok(y)) => x.host_str() == y.host_str() && x.path() == y.path(),
-        _ => false,
-    }
-}
-
 /// Cleans the extracted blocks in order. Never reorders; only drops, trims or joins.
 pub fn clean_blocks(blocks: Vec<Block>) -> Vec<Block> {
     let blocks = with_credits(blocks);
@@ -181,7 +172,7 @@ pub fn clean_blocks(blocks: Vec<Block>) -> Vec<Block> {
             }
             Block::Image { url, caption } => {
                 // The same photo is often repeated (lazy-load placeholder + real tag).
-                if seen.iter().any(|s| same_image(s, &url)) {
+                if seen.iter().any(|s| image_identity::same(s, &url)) {
                     continue;
                 }
                 seen.push(url.clone());
@@ -213,7 +204,10 @@ fn with_credits(blocks: Vec<Block>) -> Vec<Block> {
 
 /// The lead is often the first sentence of the text again, sometimes with a credit added: the longer
 /// of the two stays. Also drops a paragraph repeated right after itself.
-fn without_repeats(blocks: Vec<Block>) -> Vec<Block> {
+fn without_repeats(mut blocks: Vec<Block>) -> Vec<Block> {
+    if repeats_the_start(&blocks) {
+        blocks.remove(0);
+    }
     let mut out: Vec<Block> = Vec::with_capacity(blocks.len());
     for block in blocks {
         if let Block::Paragraph { text } = &block {
@@ -233,6 +227,23 @@ fn without_repeats(blocks: Vec<Block>) -> Vec<Block> {
         out.push(block);
     }
     out
+}
+
+/// Whether the lead is the first paragraphs of the text run together (Digi24).
+fn repeats_the_start(blocks: &[Block]) -> bool {
+    let Some(Block::Paragraph { text: lead }) = blocks.first() else { return false };
+    let lead = fold(lead);
+    let (mut rest, mut count) = (lead.as_str(), 0);
+    for block in &blocks[1..] {
+        let Block::Paragraph { text } = block else { break };
+        let Some(after) = rest.strip_prefix(fold(text).as_str()) else { break };
+        rest = after.trim_start();
+        count += 1;
+        if rest.is_empty() {
+            return count > 1;
+        }
+    }
+    false
 }
 
 fn is_repeat(a: &str, b: &str) -> bool {
@@ -350,6 +361,14 @@ mod tests {
         assert_eq!(out[2], "Sursa: Reuters");
         assert_eq!(out[3], "Poliția a deschis un dosar penal pentru ultraj în urma incidentului de ieri.", "promo tail trimmed, sentence kept");
         assert!(out[4].contains("WhatsApp"), "a story that merely mentions WhatsApp stays");
+    }
+
+    #[test]
+    fn a_lead_made_of_the_first_two_paragraphs_is_shown_once() {
+        let (one, two, three) = ("Suveranul pontif s-a rugat pentru cei bolnavi.", "O imagine îl arată pe Papa pe o stradă pustie.", "Slujbele au fost anulate.");
+        let lead = format!("{one} {two}");
+        assert_eq!(clean_blocks(vec![p(&lead), p(one), p(two), p(three)]), [p(one), p(two), p(three)]);
+        assert_eq!(clean_blocks(vec![p(&lead), p(one), p(three)]).len(), 3, "the lead says more than what follows");
     }
 
     #[test]
