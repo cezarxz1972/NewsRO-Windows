@@ -1725,6 +1725,7 @@ mod tests {
         assert_eq!(store.list(Shelf::Saved).unwrap()[0].title, "Un articol salvat");
         assert_eq!(store.setting("theme").unwrap().as_deref(), Some("dark"));
         assert!(store.read_ids(10).unwrap().contains("x"));
+        drop(store);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

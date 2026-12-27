@@ -1,12 +1,17 @@
 //! Exact-day archives: where each outlet publishes "everything from one day" and how to read it.
 //!
 //! Verified in December 2026:
-//! - HotNews: WordPress REST `wp-json/wp/v2/posts?after=…&before=…` (exact `date_gmt`, authors, images).
-//! - Digi24: monthly sitemaps `/sitemaps/sitemap-articles-YYYY-MM.xml` (2012 → now).
+//! - HotNews: WordPress REST `wp-json/wp/v2/posts?after=…&before=…` (exact `date_gmt`, authors, images),
+//!   and one sitemap per day (`sitemap.xml?yyyy=2023&mm=12&dd=05`).
+//! - Digi24: a news sitemap (last two days) and monthly ones `/sitemaps/sitemap-articles-YYYY-MM.xml`
+//!   (June 2012 → now).
 //! - Știrile ProTV: monthly sitemaps `/sitemap/YYYY.MM.xml` (2017 → now), `loc` + `lastmod` only.
-//! - Observator: numbered `/o_cache/sitemap/sitemap_articole_N.xml`, chronological, found by binary search.
-//! - Agerpres: weekday digest `/stirile-zilei/<n>` (2274 = 11 Dec 2026), links carry `/YYYY/MM/DD/`.
-//! - Kanal D: yearly gzip sitemaps on `cdn.knd.ro` plus the `news-rss.xml` news sitemap for recent days.
+//! - Observator: `sitemap-news.php` (last 36 hours) and numbered `/o_cache/sitemap/sitemap_articole_N.xml`,
+//!   in the order of the stories' ids, found by binary search.
+//! - Agerpres: weekday digest `/stirile-zilei/<n>` (2274 = 11 Dec 2026), and its sections page by page
+//!   (`/politic/300`); links carry `/YYYY/MM/DD/`.
+//! - Kanal D: yearly gzip sitemaps on `cdn.knd.ro`, one per section for this year, plus the
+//!   `news-rss.xml` news sitemap for recent days.
 
 use std::collections::HashSet;
 use std::io::Read;
@@ -28,8 +33,18 @@ pub struct SitemapEntry {
     pub url: String,
     /// `news:publication_date`, else `lastmod`.
     pub date: Option<i64>,
+    /// `date` is when the story was published, not its last edit.
+    pub is_publication: bool,
     pub title: Option<String>,
     pub image_url: Option<String>,
+}
+
+impl SitemapEntry {
+    /// What `date` tells about the publication: a last edit only tells the day (the time comes
+    /// from the story's own page).
+    pub fn precision(&self) -> Precision {
+        if self.is_publication { Precision::Second } else { Precision::Day }
+    }
 }
 
 fn find(hay: &[u8], needle: &[u8], from: usize, before: usize) -> Option<usize> {
@@ -74,10 +89,9 @@ pub fn sitemap_entries(bytes: &[u8]) -> Vec<SitemapEntry> {
         if !url.starts_with("http") {
             continue;
         }
-        let date = tag_text(bytes, b"<news:publication_date>", b"</news:publication_date>", block)
-            .or_else(|| tag_text(bytes, b"<lastmod>", b"</lastmod>", block))
-            .and_then(|d| parse_romanian_date(&d))
-            .map(|p| p.0);
+        let date_in = |open, close| tag_text(bytes, open, close, block).and_then(|d| parse_romanian_date(&d)).map(|p| p.0);
+        let published = date_in(&b"<news:publication_date>"[..], &b"</news:publication_date>"[..]);
+        let date = published.or_else(|| date_in(b"<lastmod>", b"</lastmod>"));
         let title = [
             tag_text(bytes, b"<news:title>", b"</news:title>", block),
             tag_text(bytes, b"<image:title>", b"</image:title>", block),
@@ -88,7 +102,7 @@ pub fn sitemap_entries(bytes: &[u8]) -> Vec<SitemapEntry> {
         .map(|t| decode(&t))
         .find(|t| t.chars().count() >= 12);
         let image_url = tag_text(bytes, b"<image:loc>", b"</image:loc>", block).map(|t| decode(&t));
-        out.push(SitemapEntry { url, date, title, image_url });
+        out.push(SitemapEntry { url, date, is_publication: published.is_some(), title, image_url });
     }
     out
 }
@@ -111,17 +125,34 @@ pub fn is_gzip(data: &[u8]) -> bool {
 
 // ---------- Endpoints ----------
 
-const WP_FIELDS: &str = "date,date_gmt,modified_gmt,link,title,excerpt,jetpack_featured_media_url,parsely,yoast_head_json";
+const WP_FIELDS: &str = "id,date,date_gmt,modified_gmt,link,title,excerpt,jetpack_featured_media_url,parsely";
+/// Most posts WordPress gives at once.
+pub const WP_PAGE: u32 = 100;
 
 /// Padded by 3 hours on both sides (WordPress interprets bounds in site time); results are then
 /// filtered to the exact Bucharest day.
 pub fn wordpress_day_url(home: &str, day: CalendarDay, page: u32, per_page: u32) -> String {
     let after = CalendarDay::local_stamp(day.start() - 3 * 3_600_000);
     let before = CalendarDay::local_stamp(day.next_start() + 3 * 3_600_000);
+    // 9 KB a post: only other sites need it for the author and the picture.
+    let yoast = if Source::of_url(home) == Some(Source::Hotnews) { "" } else { ",yoast_head_json" };
     format!(
-        "{home}/wp-json/wp/v2/posts?after={after}&before={before}&per_page={per_page}&page={}&orderby=date&order=desc&_fields={WP_FIELDS}",
+        "{home}/wp-json/wp/v2/posts?after={after}&before={before}&per_page={per_page}&page={}&orderby=date&order=desc&_fields={WP_FIELDS}{yoast}",
         page.max(1)
     )
+}
+
+/// Every address HotNews published on a day. `lastmod` is in UTC and may be a later edit.
+pub fn hotnews_day_sitemap_url(day: CalendarDay) -> String {
+    format!("https://hotnews.ro/sitemap.xml?yyyy={:04}&mm={:02}&dd={:02}", day.year, day.month, day.day)
+}
+
+/// News sitemaps: the last two days, with headlines and exact times.
+pub const DIGI24_NEWS_SITEMAP: &str = "https://www.digi24.ro/rss_files/google_news.xml";
+pub const OBSERVATOR_NEWS_SITEMAP: &str = "https://observatornews.ro/sitemap-news.php";
+
+pub fn is_recent(day: CalendarDay, now: i64) -> bool {
+    CalendarDay::containing(now).adding(-2) <= day
 }
 
 /// The first month Digi24 has a sitemap for (2012-03 answers 404).
@@ -150,7 +181,13 @@ pub fn closed_protv_month(url: &str, now: i64) -> Option<i64> {
 
 pub const KANALD_NEWS_SITEMAP: &str = "https://www.kanald.ro/news-rss.xml";
 
-/// Yearly archive for past years; this year only the recent news sitemap and section sitemaps.
+/// This year's sections of Kanal D that carry news (programme, promo, film and rules are left out).
+const KANALD_SECTIONS: [&str; 14] = [
+    "actualitate", "stiri", "social", "politica", "economie", "international", "vremea-meteo", "inedit", "sanatate-frumusete", "monden", "vedete",
+    "divertisment", "sport", "interviuri",
+];
+
+/// Yearly archive for past years; for this one the recent news sitemap and a file per section.
 pub fn kanald_sitemap_urls(day: CalendarDay, now: i64) -> Vec<String> {
     let today = CalendarDay::containing(now);
     let base = "https://cdn.knd.ro/media/sitemaps/kanald.ro/";
@@ -161,8 +198,7 @@ pub fn kanald_sitemap_urls(day: CalendarDay, now: i64) -> Vec<String> {
     if today.adding(-3) <= day {
         urls.push(KANALD_NEWS_SITEMAP.to_string());
     }
-    urls.push(format!("{base}sitemap_stiri.xml.gz"));
-    urls.push(format!("{base}sitemap_actualitate.xml.gz"));
+    urls.extend(KANALD_SECTIONS.iter().map(|section| format!("{base}sitemap_{section}.xml.gz")));
     urls
 }
 
@@ -288,7 +324,7 @@ pub fn agerpres_articles(html: &str, day: CalendarDay) -> Vec<Article> {
     out
 }
 
-fn day_article(url: &str, title: String, image: Option<String>, published: i64, source: Source) -> Article {
+pub(crate) fn day_article(url: &str, title: String, image: Option<String>, published: i64, source: Source) -> Article {
     let mut a = make_article(ArticleInput { url, title, summary: String::new(), image_url: image, published_at: published, source, raw_category: None, author: None });
     // The day is verified (sitemap entry filtered to it); the exact time comes from hydration.
     a.precision = Some(Precision::Day);
@@ -349,7 +385,9 @@ pub fn articles_from_entries(entries: &[SitemapEntry], day: CalendarDay, source:
                 return None;
             }
             let title = e.title.clone().unwrap_or_else(|| title_from_slug(&e.url));
-            Some(day_article(&e.url, title, e.image_url.clone(), date, source))
+            let mut article = day_article(&e.url, title, e.image_url.clone(), date, source);
+            article.precision = Some(e.precision());
+            Some(article)
         })
         .collect()
 }
@@ -369,19 +407,33 @@ pub fn filter_to_day(articles: Vec<Article>, day: CalendarDay) -> Vec<Article> {
         .into_iter()
         .filter(|a| match url_day(&a.url) {
             Some(d) => d == day,
-            None => day.contains(a.published_at),
+            // An unknown date is only when the story was found, not when it was published.
+            None => a.has_verified_date() && day.contains(a.published_at),
         })
         .collect()
 }
 
 /// How one outlet answered a date-archive request (shown as a subtle note, never an alert).
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "state", rename_all = "camelCase")]
 pub enum ArchiveStatus {
+    /// Still being read.
+    Loading,
     Found { count: usize },
+    /// Some stories arrived, then the outlet ran out of time or was stopped ("Reîncearcă" goes on).
+    Partial { count: usize },
     Empty,
+    /// Unreachable, out of time or unreadable.
     Failed,
+    /// The outlet has no public archive for this day.
     Unavailable { reason: String },
+}
+
+impl ArchiveStatus {
+    /// Asking again may bring more.
+    pub fn is_failure(&self) -> bool {
+        matches!(self, ArchiveStatus::Failed | ArchiveStatus::Partial { .. })
+    }
 }
 
 #[cfg(test)]

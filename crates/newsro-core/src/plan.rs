@@ -228,7 +228,7 @@ pub struct Lookups {
 const QUERY: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'_').remove(b'.').remove(b'~');
 const HOTNEWS_FIELDS: &str = "date,date_gmt,link,title,excerpt,jetpack_featured_media_url,parsely";
 const WORDPRESS_FIELDS: &str = "id,date,date_gmt,modified_gmt,link,title,excerpt,jetpack_featured_media_url,parsely,_links,_embedded&_embed=author,wp:featuredmedia";
-const AGERPRES_SECTIONS: [(&str, f64); 3] = [("politic", 1.4), ("social", 2.0), ("economic", 1.6)];
+pub(crate) const AGERPRES_SECTIONS: [(&str, f64); 3] = [("politic", 1.4), ("social", 2.0), ("economic", 1.6)];
 
 pub fn encode(text: &str) -> String {
     utf8_percent_encode(text, QUERY).to_string()

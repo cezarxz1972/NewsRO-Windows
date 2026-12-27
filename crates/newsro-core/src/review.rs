@@ -296,7 +296,7 @@ mod tests {
 
     #[test]
     fn a_briefing_of_an_old_day_is_exported_without_made_up_hours() {
-        use crate::briefing::{BriefingPeriod, DailyBriefingBuilder};
+        use crate::briefing::{BriefingPeriod, BriefingScope, DailyBriefingBuilder};
         let day = CalendarDay::new(2016, 5, 3).unwrap();
         let noon = bucharest_time(2016, 5, 3, 12, 0, 0).unwrap();
         let mut budget = sample("Guvernul a aprobat bugetul, \"cu amendamente\"", Source::Protv, noon);
@@ -304,7 +304,7 @@ mod tests {
         let mut quake = sample("Cutremur în Vrancea <4,5 pe Richter>", Source::Hotnews, noon + 3_600_000);
         quake.author = Some("Ana Pop".into());
         let stories = crate::ranking::rank(&[budget, quake], &Default::default(), day.end(), &Default::default());
-        let build = |period| DailyBriefingBuilder::default().build(&stories, day, period, &[], noon);
+        let build = |period| DailyBriefingBuilder::default().build(&stories, day, period, &BriefingScope::default(), noon);
         let briefing = build(BriefingPeriod::AllDay);
         assert_eq!(briefing.story_count, 2);
         let csv = render_briefing(Format::Csv, &briefing);

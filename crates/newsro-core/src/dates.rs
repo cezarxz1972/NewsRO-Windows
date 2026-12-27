@@ -289,6 +289,11 @@ impl CalendarDay {
         (other.naive() - self.naive()).num_days()
     }
 
+    /// "septembrie"
+    pub fn month_name(self) -> &'static str {
+        MONTH_NAMES[self.month as usize - 1]
+    }
+
     /// "sep"
     pub fn short_month(self) -> &'static str {
         SHORT_MONTHS[self.month as usize - 1]

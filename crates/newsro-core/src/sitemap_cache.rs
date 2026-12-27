@@ -119,5 +119,5 @@ fn entry(line: &str) -> Option<SitemapEntry> {
     let date = fields.next()?.parse::<i64>().ok().map(|s| s * 1000);
     let url = fields.next()?.to_string();
     let title = fields.next().filter(|t| !t.is_empty()).map(str::to_string);
-    Some(SitemapEntry { url, date, title, image_url: None })
+    Some(SitemapEntry { url, date, is_publication: false, title, image_url: None })
 }

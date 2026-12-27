@@ -21,7 +21,7 @@ use newsro_core::research::{self, build, progress_line, Command, Results, Snapsh
 use newsro_core::resolver::{attribute, heading, known_slugs, matches, slugs, ListingPager};
 use newsro_core::search::{MatchMode, Sort};
 use newsro_core::seeker::{seek, Probe};
-use newsro_core::service::{Engine, EngineConfig};
+use newsro_core::service::{Engine, EngineConfig, Fetchers};
 use newsro_core::signoff::journalist;
 use newsro_core::sitemap_cache::Validators;
 use newsro_core::store::{Filter, Hydrated, Store};
@@ -200,7 +200,7 @@ fn protv_md_is_never_stirile_protv() {
     let listed = search_listing_items(html, Source::Protv);
     assert_eq!(listed.iter().map(|i| i.url.as_str()).collect::<Vec<_>>(), ["https://stirileprotv.ro/stiri/actualitate/o-stire-de-la-bucuresti-destul-de-lunga.html"]);
     let volume = Volume { urls: vec![], first: day(2021, 9, 1), last: day(2021, 9, 30) };
-    let entry = |url: &str| SitemapEntry { url: url.into(), date: Some(volume.first.start()), title: None, image_url: None };
+    let entry = |url: &str| SitemapEntry { url: url.into(), date: Some(volume.first.start()), is_publication: false, title: None, image_url: None };
     let entries = ["https://protv.md/stiri/actualitate/alegeri-rezultate-finale.html", "https://stirileprotv.ro/stiri/actualitate/alegeri-rezultate-finale.html"].map(entry);
     let kept = volume.articles(&entries, Source::Protv);
     assert!(kept.len() == 1 && kept[0].url.starts_with("https://stirileprotv.ro/"));
@@ -643,7 +643,7 @@ fn a_past_month_is_read_once_survives_a_restart_and_answers_offline() {
 fn engine(stub: Arc<Stub>) -> Arc<Engine> {
     let config = EngineConfig::default();
     let http = Http::new(config.source_budget);
-    Arc::new(Engine::with_fetch(Arc::new(Store::in_memory().unwrap()), None, config, http, stub.clone(), stub))
+    Arc::new(Engine::with_fetch(Arc::new(Store::in_memory().unwrap()), None, config, http, Fetchers { listings: stub.clone(), stories: stub.clone(), copies: stub }))
 }
 
 struct Running {

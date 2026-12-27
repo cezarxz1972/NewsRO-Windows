@@ -15,9 +15,9 @@ use futures::StreamExt;
 use serde::Serialize;
 use tokio::sync::Semaphore;
 
-use crate::archive::{self, ArchiveStatus, SitemapEntry};
-use crate::dates::{now_ms, parse_date_query, CalendarDay, DateQuery};
 use crate::custom::{self, CustomSource};
+use crate::dates::{now_ms, parse_date_query, DateQuery};
+use crate::day_archive::DayArchive;
 use crate::external;
 use crate::extract::{extract_article, extract_page_meta, PageMeta};
 use crate::feed::{feed_articles, parse_feed, Feed};
@@ -30,16 +30,19 @@ use crate::net::{Http, NetError, MAX_TEXT};
 use crate::parse::{article_from_listing, article_spans, articles_from_items, edit_stamped, homepage_articles, homepage_images, ordered_slugs, wordpress_articles};
 use crate::pictures::{is_refusal, Pictures};
 use crate::plan::{Cursor, Query};
-use crate::reader::{ArchiveReader, Fetch, Paced, State, Step};
+use crate::protv_archive::ProTvArchive;
+use crate::protv_recovery::Recovery;
 use crate::quality::{self, Comparison, Density};
 use crate::ranking::{rank, RankingConfig};
+use crate::reader::{ArchiveReader, Fetch, Paced, State, Step};
 use crate::rss::parse_rss;
-use crate::search::{self, latest_endpoint, merge_results, merge_wire, Format, MatchMode};
+use crate::search::{self, latest_endpoint, merge_wire, Format};
 use crate::store::{Shelf, Store};
 use crate::text::{canonical, slug, truncate};
 use crate::trends::{self, BreakingSpike, TrendingTopic};
 use crate::video::observator;
 use crate::wayback::{self, Snapshot};
+use crate::wayback_list::ArchiveOrg;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -81,23 +84,6 @@ pub struct OpenedArticle {
     pub offline: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DateArchiveResult {
-    pub day: String,
-    /// Same ranking + clustering pipeline as `Astăzi`, with the chosen day as the reference
-    /// timestamp (not `now`, so scores do not decay to zero for historical dates).
-    pub stories: Vec<RankedStory>,
-    pub reference_time: i64,
-    pub title: String,
-    pub query_text: String,
-    pub previous_query: String,
-    pub next_query: Option<String>,
-    pub keywords: String,
-    pub articles: Vec<Article>,
-    pub statuses: HashMap<Source, ArchiveStatus>,
-}
-
 pub struct EngineConfig {
     /// Per-request and per-source budget (5–8 s).
     pub source_budget: Duration,
@@ -114,18 +100,25 @@ impl Default for EngineConfig {
 pub const THUMBNAIL_FOLDER: &str = "thumbs";
 pub const SITEMAP_FOLDER: &str = "sitemaps";
 
-type SitemapCache = Vec<(String, Instant, Arc<Vec<SitemapEntry>>)>;
-
-/// Sitemap files by their number.
-type NumberedFiles = Vec<(u32, String)>;
+/// The ways an engine reads what it does not get from the feeds (tests answer without a network).
+pub struct Fetchers {
+    /// The outlets' archives.
+    pub listings: Arc<dyn Fetch>,
+    /// Pages of single stories.
+    pub stories: Arc<dyn Fetch>,
+    /// web.archive.org, for stories an outlet lost.
+    pub copies: Arc<dyn Fetch>,
+}
 
 pub struct Engine {
     http: Http,
     /// The outlets' archives, listing by listing and sitemap by sitemap.
-    reader: ArchiveReader,
+    reader: Arc<ArchiveReader>,
+    /// Any single day, outlet by outlet.
+    pub(crate) days: DayArchive,
     /// Pages of single search results.
     stories: Arc<dyn Fetch>,
-    store: Arc<Store>,
+    pub(crate) store: Arc<Store>,
     budget: Duration,
     /// At most 4 concurrent page / feed / sitemap fetches (battery- and socket-friendly).
     net: Arc<Semaphore>,
@@ -145,9 +138,6 @@ pub struct Engine {
     /// Number of priority-1 hydrations running (the background sweep yields to them).
     priority_active: AtomicUsize,
     paused: AtomicBool,
-    sitemaps: tokio::sync::Mutex<SitemapCache>,
-    observator_files: tokio::sync::Mutex<Option<(Instant, NumberedFiles)>>,
-    observator_starts: Mutex<HashMap<String, i64>>,
     /// The last opened articles, the current one last.
     articles: Mutex<Vec<(String, Instant, Arc<ExtractedArticle>)>>,
     /// When each page was last read, for [`Engine::check_edits`].
@@ -155,7 +145,7 @@ pub struct Engine {
     /// The PC's address on the network it is on, to notice when it joins another one.
     network: Mutex<Option<IpAddr>>,
     /// The ranked stories of the last feed load (the briefing for today is built from them).
-    last_stories: Mutex<Vec<RankedStory>>,
+    pub(crate) last_stories: Mutex<Vec<RankedStory>>,
     /// How each outlet answered last, for Settings.
     health: Tracker,
     memory: MemoryCache,
@@ -202,14 +192,19 @@ impl Engine {
     pub fn new(store: Arc<Store>, cache_dir: Option<&Path>, config: EngineConfig) -> Engine {
         let http = Http::new(config.source_budget);
         let paced = Arc::new(Paced { http: http.clone(), budget: config.source_budget, spare: 0 });
-        Engine::with_fetch(store, cache_dir, config, http, paced.clone(), paced)
+        let copies = Arc::new(ArchiveOrg { http: http.clone() });
+        Engine::with_fetch(store, cache_dir, config, http, Fetchers { listings: paced.clone(), stories: paced, copies })
     }
 
     /// With other ways to read archives and results (tests answer them without a network).
-    pub fn with_fetch(store: Arc<Store>, cache_dir: Option<&Path>, config: EngineConfig, http: Http, listings: Arc<dyn Fetch>, stories: Arc<dyn Fetch>) -> Engine {
+    pub fn with_fetch(store: Arc<Store>, cache_dir: Option<&Path>, config: EngineConfig, http: Http, fetch: Fetchers) -> Engine {
+        let Fetchers { listings, stories, copies } = fetch;
+        let reader = Arc::new(ArchiveReader::new(listings.clone(), cache_dir.map(|d| d.join(SITEMAP_FOLDER))));
+        let protv = ProTvArchive::new(listings.clone(), reader.clone(), Some(store.clone()), Some(Recovery::new(listings.clone(), copies)));
         Engine {
             http,
-            reader: ArchiveReader::new(listings, cache_dir.map(|d| d.join(SITEMAP_FOLDER))),
+            days: DayArchive::new(listings, store.clone(), protv, config.source_budget * 3),
+            reader,
             stories,
             store,
             budget: config.source_budget,
@@ -224,9 +219,6 @@ impl Engine {
             indexing: AtomicBool::new(false),
             priority_active: AtomicUsize::new(0),
             paused: AtomicBool::new(false),
-            sitemaps: tokio::sync::Mutex::new(Vec::new()),
-            observator_files: tokio::sync::Mutex::default(),
-            observator_starts: Mutex::new(HashMap::new()),
             articles: Mutex::new(Vec::new()),
             last_read: Mutex::new(HashMap::new()),
             network: Mutex::new(local_address()),
@@ -285,11 +277,6 @@ impl Engine {
 
     pub fn health(&self) -> &Tracker {
         &self.health
-    }
-
-    async fn net_bytes(&self, url: &str, force: bool, headers: &[(&str, &str)], max: usize) -> Option<Vec<u8>> {
-        let _permit = self.net.acquire().await.ok()?;
-        within(self.budget * 2, self.http.get_bytes(url, force, headers, max)).await?.ok()
     }
 
     /// Outlets of `failed` that wait for the person to pass a check in a browser.
@@ -468,60 +455,6 @@ impl Engine {
         FeedResult { generated_at: now, failed, needs_check, stories, spikes, topics }
     }
 
-    // ---------- Briefing ----------
-
-    /// The local daily digest for `day` (today: the last feed; any other day: that day's archive
-    /// through the same ranking pipeline). No network beyond the feed / archive itself, no API.
-    pub async fn briefing(&self, day: CalendarDay, period: crate::briefing::BriefingPeriod, sources: &[Source]) -> crate::briefing::DailyBriefing {
-        let now = now_ms();
-        let (stories, mut silent) = if day == CalendarDay::containing(now) {
-            let have = self.last_stories.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            if have.is_empty() {
-                let feed = self.load_feed(false).await;
-                (feed.stories, feed.failed)
-            } else {
-                (have, Vec::new())
-            }
-        } else {
-            let found = self.date_archive(&DateQuery { day, keywords: String::new() }, sources).await;
-            (found.stories, found.statuses.into_iter().filter(|(_, status)| matches!(status, ArchiveStatus::Failed)).map(|(source, _)| source).collect())
-        };
-        silent.retain(|s| sources.is_empty() || sources.contains(s));
-        silent.sort_by_key(|s| s.display_name().to_string());
-        let mut briefing = crate::briefing::DailyBriefingBuilder::default().build(&stories, day, period, sources, now);
-        briefing.silent = silent;
-        briefing
-    }
-
-    // ---------- Local index extension ----------
-
-    /// "Extinde indexul local (ultimele pagini)": walks the last `days` days of every outlet's
-    /// archive (sitemaps / REST, cached per month) and stores the headlines as lightweight
-    /// metadata rows, so offline search reaches further back. Cancellable, with a progress callback
-    /// `(day_index, days, rows_added)`.
-    pub async fn extend_index<P>(&self, days: u32, cancel: &AtomicBool, mut on_progress: P) -> usize
-    where
-        P: FnMut(u32, u32, usize),
-    {
-        let now = now_ms();
-        let today = CalendarDay::containing(now);
-        let mut added = 0;
-        for i in 0..days {
-            if cancel.load(Ordering::SeqCst) || self.is_paused() {
-                break;
-            }
-            let day = today.adding(-(i as i64));
-            let budget = self.budget * 3;
-            let outcomes = join_all(Source::active().into_iter().map(|source| async move { within(budget, self.fetch_day(source, day, now)).await })).await;
-            let mut rows: Vec<Article> = outcomes.into_iter().flatten().filter_map(|o| o.0).flat_map(|l| archive::filter_to_day(l, day)).filter(|a| !a.is_noise).collect();
-            let known = self.store.article_count().unwrap_or(0);
-            let _ = self.store.upsert_articles_at(&mut rows, now);
-            added += (self.store.article_count().unwrap_or(known) - known).max(0) as usize;
-            on_progress(i + 1, days, added);
-        }
-        added
-    }
-
     // ---------- Latest ----------
 
     pub fn latest_from_rss(source: Source, xml: &str, now: i64) -> Vec<Article> {
@@ -639,241 +572,6 @@ impl Engine {
 
     pub fn detect_date(query: &str) -> Option<DateQuery> {
         parse_date_query(query, now_ms())
-    }
-
-    // ---------- Exact-day archives ----------
-
-    pub async fn date_archive(&self, query: &DateQuery, sources: &[Source]) -> DateArchiveResult {
-        let now = now_ms();
-        let day = query.day;
-        let today = CalendarDay::containing(now);
-        let sources: Vec<Source> = if sources.is_empty() { Source::active() } else { sources.to_vec() };
-        let mut statuses = HashMap::new();
-        let mut articles = Vec::new();
-        if day > today {
-            for s in &sources {
-                statuses.insert(*s, ArchiveStatus::Unavailable { reason: "data este în viitor".into() });
-            }
-        } else {
-            let budget = self.budget * 3;
-            let outcomes = join_all(sources.iter().map(|&source| async move {
-                match within(budget, self.fetch_day(source, day, now)).await {
-                    Some(o) => (source, o),
-                    None => (source, (None, Some(ArchiveStatus::Failed))),
-                }
-            }))
-            .await;
-            for (source, (list, note)) in outcomes {
-                let Some(list) = list else {
-                    statuses.insert(source, note.unwrap_or(ArchiveStatus::Failed));
-                    continue;
-                };
-                let strict = archive::filter_to_day(list, day);
-                statuses.insert(source, if strict.is_empty() { note.unwrap_or(ArchiveStatus::Empty) } else { ArchiveStatus::Found { count: strict.len() } });
-                articles.extend(strict);
-            }
-        }
-        // Articles already cached locally for that day fill in titles, images and authors.
-        let local = archive::filter_to_day(self.store.between(day.start(), day.next_start(), &sources).unwrap_or_default(), day);
-        let mut merged = merge_results(local, articles);
-        if !query.keywords.is_empty() {
-            // Sitemap items carry only slug titles: keep candidates that match now or still await
-            // hydration (the post-hydration relevance filter evicts false positives later).
-            merged.retain(|a| search::matches(a, &query.keywords, MatchMode::All) || !self.store.needs_hydration(std::slice::from_ref(a)).is_empty());
-        }
-        merged.retain(|a| !a.is_noise);
-        merged.sort_by(|a, b| b.published_at.cmp(&a.published_at).then_with(|| b.id.cmp(&a.id)));
-        let _ = self.store.apply_authors(&mut merged);
-        let _ = self.store.upsert_articles_at(&mut merged, now);
-        // The same RankingEngine + clustering as `Astăzi`, ranked against the end of the chosen
-        // day (not `now`), so historical scores do not decay to zero.
-        let reference_time = if day == today { now } else { day.end() };
-        let mut stories = rank(&merged, &HashMap::new(), reference_time, &RankingConfig::default());
-        for st in &mut stories {
-            st.lead.summary = truncate(&st.lead.summary, 320);
-        }
-        let next = day.adding(1);
-        DateArchiveResult {
-            day: day.iso(),
-            stories,
-            reference_time,
-            title: day.title(),
-            query_text: query.text_for(day),
-            previous_query: query.text_for(day.adding(-1)),
-            next_query: (next <= today).then(|| query.text_for(next)),
-            keywords: query.keywords.clone(),
-            articles: merged,
-            statuses,
-        }
-    }
-
-    async fn fetch_day(&self, source: Source, day: CalendarDay, now: i64) -> (Option<Vec<Article>>, Option<ArchiveStatus>) {
-        match source {
-            Source::Hotnews => self.wordpress_day(source, day, now).await,
-            Source::Custom(_) if source.is_wordpress() => self.wordpress_day(source, day, now).await,
-            // No public archive: the caller adds what the local index holds for that day.
-            Source::Custom(_) | Source::Web(_) => (Some(Vec::new()), Some(ArchiveStatus::Unavailable { reason: "doar știrile deja adunate".into() })),
-            Source::Digi24 => self.sitemap_day(&[archive::digi24_sitemap_url(day)], day, source, CalendarDay::new(2012, 6, 1).unwrap()).await,
-            Source::Protv => self.sitemap_day(&[archive::protv_sitemap_url(day)], day, source, CalendarDay::new(2017, 1, 1).unwrap()).await,
-            Source::Kanald => self.sitemap_day(&archive::kanald_sitemap_urls(day, now), day, source, CalendarDay::new(2017, 1, 1).unwrap()).await,
-            Source::Observator => self.observator_day(day).await,
-            Source::Agerpres => self.agerpres_day(day).await,
-        }
-    }
-
-    async fn wordpress_day(&self, source: Source, day: CalendarDay, now: i64) -> (Option<Vec<Article>>, Option<ArchiveStatus>) {
-        let mut out = Vec::new();
-        for page in 1..=4 {
-            let Some(text) = self.net_text(&archive::wordpress_day_url(source.home(), day, page, 50), false).await else {
-                // WordPress answers 400 past the last page; earlier pages already count.
-                return if page == 1 { (None, Some(ArchiveStatus::Failed)) } else { (Some(out), None) };
-            };
-            let batch = wordpress_articles(&text, source, now);
-            let n = batch.len();
-            out.extend(batch);
-            if n < 50 {
-                break;
-            }
-        }
-        (Some(out), None)
-    }
-
-    async fn sitemap(&self, url: &str) -> Option<Arc<Vec<SitemapEntry>>> {
-        {
-            let mut cache = self.sitemaps.lock().await;
-            cache.retain(|c| c.1.elapsed() < Duration::from_secs(600));
-            if let Some(c) = cache.iter().find(|c| c.0 == url) {
-                return Some(c.2.clone());
-            }
-        }
-        // Days open much faster from a copy on disk; Știrile ProTV's months carry nothing it loses.
-        let entries = if let Some(closed_since) = archive::closed_protv_month(url, now_ms()) {
-            self.reader.sitemap(url, Some(closed_since), now_ms()).await.ok()?
-        } else {
-            let mut data = self.net_bytes(url, false, &[], 40 << 20).await?;
-            if archive::is_gzip(&data) {
-                data = archive::gunzip(&data, 80 << 20)?;
-            }
-            tokio::task::spawn_blocking(move || archive::sitemap_entries(&data)).await.ok()?
-        };
-        if entries.is_empty() {
-            return None;
-        }
-        let entries = Arc::new(entries);
-        let mut cache = self.sitemaps.lock().await;
-        cache.retain(|c| c.0 != url);
-        cache.push((url.to_string(), Instant::now(), entries.clone()));
-        // At most three parsed sitemaps in memory (day-by-day stepping reuses the month).
-        while cache.len() > 3 {
-            cache.remove(0);
-        }
-        Some(entries)
-    }
-
-    async fn sitemap_day(&self, urls: &[String], day: CalendarDay, source: Source, earliest: CalendarDay) -> (Option<Vec<Article>>, Option<ArchiveStatus>) {
-        if day < earliest {
-            return (Some(Vec::new()), Some(ArchiveStatus::Unavailable { reason: format!("arhiva publică începe în {}", earliest.year) }));
-        }
-        let mut out = Vec::new();
-        let mut loaded = false;
-        for url in urls {
-            if let Some(entries) = self.sitemap(url).await {
-                loaded = true;
-                out.extend(archive::articles_from_entries(&entries, day, source));
-            }
-        }
-        if loaded {
-            (Some(out), None)
-        } else {
-            (None, Some(ArchiveStatus::Failed))
-        }
-    }
-
-    async fn observator_start(&self, url: &str) -> Option<i64> {
-        if let Some(s) = self.observator_starts.lock().unwrap_or_else(|e| e.into_inner()).get(url) {
-            return Some(*s);
-        }
-        let data = self.net_bytes(url, false, &[("Range", "bytes=0-8191")], 1 << 20).await?;
-        let head = &data[..data.len().min(8192)];
-        let start = archive::representative_start(&archive::sitemap_entries(head))?;
-        self.observator_starts.lock().unwrap_or_else(|e| e.into_inner()).insert(url.to_string(), start);
-        Some(start)
-    }
-
-    async fn observator_day(&self, day: CalendarDay) -> (Option<Vec<Article>>, Option<ArchiveStatus>) {
-        if day < archive::observator_first_day() {
-            return (Some(Vec::new()), Some(ArchiveStatus::Unavailable { reason: "arhiva publică începe în 2020".into() }));
-        }
-        let files = {
-            let mut files = self.observator_files.lock().await;
-            // A new file starts every few weeks; the app may stay open for that long.
-            if files.as_ref().is_none_or(|(read, list)| list.is_empty() || read.elapsed() > Duration::from_secs(3 * 3600)) {
-                let Some(index) = self.net_bytes(archive::OBSERVATOR_INDEX, false, &[], 4 << 20).await else {
-                    return (None, Some(ArchiveStatus::Failed));
-                };
-                *files = Some((Instant::now(), archive::observator_article_sitemaps(&index)));
-            }
-            files.as_ref().map(|f| f.1.clone()).unwrap_or_default()
-        };
-        if files.is_empty() {
-            return (None, Some(ArchiveStatus::Failed));
-        }
-        // Binary search with cheap Range probes of each file's first entries.
-        let (mut low, mut high, mut chosen) = (0i64, files.len() as i64 - 1, 0usize);
-        while low <= high {
-            let mid = ((low + high) / 2) as usize;
-            let Some(start) = self.observator_start(&files[mid].1).await else { return (None, Some(ArchiveStatus::Failed)) };
-            if start < day.next_start() {
-                chosen = mid;
-                low = mid as i64 + 1;
-            } else {
-                high = mid as i64 - 1;
-            }
-        }
-        let mut candidates = vec![chosen];
-        let chosen_start = self.observator_starts.lock().unwrap_or_else(|e| e.into_inner()).get(&files[chosen].1).copied();
-        if chosen_start.is_some_and(|s| s > day.start()) && chosen > 0 {
-            candidates.insert(0, chosen - 1);
-        }
-        let mut out = Vec::new();
-        let mut loaded = false;
-        for i in candidates {
-            if let Some(entries) = self.sitemap(&files[i].1).await {
-                loaded = true;
-                out.extend(archive::articles_from_entries(&entries, day, Source::Observator));
-            }
-        }
-        if loaded {
-            (Some(out), None)
-        } else {
-            (None, Some(ArchiveStatus::Failed))
-        }
-    }
-
-    async fn agerpres_day(&self, day: CalendarDay) -> (Option<Vec<Article>>, Option<ArchiveStatus>) {
-        let none = || (Some(Vec::new()), Some(ArchiveStatus::Unavailable { reason: "nu a publicat rezumatul acestei zile".into() }));
-        if day.is_weekend() {
-            return (Some(Vec::new()), Some(ArchiveStatus::Unavailable { reason: "rezumatul zilei apare doar în zilele lucrătoare".into() }));
-        }
-        let mut number = archive::agerpres_estimate(day);
-        let mut tried = HashSet::new();
-        for _ in 0..5 {
-            if !tried.insert(number) {
-                break;
-            }
-            let Some(html) = self.net_text(&archive::agerpres_digest_url(number), false).await else { return (None, Some(ArchiveStatus::Failed)) };
-            let Some(covered) = archive::agerpres_digest_day(&html) else { return (None, Some(ArchiveStatus::Failed)) };
-            if covered == day {
-                return (Some(archive::agerpres_articles(&html, day)), None);
-            }
-            let correction = archive::weekdays_between(covered, day);
-            // Holidays have no digest: neighbours on both sides mean there is none for this day.
-            if correction == 0 || tried.contains(&(number + correction)) {
-                return none();
-            }
-            number = (number + correction).max(1);
-        }
-        none()
     }
 
     // ---------- Reader View ----------
@@ -1532,19 +1230,6 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[tokio::test]
-    async fn future_days_are_refused_without_network() {
-        let engine = Engine::new(Arc::new(Store::in_memory().unwrap()), None, EngineConfig::default());
-        let q = DateQuery { day: CalendarDay::new(2099, 1, 1).unwrap(), keywords: String::new() };
-        let r = engine.date_archive(&q, &Source::ALL).await;
-        assert!(r.articles.is_empty());
-        assert_eq!(r.statuses.len(), 6);
-        assert!(r.statuses.values().all(|s| matches!(s, ArchiveStatus::Unavailable { .. })));
-        assert_eq!(r.title, "1 Ianuarie 2099");
-        assert_eq!(r.previous_query, "31 dec 2098");
-        assert!(r.next_query.is_none());
-    }
 
     #[tokio::test]
     async fn without_a_connection_the_sweep_stops_and_marks_nothing_as_read() {
