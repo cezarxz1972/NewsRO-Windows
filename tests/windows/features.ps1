@@ -13,6 +13,15 @@ Copy-Item "$PSScriptRoot\smoke.mjs" C:\Lucru
 npm install --no-save --no-package-lock --prefix C:\Lucru playwright-core@1
 New-Item -ItemType Directory -Force report, C:\Lucru\raport | Out-Null
 
+# Notifications go through the taskbar, which must belong to the same account, as on a real desktop.
+Set-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' -Name AutoRestartShell -Value 0 -Type DWord
+Stop-Process -Name explorer -Force -ErrorAction SilentlyContinue
+$shell = Start-AsTester C:\Windows\explorer.exe
+for ($i = 0; $i -lt 60 -and [NewsRO.Win32]::FindWindowW('Shell_TrayWnd', [NullString]::Value) -eq [IntPtr]::Zero; $i++) { Start-Sleep -Milliseconds 500 }
+Say "Taskbar of the test account after $($i / 2) s, explorer $(if ($shell.HasExited) { "ended with $($shell.ExitCode)" } else { 'running' })"
+Start-Sleep -Seconds 5
+Save-Desktop 'desktop.png'
+
 Start-Monitor
 $log = Join-Path (Resolve-Path report) 'probe.log'
 $run = Start-AsTester (Get-Command node).Source "C:\Lucru\smoke.mjs `"$exe`" C:\Lucru\raport" $log
