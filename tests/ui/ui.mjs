@@ -621,6 +621,159 @@ await check('An online result opens in the Reader once its page is known', async
   same(await page.evaluate(() => navigator.clipboard.readText()), 'https://news.google.com/rss/articles/CBMi-2026-3?oc=5', 'link');
 });
 
+const inTab = (page, n) => page.locator('#page [data-id]').nth(n).click({ modifiers: ['Control'] });
+const tabTitles = (page) => page.$$eval('#tab-bar .tab-name span:last-of-type', (all) => all.map((x) => x.textContent));
+const front = (page) => page.textContent('#reader-body h1');
+const readerGone = (page) => until(page, () => document.querySelector('#reader').hidden);
+
+await check('Tabs: each keeps its text, its place and its comparison', async (page) => {
+  await openStory(page, 0);
+  const first = await front(page);
+  await page.evaluate(() => { document.querySelector('#reader-scroll').scrollTop = 420; });
+  await page.evaluate(() => openInTab(backend.stories[1].lead.id));
+  await until(page, () => state.reader.content && document.querySelectorAll('.tab').length === 2);
+  const second = await front(page);
+  same(await tabTitles(page), [first, second], 'tabs');
+  same(await page.evaluate(() => document.querySelector('#reader-scroll').scrollTop), 0, 'the new tab starts at its top');
+  await page.waitForTimeout(out ? 400 : 0);
+  await shot(page, 'taburi');
+  await page.keyboard.press('Control+Backslash');
+  await until(page, () => state.split?.content);
+  await page.keyboard.press('Control+Tab');
+  same(await front(page), first, 'after Ctrl+Tab');
+  need(await page.isHidden('#reader-side'), 'the comparison belongs to the other tab');
+  const place = await page.evaluate(() => document.querySelector('#reader-scroll').scrollTop);
+  need(Math.abs(place - 420) < 3, `place ${place}`);
+  await page.keyboard.press('Control+2');
+  same(await front(page), second, 'after Ctrl+2');
+  need(await page.isVisible('#side-body h1'), 'the comparison came back');
+  same((await asked(page, 'get_article')).length, 3, 'pages asked for: two stories and a comparison');
+  // Escape closes the comparison, then nothing: two tabs are open.
+  await page.keyboard.press('Escape');
+  need(await page.isHidden('#reader-side'), 'the comparison stays');
+  await page.keyboard.press('Escape');
+  same((await tabTitles(page)).length, 2, 'tabs after Escape');
+  await page.click('#reader-back');
+  await readerGone(page);
+  await page.click('#tabs-btn:has-text("Taburi (2)")');
+  same(await front(page), second, 'back to the tabs');
+  need(await page.isHidden('#tabs-btn'), 'the button stays over the tabs');
+  await page.keyboard.press('Control+w');
+  same(await front(page), first, 'after Ctrl+W');
+  need(await page.isHidden('#tab-bar'), 'one story needs no tabs');
+  await page.keyboard.press('Escape');
+  await readerGone(page);
+  need(await page.isHidden('#tabs-btn'), 'a closed tab is still counted');
+});
+
+await check('Tabs open with Ctrl+click and the middle button, at most eight', async (page) => {
+  await view(page, 'latest');
+  await page.waitForSelector('.wire-item');
+  for (let i = 0; i < 9; i++) {
+    if (i % 2) await page.locator('#page [data-id]').nth(i).click({ button: 'middle' }); else await inTab(page, i);
+    await until(page, (id) => state.reader?.article.id === id && state.reader.content, await page.locator('#page [data-id]').nth(i).getAttribute('data-id'));
+    if (i < 8) { await page.click('#reader-back'); await readerGone(page); }
+  }
+  same(await page.locator('.tab').count(), 8, 'tabs');
+  need(/Cel mult 8 taburi/.test(await page.textContent('#toast')), 'nobody says which tab was closed');
+  const ids = await page.evaluate(() => tabs.list.map((t) => t.reader.article.id));
+  const listed = await page.$$eval('#page [data-id]', (all) => all.slice(0, 9).map((x) => x.dataset.id));
+  same(ids, listed.slice(1), 'the oldest tab went');
+  // A story that is open comes in front instead of opening twice.
+  await page.click('#reader-back');
+  await readerGone(page);
+  await inTab(page, 3);
+  same(await page.evaluate(() => [tabs.list.length, state.reader.article.id]), [8, listed[3]], 'open already');
+  await page.locator('.tab').nth(5).click({ button: 'middle' });
+  same(await page.locator('.tab').count(), 7, 'after the middle button');
+  await page.locator('.tab.active').click({ button: 'right' });
+  await page.click('#menu button:has-text("Închide celelalte taburi")');
+  same(await page.evaluate(() => [tabs.list.length, state.reader.article.id]), [1, listed[3]], 'the others closed');
+});
+
+await check('A page that comes late is drawn only in its own tab', async (page) => {
+  await page.evaluate(() => {
+    const answer = backend.answers.get_article;
+    const slow = backend.stories[0].lead.url;
+    backend.answers.get_article = (args) => (args.url === slow ? new Promise((done) => { backend.arrive = () => done(answer(args)); }) : answer(args));
+    openInTab(backend.stories[0].lead.id);
+    openInTab(backend.stories[1].lead.id);
+  });
+  await until(page, () => state.reader.content && backend.arrive);
+  const shown = await page.innerHTML('#reader-body');
+  await page.evaluate(() => backend.arrive());
+  await until(page, () => tabs.list[0].reader.content);
+  same(await page.innerHTML('#reader-body'), shown, 'the tab in front');
+  await page.keyboard.press('Control+1');
+  need(await page.locator('#reader-body [data-seg="b0"]').count(), 'the text is missing');
+  same(await page.locator('#reader-body .skeleton').count(), 0, 'placeholders');
+});
+
+await check('A video stops with its tab and goes on from there', async (page) => {
+  await page.evaluate(() => {
+    openInTab(backend.stories[0].lead.id);
+    openInTab(backend.stories[1].lead.id);
+    showTab(tabs.list[0].id);
+    const v = document.createElement('video');
+    Object.defineProperty(v, 'currentTime', { value: 42 });
+    document.querySelector('#reader-body').append(v);
+    state.reader.video = v;
+    showTab(tabs.list[1].id);
+  });
+  same(await page.locator('#reader video').count(), 0, 'players left');
+  same(await page.evaluate(() => [tabs.list[0].reader.stoppedAt, tabs.list[0].reader.video]), [42, null], 'where it stopped');
+});
+
+await check('Space shows a story without leaving the list', async (page) => {
+  await view(page, 'latest');
+  await page.waitForSelector('.wire-item');
+  await page.keyboard.press('ArrowDown');
+  await page.keyboard.press('j');
+  const focused = () => page.evaluate(() => document.activeElement.dataset.id);
+  const ids = await page.$$eval('#page [data-id]', (all) => all.map((x) => x.dataset.id));
+  same(await focused(), ids[1], 'selection');
+  await page.keyboard.press('Space');
+  need(await page.isVisible('#quick') && await page.isHidden('#reader'), 'Space opened something else');
+  await until(page, () => document.querySelectorAll('#quick-body p:not(.lead)').length >= 1 && !document.querySelector('#quick-body .spinner'));
+  need(await page.locator('#quick-body p:not(.lead)').count() <= 2, 'more than two paragraphs');
+  await shot(page, 'previzualizare');
+  const before = (await asked(page, 'get_article')).length;
+  await page.keyboard.press('ArrowDown');
+  await page.keyboard.press('ArrowDown');
+  await page.waitForTimeout(400);
+  same(await page.evaluate(() => quick.id), ids[3], 'the preview follows the selection');
+  same((await asked(page, 'get_article')).length - before, 1, 'pages asked for while passing');
+  await page.keyboard.press('s');
+  await page.waitForSelector('#quick-save:has-text("Salvat")');
+  same((await asked(page, 'library_toggle_saved')).length, 1, 'saved once');
+  await page.keyboard.press('Escape');
+  need(await page.isHidden('#quick') && await page.isHidden('#reader'), 'Escape');
+  await page.keyboard.press('k');
+  same(await focused(), ids[2], 'the list keeps its place');
+  await page.keyboard.press('Space');
+  await page.keyboard.press('Enter');
+  await until(page, () => state.reader?.content);
+  same(await page.evaluate(() => state.reader.article.id), ids[2], 'opened');
+  need(await page.isHidden('#quick'), 'the preview stays over the Reader');
+  await page.keyboard.press('Escape');
+  await readerGone(page);
+  // While typing, the letters and the space are text.
+  await page.focus('#search-input');
+  await page.keyboard.type('jk s');
+  same(await page.inputValue('#search-input'), 'jk s', 'typed');
+  need(await page.isHidden('#quick'), 'a preview while typing');
+});
+
+await check('The address for the phone, as a QR code', async (page) => {
+  await openStory(page, 0);
+  await choose(page, '#reader-more', 'Cod QR');
+  await page.waitForSelector('#sheet svg.qr');
+  await shot(page, 'cod-qr');
+  const { width, height } = await page.locator('#sheet svg.qr').boundingBox();
+  need(width >= 200 && Math.abs(width - height) < 1, `the code is ${width} × ${height}`);
+  same((await asked(page, 'qr_code')).map((a) => a.text), [await page.evaluate(() => state.reader.article.url)], 'address');
+});
+
 await check('A problem at launch stays on screen', async (page) => {
   await page.waitForSelector('#sheet[open] >> text=Baza de date a fost refăcută.');
 }, { before: () => { backend.answers.startup_notice = () => 'Baza de date a fost refăcută.'; } });

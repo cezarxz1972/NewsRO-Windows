@@ -79,6 +79,11 @@ pub async fn open_link(state: State<'_, AppState>, url: String, save: bool) -> C
 }
 
 #[tauri::command]
+pub fn qr_code(text: String) -> Option<String> {
+    newsro_core::qr::svg(&text)
+}
+
+#[tauri::command]
 pub async fn find_archived(state: State<'_, AppState>, url: String) -> CmdResult<Option<Snapshot>> {
     state.engine.find_archived(&url).await
 }

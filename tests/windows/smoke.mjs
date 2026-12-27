@@ -57,6 +57,12 @@ const powershell = (script) => { const r = spawnSync('powershell.exe', ['-NoProf
 const windowShown = (title = 'NewsRO') => powershell(`Add-Type -Namespace N -Name W -MemberDefinition '[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowW(IntPtr c, string t); [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);'; [N.W]::IsWindowVisible([N.W]::FindWindowW([IntPtr]::Zero, '${title}'))`) === 'True';
 /** What the X button does. taskkill may pick another window of the process. */
 const closeWindow = () => powershell(`Add-Type -Namespace N -Name C -MemberDefinition '[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowW(IntPtr c, string t); [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr h, uint m, IntPtr w, IntPtr l);'; [N.C]::PostMessageW([N.C]::FindWindowW([IntPtr]::Zero, 'NewsRO'), 16, [IntPtr]::Zero, [IntPtr]::Zero)`);
+/** Windows lets no program bring another one in front, but a click on the title bar does. */
+const bringForward = () => powershell(`Add-Type -Namespace N -Name F -MemberDefinition '[StructLayout(LayoutKind.Sequential)] public struct Box { public int L, T, R, B; } [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowW(IntPtr c, string t); [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr a, int x, int y, int w, int t, uint f); [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out Box b); [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y); [DllImport("user32.dll")] public static extern void mouse_event(uint f, uint x, uint y, uint d, UIntPtr e); [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();';
+  $w = [N.F]::FindWindowW([IntPtr]::Zero, 'NewsRO'); $b = New-Object N.F+Box;
+  [N.F]::SetWindowPos($w, [IntPtr](-1), 0, 0, 0, 0, 3) | Out-Null; [N.F]::GetWindowRect($w, [ref]$b) | Out-Null;
+  [N.F]::SetCursorPos($b.L + 260, $b.T + 16) | Out-Null; [N.F]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); [N.F]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 700;
+  [N.F]::SetWindowPos($w, [IntPtr](-2), 0, 0, 0, 0, 3) | Out-Null; [N.F]::GetForegroundWindow() -eq $w`) === 'True';
 const invoke = (cmd, args = {}) => page.evaluate(([c, a]) => window.__TAURI__.core.invoke(c, a), [cmd, args]);
 function need(ok, message) { if (!ok) throw new Error(message); }
 
@@ -516,23 +522,42 @@ await check('Two outlets side by side', async () => {
   await closeReader();
 });
 
+await check('Tabs keep their articles, and the phone gets a QR code', async () => {
+  await view('latest');
+  await page.waitForSelector('.wire-item');
+  for (const n of [0, 1, 2]) {
+    await page.locator('.wire-item').nth(n).click({ modifiers: ['Control'] });
+    await page.waitForFunction((k) => tabs.list.length === k && state.reader?.content, n + 1, { timeout: 40000 });
+    if (n < 2) { await page.click('#reader-back'); await page.waitForSelector('#reader', { state: 'hidden' }); }
+  }
+  await sleep(600);
+  await shot('taburi');
+  await page.keyboard.press('Control+1');
+  need(await page.evaluate(() => state.reader === tabs.list[0].reader && !!document.querySelector('#reader-body h1')), 'Ctrl+1 did not bring the first tab');
+  await page.click('#reader-more');
+  await page.click('#menu button:has-text("Cod QR")');
+  await page.waitForSelector('#sheet svg.qr');
+  await shot('cod-qr');
+  await page.click('#panel-close');
+  for (let i = 0; i < 3; i++) await page.keyboard.press('Control+w');
+  await page.waitForSelector('#reader', { state: 'hidden' });
+});
+
 await check('The headline archive reads while NewsRO is in front, and only then', async () => {
   const figures = async () => { const { titles } = await invoke('gathered'); return `${titles.stories}/${titles.done}`; };
   // The windows opened by the checks before this one are gone: NewsRO comes in front again.
-  powershell(`(New-Object -ComObject WScript.Shell).AppActivate(${app.pid})`);
-  await sleep(1000);
+  const isInFront = bringForward();
   await invoke('set_gathering', { kind: 'titles', isOn: true });
   await view('settings');
   const before = await figures();
   let now = before;
   // Știrile ProTV, read first, may still ask for a pause of up to five minutes after the searches.
   for (let i = 0; i < 170 && now === before; i++) { await sleep(2000); now = await figures(); }
-  const isFocused = await page.evaluate(() => window.__TAURI__.window.getCurrentWindow().isFocused());
   const reading = (await invoke('gathered')).titles.current ?? 'nothing';
   await page.locator('#gathered-titles').scrollIntoViewIfNeeded();
   await shot('arhiva-de-titluri');
   await invoke('set_gathering', { kind: 'titles', isOn: false });
-  need(now !== before, `nothing was read (${now}; in front: ${isFocused}; reading: ${reading})`);
+  need(now !== before, `nothing was read (${now}; in front: ${isInFront}; reading: ${reading})`);
   await sleep(5000);
   const stopped = await figures();
   await sleep(6000);

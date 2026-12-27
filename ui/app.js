@@ -263,6 +263,8 @@ function setView(view, { keepScroll = false } = {}) {
   state.view = view;
   folderView.id = null;
   resetHydration();
+  closeQuick();
+  quick.id = null;
   if (view !== 'search') { $('#search-input').value = ''; endSearch(); }
   closeReader();
   highlightNav();
@@ -597,36 +599,61 @@ function loadHls() {
   return hlsLoader;
 }
 
-async function openArticle(id) {
+const freshReader = ({ article, story }) => ({ article, story, content: null, hls: null, video: null, playable: null });
+
+function openArticle(id) {
   const found = state.lookup.get(id);
   if (!found) return;
-  const { article, story } = found;
+  // One tab for each story: with the tabs on screen, its own comes in front.
+  const tab = tabs.isShown && tabOf(id);
+  if (tab) { showTab(tab.id); return; }
+  putAway();
+  loadReader(freshReader(found));
+}
+
+/** Stops what the Reader plays, compares and searches, before it shows something else. */
+function putAway() {
+  keepVideoPlace();
   teardownMedia();
   closeSplit();
-  state.reader = { article, story, content: null, hls: null, video: null, playable: null };
   closeFind();
-  markRead(article.id, true);
+}
+
+/** Shows what the Reader holds: headline and summary at once, the text when it is there. */
+function showReader() {
+  const { article } = state.reader;
   const reader = $('#reader');
+  closeQuick();
   reader.hidden = false;
   // Escape may come before the first frame.
   requestAnimationFrame(() => { if (state.reader) reader.classList.add('open'); });
   $('#reader-logo').innerHTML = logo(article.source, 1.1);
-  $('#reader-scroll').scrollTop = 0;
   renderReader();
+  if (state.split) showSplit();
+  drawTabs();
+  invoke('library_is_saved', { id: article.id }).then((saved) => { if (state.reader?.article.id === article.id) setSaved(saved); }).catch(() => {});
+}
+
+/** The answer belongs to `r` even when another tab is in front by then: it is drawn when shown. */
+async function loadReader(r) {
+  const { article } = r;
+  state.reader = r;
+  const tab = activeTab();
+  if (tab) tab.reader = r;
+  showReader();
+  $('#reader-scroll').scrollTop = 0;
+  markRead(article.id, true);
   invoke('library_add_history', { article }).catch(() => {});
-  invoke('library_is_saved', { id: article.id }).then((saved) => { if (state.reader?.article.id === id) setSaved(saved); }).catch(() => {});
   try {
     const opened = await invoke('get_article', { url: article.url, title: article.title, summary: article.summary });
-    if (state.reader?.article.id !== article.id) return;
-    const content = opened.content;
-    Object.assign(state.reader, { content, offline: opened.offline, archived: opened.archived });
+    const { content } = opened;
+    Object.assign(r, { content, offline: opened.offline, archived: opened.archived });
     if (opened.updated) Object.assign(article, opened.updated);
     if (content.author && !article.author) applyAuthor(article.id, content.author);
   } catch (e) {
-    if (state.reader?.article.id !== article.id) return;
-    Object.assign(state.reader, { content: { error: String(e) }, wayback: { lost: true } });
+    Object.assign(r, { content: { error: String(e) }, wayback: { lost: true } });
   }
-  renderReader();
+  if (state.reader === r) renderReader();
 }
 
 function setSaved(saved) {
@@ -746,12 +773,13 @@ function renderReader() {
 
 // ---------- „Compară alături": two outlets' versions of one story, side by side ----------
 
-/** The other outlets that covered the open story, without the two articles already on screen. */
+/** The other outlets that covered the open story, then the other tabs, without the two articles on screen. */
 function splitChoices() {
   const r = state.reader;
   const story = r && (r.story ?? storyOf(r.article.id));
-  const shown = [r?.article.id, state.split?.article.id];
-  return story ? [story.lead, ...story.related].filter((a) => !shown.includes(a.id)) : [];
+  const seen = new Set([r?.article.id, state.split?.article.id]);
+  const open = tabs.isShown ? tabs.list.map((t) => t.reader.article) : [];
+  return [...(story ? [story.lead, ...story.related] : []), ...open].filter((a) => !seen.has(a.id) && seen.add(a.id));
 }
 
 async function openSplit(article = splitChoices()[0]) {
@@ -759,9 +787,8 @@ async function openSplit(article = splitChoices()[0]) {
   if (!r) return;
   if (!article) { toast('Nicio altă sursă de comparat pentru acest subiect.'); return; }
   const split = state.split = { article, content: null };
-  $('#app').classList.add('split');
-  $('#reader-side').hidden = false;
-  drawSplit();
+  showSplit();
+  drawTabs();
   markRead(article.id, true);
   invoke('library_add_history', { article }).catch(() => {});
   try {
@@ -770,6 +797,12 @@ async function openSplit(article = splitChoices()[0]) {
     if (opened.updated) Object.assign(article, opened.updated);
   } catch (e) { split.content = { error: String(e) }; }
   if (state.split === split) drawSplit();
+}
+
+function showSplit() {
+  $('#app').classList.add('split');
+  $('#reader-side').hidden = false;
+  drawSplit();
 }
 
 function drawSplit() {
@@ -786,15 +819,15 @@ function closeSplit() {
   $('#app').classList.remove('split');
   $('#reader-side').hidden = true;
   $('#side-body').innerHTML = '';
+  drawTabs();
 }
 
 /** The article on the right moves to the left, where it has its video, its edits and its quotes. */
 function swapSplit() {
   const { split, reader } = state;
   if (!split || !reader) return;
-  const story = reader.story ?? storyOf(reader.article.id);
-  remember(split.article, story);
-  openArticle(split.article.id);
+  putAway();
+  loadReader(freshReader({ article: split.article, story: reader.story ?? storyOf(reader.article.id) }));
   openSplit(reader.article);
 }
 
@@ -851,7 +884,7 @@ async function playVideo() {
   // A player taken down on purpose may still report an error: only the one on screen counts.
   const failed = () => { if (r.video === v) embedFallback(); };
   v.addEventListener('error', failed, { once: true });
-  // Closed with the window: Play goes on from there.
+  // Closed with the window or its tab: Play goes on from there.
   if (r.stoppedAt) v.addEventListener('loadedmetadata', () => { v.currentTime = r.stoppedAt; r.stoppedAt = 0; }, { once: true });
   watchStall(v, r, failed);
   if (playable.hls && !v.canPlayType('application/vnd.apple.mpegurl')) {
@@ -928,17 +961,21 @@ async function cleanWebMode() {
 
 const openExternal = (url) => url && invoke('open_external', { url }).catch((err) => toast(String(err)));
 
-/** Stops and removes every player in the Reader, so memory goes back to its baseline; `closing`
- *  also forgets the open article. */
-function teardownMedia(closing = false) {
+/** Stops and removes every player in the Reader, so memory goes back to its baseline. */
+function teardownMedia() {
   const r = state.reader;
   const hls = r?.hls;
   if (r) { r.hls = null; r.video = null; }
   if (hls) { try { hls.destroy(); } catch { /* already gone */ } }
   $$('#reader video').forEach((v) => { v.pause(); v.removeAttribute('src'); v.load(); v.remove(); });
   $$('#reader iframe').forEach((f) => { f.src = 'about:blank'; f.remove(); });
-  if (closing) state.reader = null;
   invoke('set_video_active', { active: false }).catch(() => {});
+}
+
+/** Play goes on from there. */
+function keepVideoPlace() {
+  const r = state.reader;
+  if (r?.video?.currentTime > 1 && !r.video.ended) r.stoppedAt = r.video.currentTime;
 }
 
 /** The window was hidden: the player goes, the picture and its Play button come back. */
@@ -946,18 +983,22 @@ function stopVideo() {
   const r = state.reader;
   const player = $('#player');
   const isOpen = player?.querySelector('video, iframe, .loading');
-  if (r?.video?.currentTime > 1 && !r.video.ended) r.stoppedAt = r.video.currentTime;
+  keepVideoPlace();
   teardownMedia();
   if (!isOpen || !r?.content?.video) return;
   player.innerHTML = posterHtml(r);
   videoNote(VIDEO_NOTE);
 }
 
+/** Back to the list; the tabs wait behind their button. */
 function closeReader() {
   const reader = $('#reader');
   if (reader.hidden) return;
-  teardownMedia(true);
-  closeSplit();
+  keepTab();
+  tabs.isShown = false;
+  putAway();
+  state.reader = null;
+  drawTabs();
   reader.classList.remove('open');
   setTimeout(() => { if (!reader.classList.contains('open')) { reader.hidden = true; $('#reader-body').innerHTML = ''; } }, 230);
 }
@@ -1004,7 +1045,7 @@ function bind() {
     const nav = e.target.closest('[data-view]');
     if (nav) { setView(nav.dataset.view); if (nav.dataset.view === 'latest') loadLatestIfStale(); return; }
     const item = e.target.closest('[data-id]');
-    if (item) { openArticle(item.dataset.id); return; }
+    if (item) { if (e.ctrlKey) openInTab(item.dataset.id); else openArticle(item.dataset.id); return; }
     const lf = e.target.closest('[data-lfilter]');
     if (lf) { state.latestFilter = lf.dataset.lfilter; state.latestShown = 120; render(); return; }
     const id = e.target.closest('button')?.id;
@@ -1047,6 +1088,8 @@ function bind() {
   bindGathered();
   bindSearch();
   bindOnline();
+  bindTabs();
+  bindQuick();
 
   const input = $('#search-input');
   input.addEventListener('input', scheduleSearch);
@@ -1070,6 +1113,7 @@ function shortcut(e) {
   const key = e.key.toLowerCase();
   // Ctrl+Alt is AltGr: it types „ ” and other signs.
   if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+    if (tabKey(e, key)) return true;
     if (e.shiftKey) {
       if (key === 'o') { if (!$('#sheet').open) openLinkSheet(); return true; }
       if (key === 'f') { if (!$('#sheet').open) showOnline(); return true; }
@@ -1093,13 +1137,17 @@ function shortcut(e) {
   if (e.key === 'F11') { toggleFullscreen(); return true; }
   if (e.key === 'F1') { openShortcuts(); return true; }
   if (e.altKey && e.key === 'ArrowLeft' && r) { closeReader(); return true; }
+  if (quickKey(e)) return true;
   if (e.key !== 'Escape') return false;
   if (!$('#menu').hidden) hideMenu();
+  else if (quick.isOpen) closeQuick();
   else if (!$('#find-bar').hidden) closeFind();
   else if (state.split) closeSplit();
-  else if (!$('#reader').hidden) closeReader();
-  else if (picking.on) $('#pick-done').click();
-  else if (state.view === 'search') { input.value = ''; runSearch(); }
+  else if (tabs.isShown && tabs.list.length === 1) closeTab();
+  // Among several tabs, Escape closes none of them.
+  else if (state.reader && !tabs.isShown) closeReader();
+  else if (picking.on && !state.reader) $('#pick-done').click();
+  else if (state.view === 'search' && !state.reader) { input.value = ''; runSearch(); }
   else if (state.fullscreen) toggleFullscreen();
   else return false;
   return true;
@@ -1112,8 +1160,10 @@ async function toggleFullscreen() {
 
 const SHORTCUTS = [
   ['Oriunde', [['Caută', 'Ctrl+K'], ['Reîmprospătează', 'Ctrl+R sau F5'], ['Căutare online', 'Ctrl+Shift+F'], ['Deschide un link în Reader', 'Ctrl+Shift+O'], ['Ecran complet', 'F11'], ['Setări', 'Ctrl+,'], ['Înapoi, închide', 'Esc']]],
+  ['Într-o listă', [['Știrea următoare, anterioară', 'J și K sau ↓ și ↑'], ['Previzualizare', 'Space'], ['Deschide', 'Enter'], ['Salvează din previzualizare', 'S'], ['Deschide în tab nou', 'Ctrl+clic']]],
   ['Pagini', [['Astăzi', 'Ctrl+1'], ['Briefing', 'Ctrl+2'], ['Ediție pe dată', 'Ctrl+3'], ['Cele mai importante', 'Ctrl+4'], ['Latest', 'Ctrl+5'], ['Articole salvate', 'Ctrl+6'], ['Istoric', 'Ctrl+7']]],
   ['Într-un articol', [['Caută în articol', 'Ctrl+F'], ['Salvează', 'Ctrl+S'], ['Copiază citarea sau textul', 'Ctrl+Shift+C'], ['Copiază linkul Markdown', 'Ctrl+Shift+L'], ['Compară alături', 'Ctrl+\\'], ['Citit sau necitit', 'Ctrl+Shift+U'], ['Text mai mare, mai mic', 'Ctrl + și Ctrl −']]],
+  ['Taburi', [['Tab nou, dintr-un link', 'Ctrl+T'], ['Închide tabul', 'Ctrl+W'], ['Tabul următor, anterior', 'Ctrl+Tab și Ctrl+Shift+Tab'], ['Tabul 1–8', 'Ctrl+1 … Ctrl+8']]],
 ];
 
 const openShortcuts = () => openPanel(`<h2>Scurtături de tastatură</h2><div class="keys">${SHORTCUTS.map(([title, list]) => `<section><h3>${title}</h3>${list.map(([name, keys]) => `<div><span>${name}</span><kbd>${keys}</kbd></div>`).join('')}</section>`).join('')}</div>`);

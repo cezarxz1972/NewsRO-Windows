@@ -232,7 +232,7 @@ async function reloadKept() {
 
 // ---------- Deschide link în Reader ----------
 
-function openLinkSheet() {
+function openLinkSheet(inTab = false) {
   openSheet(`<h2>Deschide link în Reader</h2><p class="notice">Orice articol de pe web, fără reclame, în cititorul NewsRO.</p>
     <div class="add-line"><input class="field" id="link-address" type="text" placeholder="https://…" aria-label="Adresa articolului" spellcheck="false" autocomplete="off"><button type="button" class="btn" id="link-paste">Lipește</button></div>
     <label class="toggle wide"><span>Salvează offline în Articole salvate</span><input type="checkbox" id="link-save"></label>`, 'Deschide în Reader', async () => {
@@ -246,9 +246,15 @@ function openLinkSheet() {
       $('#saved-count').textContent = state.savedCount || '';
       if (state.view === 'saved') render();
     }
-    remember(article);
-    openArticle(article.id);
+    openRead(article, inTab);
   });
+}
+
+/** The address of the open story, for the phone's camera. */
+async function openQr(a) {
+  const code = await invoke('qr_code', { text: a.url }).catch(() => null);
+  if (!code) { toast('Adresa este prea lungă pentru un cod QR.'); return; }
+  openPanel(`<h2>Scanează cu camera telefonului</h2>${code}<div class="qr-of"><strong>${esc(a.title)}</strong><p class="notice">${esc(hostOf(a.url))} · Generat local, fără internet.</p></div>`);
 }
 
 async function pasteLink() {
@@ -272,8 +278,8 @@ function waybackHtml() {
 }
 
 function setWayback(r, change) {
-  if (state.reader !== r) return;
   r.wayback = { ...r.wayback, ...change };
+  if (state.reader !== r) return;
   const box = $('#wayback');
   if (box) box.innerHTML = waybackHtml();
 }
@@ -294,10 +300,10 @@ async function readArchived() {
   setWayback(r, { busy: 'Se încarcă copia arhivată…', error: null });
   try {
     const content = await invoke('read_archived', { url: r.article.url, snapshot: snapshot.url, timestamp: snapshot.timestamp, title: r.article.title });
+    Object.assign(r, { content, archived: snapshot, wayback: null });
     if (state.reader !== r) return;
     closeFind();
     teardownMedia();
-    Object.assign(r, { content, archived: snapshot, wayback: null });
     renderReader();
     $('#reader-scroll').scrollTop = 0;
   } catch (e) { setWayback(r, { busy: null, error: String(e) }); }

@@ -141,6 +141,7 @@ fn commands() -> Commands {
         extras::find_archived,
         extras::read_archived,
         extras::open_link,
+        extras::qr_code,
         extras::article_changes,
         extras::export_backup,
         extras::choose_backup,
@@ -240,7 +241,7 @@ fn main() {
             if let Some(window) = app.get_webview_window("main") {
                 webview::configure(&window);
                 let _ = window.show();
-                gathering::set_in_front(app.handle(), window.is_focused().unwrap_or(false));
+                gathering::set_in_front(app.handle(), webview::is_in_front(&window));
             }
             Ok(())
         })
@@ -367,7 +368,7 @@ pub fn woke_up(app: &tauri::AppHandle) {
         }
         state.research.send(Command::Resume);
         if let Some(window) = app.get_webview_window("main") {
-            gathering::set_in_front(&app, window.is_focused().unwrap_or(false));
+            gathering::set_in_front(&app, webview::is_in_front(&window));
         }
         let _ = app.emit("awake", ());
         reading_ended(&app);

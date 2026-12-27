@@ -272,6 +272,8 @@ async function openContextMenu(id, x, y) {
   const outlets = story?.sourceCount ?? 0;
   showMenu([
     { label: 'Deschide', run: () => openArticle(id) },
+    { label: 'Deschide în tab nou', hint: 'Ctrl+clic', run: () => openInTab(id) },
+    { label: 'Previzualizează', hint: 'Space', run: () => openQuick(id) },
     { label: state.read.has(id) ? 'Marchează ca necitit' : 'Marchează ca citit', run: () => markRead(id, !state.read.has(id)) },
     { label: saved ? 'Elimină din salvate' : 'Salvează', run: () => toggleSaved(a) },
     '-',
@@ -311,6 +313,7 @@ function openReaderMenu() {
     '-',
     { label: state.read.has(a.id) ? 'Marchează ca necitit' : 'Marchează ca citit', hint: 'Ctrl+Shift+U', run: () => toggleRead(a.id) },
     { label: 'Exportă Markdown (.md)…', run: () => exportArticle(a) },
+    { label: 'Cod QR pentru telefon', run: () => openQr(a) },
   ]);
 }
 

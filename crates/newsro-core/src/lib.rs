@@ -51,6 +51,7 @@ pub mod protv;
 pub mod protv_archive;
 pub mod protv_list;
 pub mod protv_recovery;
+pub mod qr;
 pub mod quality;
 pub mod quotes;
 pub mod ranking;
