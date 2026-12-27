@@ -159,6 +159,12 @@ impl NameIndex {
         });
     }
 
+    /// What reading this page would have kept.
+    #[cfg(test)]
+    pub(crate) fn keep(&self, html: &str, url: &str) {
+        self.add(&entry(html, url));
+    }
+
     fn knows(&self, url: &str) -> bool {
         self.index.look(|c| c.prepare_cached("SELECT 1 FROM stories WHERE url = ?1")?.query_row([kept(url)], |_| Ok(())).optional()).flatten().is_some()
     }

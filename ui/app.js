@@ -608,7 +608,8 @@ async function openArticle(id) {
   markRead(article.id, true);
   const reader = $('#reader');
   reader.hidden = false;
-  requestAnimationFrame(() => reader.classList.add('open'));
+  // Escape may come before the first frame.
+  requestAnimationFrame(() => { if (state.reader) reader.classList.add('open'); });
   $('#reader-logo').innerHTML = logo(article.source, 1.1);
   $('#reader-scroll').scrollTop = 0;
   renderReader();

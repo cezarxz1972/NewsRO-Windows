@@ -89,11 +89,13 @@ pub struct EngineConfig {
     /// Per-request and per-source budget (5–8 s).
     pub source_budget: Duration,
     pub enrichment_concurrency: usize,
+    /// The version of the browser behind the window (see [`crate::net::user_agent`]).
+    pub browser_version: Option<String>,
 }
 
 impl Default for EngineConfig {
     fn default() -> Self {
-        EngineConfig { source_budget: Duration::from_secs(8), enrichment_concurrency: 4 }
+        EngineConfig { source_budget: Duration::from_secs(8), enrichment_concurrency: 4, browser_version: None }
     }
 }
 
@@ -238,7 +240,7 @@ impl Engine {
     /// its `sitemaps`, the headline archive and the name index to its `index`; without one nothing
     /// is kept on disk.
     pub fn new(store: Arc<Store>, cache_dir: Option<&Path>, config: EngineConfig) -> Engine {
-        let http = Http::new(config.source_budget);
+        let http = Http::as_browser(config.source_budget, config.browser_version.as_deref());
         let paced = |budget, spare, burst| Arc::new(Paced { http: http.clone(), budget, spare, burst });
         let fetch = Fetchers {
             listings: paced(config.source_budget, 0, PACED_BURST),

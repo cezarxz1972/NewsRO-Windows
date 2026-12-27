@@ -998,7 +998,7 @@ async fn read_lane(engine: &Arc<Engine>, query: &Query, rows: Vec<(Article, bool
 /// Reads an outlet's archive page by page, reporting each one as it lands.
 #[allow(clippy::too_many_arguments)]
 async fn harvest(engine: &Arc<Engine>, query: &Query, source: Source, mut cursor: Cursor, pages: u32, is_deep: bool, run: u64, events: &UnboundedSender<Event>) {
-    // Observator's author pages can only be reached from a story they signed.
+    // The page of an Observator author who is not on its list yet is reached from a story they signed.
     let signed: Vec<String> = if query.mode == MatchMode::Author && source == Source::Observator {
         let filter = Filter { mode: MatchMode::Author, sources: &[source], ..Default::default() };
         engine.store().search_filtered(&query.text, &filter, 3, 0).unwrap_or_default().into_iter().map(|a| a.url).collect()
@@ -1021,5 +1021,75 @@ async fn harvest(engine: &Arc<Engine>, query: &Query, source: Source, mut cursor
         if events.send(Event::Page { run, source, step: Box::new(step), goes_on }).is_err() || !goes_on {
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use futures::future::BoxFuture;
+
+    use super::*;
+    use crate::dates::CalendarDay;
+    use crate::model::Precision;
+    use crate::net::Http;
+    use crate::reader::{Fetch, Refusal};
+    use crate::service::{EngineConfig, Fetchers};
+    use crate::store::Store;
+    use crate::titles;
+
+    struct Nobody;
+
+    impl Fetch for Nobody {
+        fn page<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Vec<u8>, Refusal>> {
+            Box::pin(async { Err(Refusal::NoAnswer) })
+        }
+    }
+
+    /// With every outlet silent, what was gathered over time still answers.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn gathered_headlines_and_names_answer_a_search() {
+        let folder = std::env::temp_dir().join(format!("newsro-gathered-{}", std::process::id()));
+        let config = EngineConfig::default();
+        let http = Http::new(config.source_budget);
+        let engine = Arc::new(Engine::with_fetch(Arc::new(Store::in_memory().unwrap()), Some(&folder), config, http, Fetchers::only(Arc::new(Nobody))));
+        let galati = titles::Story {
+            url: "https://www.digi24.ro/stiri/actualitate/inundatii-la-galati-sute-de-case-sub-apa-101010".into(),
+            title: Some("Inundații la Galați: sute de case sub apă".into()),
+            published: CalendarDay::new(2013, 9, 13).unwrap().start(),
+            precision: Precision::Day,
+        };
+        engine.titles().unwrap().add(&[galati], Source::Digi24, None).unwrap();
+        let page = format!(
+            r#"<html><head><meta property="og:title" content="Un reportaj despre spitale"><meta property="article:published_time" content="2012-05-14T10:00:00+03:00"></head>
+            <body><article><h1>Un reportaj despre spitale</h1><div class="article--text"><p>La Iași, medicul Ion Popescu spune că lipsesc paturile.</p><p>{}</p></div></article></body></html>"#,
+            "Un al doilea paragraf, destul de lung cât să fie citit ca text al unei știri obișnuite. ".repeat(4)
+        );
+        engine.names().unwrap().keep(&page, "https://stirileprotv.ro/stiri/social/un-reportaj-despre-spitale.html");
+
+        let search = |text: &str, mode: MatchMode| {
+            let (engine, query) = (engine.clone(), Query { text: text.into(), mode, ..Default::default() });
+            async move {
+                let (_commands, inbox) = unbounded_channel();
+                let (out, mut shown) = unbounded_channel();
+                let running = tokio::spawn(run(engine, query, None, inbox, move |s| drop(out.send(s))));
+                let mut found = Vec::new();
+                let _ = tokio::time::timeout(Duration::from_secs(4), async {
+                    while found.is_empty() {
+                        found = shown.recv().await.unwrap().articles;
+                    }
+                })
+                .await;
+                running.abort();
+                found.into_iter().map(|a| (a.title, CalendarDay::containing(a.published_at).year)).collect::<Vec<_>>()
+            }
+        };
+        assert_eq!(search("inundatii galati", MatchMode::All).await, [("Inundații la Galați: sute de case sub apă".to_string(), 2013)]);
+        assert_eq!(search("Ion Popescu", MatchMode::All).await, [("Un reportaj despre spitale".to_string(), 2012)], "only its text names him");
+        assert!(search("Ion Popescu", MatchMode::Author).await.is_empty(), "the doctor signed nothing");
+        drop(engine);
+        let _ = std::fs::remove_dir_all(folder);
     }
 }

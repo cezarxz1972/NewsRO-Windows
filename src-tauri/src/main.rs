@@ -203,7 +203,8 @@ fn main() {
             }
             let (store, startup_notice) = open_store(&data.join("newsro.sqlite")).unwrap_or_else(|reason| give_up(&reason));
             let store = Arc::new(store);
-            let engine = Arc::new(Engine::new(store.clone(), Some(&cache), EngineConfig::default()));
+            let config = EngineConfig { browser_version: tauri::webview_version().ok(), ..Default::default() };
+            let engine = Arc::new(Engine::new(store.clone(), Some(&cache), config));
             engine.reload_sources();
             let alert_settings = store.alert_settings();
             // WebView2 profile caches (HTTP, code, GPU shader): transient, trimmed by maintenance.

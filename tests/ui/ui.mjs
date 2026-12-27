@@ -588,6 +588,12 @@ await check('"Caută în toți anii" adds what it finds, newest first, and can b
   same(await page.evaluate(() => onlineSearch.stories.length), 43, 'kept');
 });
 
+await check('A Reader closed at once stays closed', async (page) => {
+  await page.evaluate(() => { const [s] = backend.stories; remember(state.feed.stories[0].lead, state.feed.stories[0]); openArticle(s.lead.id); closeReader(); });
+  await page.waitForTimeout(400);
+  same(await page.evaluate(() => [state.reader, document.querySelector('#reader').hidden]), [null, true], 'reader');
+});
+
 await check('An online result opens in the Reader once its page is known', async (page) => {
   await view(page, 'online');
   await page.fill('#online-input', 'buget');

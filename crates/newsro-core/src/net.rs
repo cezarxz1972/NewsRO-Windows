@@ -13,8 +13,13 @@ use crate::dates::now_ms;
 use crate::gate::{SiteGate, PACED_BURST};
 use crate::sitemap_cache::Validators;
 
-pub const USER_AGENT: &str =
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0";
+/// How the app introduces itself: as the Edge that draws its window. `version` is the one installed
+/// on this computer ("145.0.3800.58").
+pub fn user_agent(version: Option<&str>) -> String {
+    const WHEN_UNKNOWN: u32 = 145;
+    let major = version.and_then(|v| v.split('.').next()?.parse().ok()).unwrap_or(WHEN_UNKNOWN);
+    format!("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36 Edg/{major}.0.0.0")
+}
 
 /// Largest page body read into memory (homepages are ~1 MB; sitemaps a few MB).
 pub const MAX_TEXT: usize = 12 * 1024 * 1024;
@@ -159,6 +164,11 @@ pub struct RawResponse {
 
 impl Http {
     pub fn new(timeout: Duration) -> Http {
+        Http::as_browser(timeout, None)
+    }
+
+    /// `version`: see [`user_agent`].
+    pub fn as_browser(timeout: Duration, version: Option<&str>) -> Http {
         // ring: small, pure-Rust-plus-asm crypto that builds on Windows without CMake or NASM.
         #[allow(deprecated)] // classic suites are fine for news sites
         let _ = rustls::crypto::ring::default_provider().install_default();
@@ -169,7 +179,7 @@ impl Http {
             HeaderValue::from_static("text/html,application/xhtml+xml,application/xml,application/rss+xml,application/json;q=0.9,*/*;q=0.8"),
         );
         let client = reqwest::Client::builder()
-            .user_agent(USER_AGENT)
+            .user_agent(user_agent(version))
             .default_headers(headers)
             .connect_timeout(Duration::from_secs(4))
             .timeout(timeout)
@@ -508,6 +518,12 @@ mod tests {
         assert!(matches!(http.get_text(&url, true).await, Err(NetError::Paused)));
         assert_eq!(count.load(Ordering::SeqCst), 1);
         assert!(NetError::Status(503).is_passing() && !NetError::Status(429).is_passing() && !NetError::Status(404).is_passing());
+    }
+
+    #[test]
+    fn the_app_introduces_itself_as_the_edge_that_is_installed() {
+        assert!(user_agent(Some("151.0.4012.9")).ends_with("Chrome/151.0.0.0 Safari/537.36 Edg/151.0.0.0"));
+        assert_eq!(user_agent(None), user_agent(Some("")));
     }
 
     #[tokio::test]
