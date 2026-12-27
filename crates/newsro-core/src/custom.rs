@@ -21,7 +21,7 @@ use crate::model::Source;
 use crate::store::{Result, Store};
 use crate::sync::Kind;
 use crate::sync_store::{note_change, note_deletion};
-use crate::text::{collapse_whitespace, plain_text, resolve_url};
+use crate::text::{collapse_whitespace, normalize, plain_text, resolve_url};
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -43,6 +43,8 @@ pub struct CustomSource {
 // ---------- Registry ----------
 
 static REGISTRY: RwLock<Vec<CustomSource>> = RwLock::new(Vec::new());
+/// Each site's name and the first word of its address, folded.
+static OWN_NAMES: RwLock<Vec<(String, String)>> = RwLock::new(Vec::new());
 
 /// Leaks each distinct string once: ids, names and addresses of a handful of sites.
 pub fn intern(text: &str) -> &'static str {
@@ -57,7 +59,17 @@ pub fn intern(text: &str) -> &'static str {
 }
 
 pub fn set_registry(sources: Vec<CustomSource>) {
+    let fold = |text: &str| collapse_whitespace(&normalize(text)).trim().to_string();
+    let names = sources.iter().map(|c| (fold(&c.name), fold(&bare_host(&c.site_url)).split(' ').next().unwrap_or_default().to_string())).collect();
+    *OWN_NAMES.write().unwrap_or_else(|e| e.into_inner()) = names;
     *REGISTRY.write().unwrap_or_else(|e| e.into_inner()) = sources;
+}
+
+/// Whether a (folded) byline only names one of the added sites: "G4Media.ro", "Economedia".
+pub fn is_own_name(folded: &str) -> bool {
+    OWN_NAMES.read().unwrap_or_else(|e| e.into_inner()).iter().any(|(name, stem)| {
+        (name.len() >= 3 && folded.contains(name.as_str())) || (stem.len() >= 4 && folded.replace(' ', "").contains(stem.as_str()))
+    })
 }
 
 fn read<T>(f: impl FnOnce(&[CustomSource]) -> T) -> T {

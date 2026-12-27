@@ -7,8 +7,9 @@ use regex::Regex;
 use crate::text::{collapse_whitespace, normalize, plain_text};
 
 const PREFIXES: &[&str] = &[
-    "scris de", "articol de", "autor:", "autori:", "autorul:", "autor", "redactor:", "redactor", "editor:", "de către",
-    "de catre", "reporter:", "corespondent:", "corespondentă:", "realizat de", "semnat de", "by", "de", "text:", "text de", "foto:", "sursa:",
+    "articol scris de", "scris de", "articol de", "autor articol", "autor:", "autori:", "autorul:", "autor", "redactor online", "redactor:", "redactor",
+    "editor online", "editor:", "editor", "de către", "de catre", "reporteri:", "reporter", "corespondentă", "corespondenta", "corespondent",
+    "realizator:", "realizat de", "semnat de", "by", "de", "text și foto", "text si foto", "text:", "text de", "foto:", "sursa:",
 ];
 
 const TRIM: &[char] = &[' ', ':', '-', '–', '—', '|', ',', '\t', '\n'];
@@ -72,19 +73,37 @@ pub fn normalize_author(raw: &str) -> Option<String> {
     if name.chars().filter(char::is_ascii_digit).count() >= 6 || DATE_LABELS.iter().any(is_label) {
         return None;
     }
+    // An id of the page's statistics: "c0d5469e40".
+    if !name.contains(' ') && name.chars().any(|c| c.is_ascii_digit()) && !is_desk(&name) {
+        return None;
+    }
     if name.chars().all(|c| c.is_ascii_digit() || c.is_ascii_punctuation() || c.is_whitespace()) {
         return None;
     }
     Some(name)
 }
 
-const DESK: &[&str] = &["redactia", "redactie", "agerpres", "digi24", "hotnews", "observator", "kanal d", "kanald", "stirile protv", "protv", "pro tv", "digi 24", "desk"];
+const DESK: &[&str] = &[
+    "redactia", "redactie", "agerpres", "digi24", "digi 24", "hotnews", "observator", "kanal d", "kanald", "stirile protv", "protv", "pro tv", "antena",
+    "desk", "editorial", "staff", "admin", "news ro",
+];
+/// HotNews (and some WordPress themes) sign a wire story with the section it ran in.
+const SECTIONS: &[&str] = &[
+    "stiri", "stirile", "politic", "politica", "esential", "international", "externe", "extern", "intern", "actualitate", "economie", "economic", "sport",
+    "social", "cultura", "sanatate", "educatie", "justitie", "opinii", "life", "monden", "tech", "stiinta", "administratie locala", "video", "live", "ultima ora",
+    "diaspora", "top news", "coronavirus", "razboi in ucraina", "alegeri parlamentare 2016", "alegeri europarlamentare 2019",
+];
 
-/// True for a newsroom byline ("Redacția", "Digi24.ro") rather than a named journalist.
+/// "Esențial", "Politic": where a story ran, not who wrote it.
+pub fn is_section(name: &str) -> bool {
+    SECTIONS.contains(&collapse_whitespace(&normalize(name)).trim())
+}
+
+/// True for a newsroom byline ("Redacția", "Digi24.ro", an added site's own name) rather than a
+/// named journalist.
 pub fn is_desk(name: &str) -> bool {
-    let folded = normalize(name);
-    let folded = crate::text::collapse_whitespace(&folded);
-    DESK.iter().any(|w| folded.contains(w))
+    let folded = collapse_whitespace(&normalize(name));
+    DESK.iter().any(|w| folded.contains(w)) || SECTIONS.contains(&folded.trim()) || crate::custom::is_own_name(folded.trim())
 }
 
 /// "M.I.", "A.C", "I. I.": initials only (link texts on Digi24 and Observator).
@@ -133,6 +152,10 @@ mod tests {
         assert_eq!(normalize_author("Autor: Ana Pop • Publicat 10:00").as_deref(), Some("Ana Pop"));
         assert_eq!(normalize_author("<a href='/autor/x'>Iulia Pop</a>").as_deref(), Some("Iulia Pop"));
         assert_eq!(normalize_author("By John Smith").as_deref(), Some("John Smith"));
+        assert_eq!(normalize_author("Redactor online: Andreea Preda").as_deref(), Some("Andreea Preda"));
+        assert_eq!(normalize_author("Editor : Maria Isopescu").as_deref(), Some("Maria Isopescu"));
+        assert_eq!(normalize_author("Corespondentă: Ana Ene").as_deref(), Some("Ana Ene"));
+        assert_eq!(normalize_author("Reporter: Ion Pop | 12.12.2026").as_deref(), Some("Ion Pop"));
         assert_eq!(normalize_author("Andrei Ţărână publicat la 12:00").as_deref(), Some("Andrei Ţărână"));
     }
 
@@ -144,13 +167,17 @@ mod tests {
         assert_eq!(normalize_author("Autor"), None);
         assert_eq!(normalize_author(""), None);
         assert_eq!(normalize_author("a b c d e f g h i j"), None);
+        assert_eq!(normalize_author("717"), None);
+        assert_eq!(normalize_author("c0d5469e40"), None);
+        assert_eq!(normalize_author("Digi24").as_deref(), Some("Digi24"));
     }
 
     #[test]
     fn prefers_named_journalists_over_desks() {
         assert!(is_desk("Redacția Digi24"));
         assert!(is_desk("Ştirile ProTV"));
-        assert!(!is_desk("Iulia Pop"));
+        assert!(is_desk("Esențial") && is_desk("Politic"));
+        assert!(!is_desk("Iulia Pop") && !is_desk("Ana Politic"));
         assert_eq!(best_author([Some("Redacția"), None, Some("Iulia Pop")]).as_deref(), Some("Iulia Pop"));
         assert_eq!(best_author([Some("AGERPRES"), None]).as_deref(), Some("AGERPRES"));
         assert_eq!(best_author([None, Some("")]), None);

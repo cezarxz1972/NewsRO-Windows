@@ -849,6 +849,26 @@ impl Store {
              UPDATE library SET json = json_set(json, '$.author', NULL)
                 WHERE json_extract(json, '$.author') LIKE 'Data publi%' OR json_extract(json, '$.author') LIKE 'Data actuali%';"
         ))?;
+        // HotNews' desk stories were signed with their section, and Agerpres' with the agency alone
+        // although a credit line names who wrote them: their pages are read again when next shown.
+        let misread = |source: &str, author: &str| match source {
+            "hotnews" => crate::author::is_section(author),
+            _ => crate::author::is_desk(author),
+        };
+        let rows: Vec<(i64, String, String, String)> = tx
+            .prepare("SELECT rowid, id, source, author FROM articles WHERE source IN ('hotnews', 'agerpres') AND author IS NOT NULL")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .flatten()
+            .collect();
+        for (rowid, id, source, author) in rows {
+            if misread(&source, &author) {
+                tx.prepare_cached("DELETE FROM enriched_authors WHERE id = ?1")?.execute(params![id])?;
+                tx.prepare_cached("UPDATE articles SET author = NULL, author_checked_at = NULL WHERE rowid = ?1")?.execute(params![rowid])?;
+                tx.prepare_cached("UPDATE library SET json = json_set(json, '$.author', NULL) WHERE id = ?1 AND json_extract(json, '$.author') = ?2")?
+                    .execute(params![id, author])?;
+                Self::reindex(tx, rowid)?;
+            }
+        }
         // Kanal D's files gave the day of the last edit, for half of the stories another day.
         tx.execute_batch(
             "UPDATE articles SET precision = 0 WHERE source = 'kanald' AND precision = 1;

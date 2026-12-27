@@ -10,6 +10,7 @@ pub mod backup;
 pub mod blocks;
 pub mod breaker;
 pub mod briefing;
+pub mod byline;
 pub mod citation;
 pub mod cleanup;
 pub mod cluster;

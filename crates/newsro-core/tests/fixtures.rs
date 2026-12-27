@@ -208,6 +208,10 @@ fn reader_metadata_dates_and_authors() {
     assert!(matches!(obs.blocks.first(), Some(Block::Paragraph { text }) if text.starts_with("Catastrofă")), "Observator lead paragraph");
     assert!(obs.published_at.is_some());
     assert_eq!(newsro_core::extract::extract_author(&fixture("article_obs.html"), OBS).as_deref(), Some("Iulia Pop"));
+    // Agerpres signs only in the credit line at the end of the text.
+    for (file, name) in [("article_agerpres.html", "Mihai Țenea"), ("article_agerpres_br.html", "Irinela Vișan")] {
+        assert_eq!(newsro_core::extract::extract_author(&fixture(file), "https://agerpres.ro/sport/2026/12/12/x--1621850").as_deref(), Some(name), "{file}");
+    }
 }
 
 #[test]

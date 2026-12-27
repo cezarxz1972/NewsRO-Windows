@@ -9,7 +9,6 @@ use regex::Regex;
 use serde_json::Value;
 
 use crate::blocks;
-use crate::author::{best_author, is_desk, is_initials};
 use crate::dates::parse_romanian_date;
 use crate::model::{ArticleVideo, Block, ExtractedArticle, ExtractionMethod, Source, VideoKind};
 use crate::text::{collapse_whitespace, decode_entities, plain_text};
@@ -160,18 +159,6 @@ fn url_from(v: &Value) -> Option<String> {
     }
 }
 
-fn name_from(v: &Value) -> Option<String> {
-    match v {
-        Value::String(s) => Some(s.clone()),
-        Value::Array(a) => {
-            let names: Vec<String> = a.iter().filter_map(name_from).collect();
-            (!names.is_empty()).then(|| names.join(", "))
-        }
-        Value::Object(o) => o.get("name").and_then(Value::as_str).map(str::to_string),
-        _ => None,
-    }
-}
-
 /// Main video of an article page. Must run before junk removal strips iframes and `<video>`.
 pub fn detect_video(doc: &Html, base: &str, ld: &[Value]) -> Option<ArticleVideo> {
     // Digi24: the player's own transcoded rendition first; JSON-LD points at the untranscoded
@@ -252,7 +239,7 @@ struct Structured {
     body: Option<String>,
     date: Option<String>,
     modified: Option<String>,
-    author: Option<String>,
+    author: Option<Value>,
     image: Option<String>,
 }
 
@@ -278,7 +265,7 @@ fn structured(ld: &[Value]) -> Structured {
         s.body = s.body.or_else(|| str_of("articleBody"));
         s.date = s.date.or_else(|| str_of("datePublished"));
         s.modified = s.modified.or_else(|| str_of("dateModified"));
-        s.author = s.author.or_else(|| a.get("author").and_then(name_from));
+        s.author = s.author.or_else(|| a.get("author").cloned());
         s.image = s.image.or_else(|| a.get("image").and_then(url_from));
         if s.body.is_some() {
             break;
@@ -372,45 +359,8 @@ fn same_image(a: &str, b: &str) -> bool {
     a == b || (!last(a).is_empty() && last(a) == last(b))
 }
 
-/// Author from JSON-LD, meta tags, outlet bylines and generic byline selectors (named
-/// journalists beat desk bylines).
-pub fn find_author(doc: &Html, structured_author: Option<&str>, source: Option<Source>) -> Option<String> {
-    let metas: Vec<String> = ["author", "article:author", "dc.creator", "parsely-author", "sailthru.author"]
-        .iter()
-        .filter_map(|n| meta(doc, n))
-        .filter(|v| !v.to_lowercase().starts_with("http"))
-        .collect();
-    const GENERIC: &[&str] = &[
-        "[rel=author]", "[itemprop=author] [itemprop=name]", "[itemprop=author]", ".byline", ".author-name", ".author", "[class*=autor] a",
-        "a[href*=\"/autor/\"]", "a[href*=\"/author/\"]",
-    ];
-    let from_selectors: Vec<String> = rules(source)
-        .author
-        .iter()
-        .chain(GENERIC)
-        .filter_map(|s| sel(s))
-        .filter_map(|s| doc.select(&s).next().map(element_text))
-        .collect();
-    let candidates = std::iter::once(structured_author)
-        .chain(metas.iter().map(|s| Some(s.as_str())))
-        .chain(from_selectors.iter().map(|s| Some(s.as_str())));
-    best_author(candidates)
-}
-
-/// The byline; when it is only the desk (or initials), the journalist the story itself names.
-/// Reads only what belongs to the story: other stories listed on the page may name others.
-fn story_author(doc: &Html, sd: &Structured, source: Option<Source>) -> Option<String> {
-    static LINE_END: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)</(?:p|div|h\d|li)>|<br\s*/?>").unwrap());
-    let byline = find_author(doc, sd.author.as_deref(), source);
-    if byline.as_deref().is_some_and(|b| !is_desk(b) && !is_initials(b)) {
-        return byline;
-    }
-    let mut parts: Vec<String> = ["og:title", "og:description"].iter().filter_map(|n| meta(doc, n)).map(|t| plain_text(&t)).collect();
-    match sd.body.as_deref().filter(|b| b.chars().count() > 40) {
-        Some(body) => parts.extend(LINE_END.replace_all(body, "\n").lines().map(plain_text)),
-        None => parts.extend(sel("p").iter().flat_map(|s| doc.select(s)).take(120).map(element_text)),
-    }
-    crate::signoff::journalist(&parts.join("\n")).or(byline)
+fn story_author(doc: &Html, ld: &[Value], sd: &Structured, url: &str) -> Option<String> {
+    crate::byline::of_page(doc, ld, sd.author.as_ref(), sd.body.as_deref(), rules(Source::of_url(url)).author, url)
 }
 
 /// What a background hydration needs from an article page: the byline and the exact publish
@@ -446,7 +396,7 @@ pub fn extract_page_meta(html: &str, url: &str) -> PageMeta {
     let doc = Html::parse_document(html);
     let ld = json_ld(&doc);
     let sd = structured(&ld);
-    let author = story_author(&doc, &sd, Source::of_url(url));
+    let author = story_author(&doc, &ld, &sd, url);
     let video = detect_video(&doc, url, &ld);
     let has_video = video.is_some();
     let video_duration = if has_video { video_seconds(&ld) } else { None };
@@ -484,8 +434,8 @@ pub fn extract_page_meta(html: &str, url: &str) -> PageMeta {
 /// Lightweight author-only pass for background enrichment (no body extraction).
 pub fn extract_author(html: &str, url: &str) -> Option<String> {
     let doc = Html::parse_document(html);
-    let sd = structured(&json_ld(&doc));
-    story_author(&doc, &sd, Source::of_url(url))
+    let ld = json_ld(&doc);
+    story_author(&doc, &ld, &structured(&ld), url)
 }
 
 /// Clean article from raw HTML; falls back to the feed title/summary when nothing readable is found.
@@ -503,7 +453,7 @@ pub fn extract_article(html: &str, url: &str, fallback_title: &str, fallback_sum
         .map(|t| crate::protv::headline(decode_entities(&t).trim(), url).to_string())
         .find(|t| !t.is_empty())
         .unwrap_or_else(|| fallback_title.to_string());
-    let author = story_author(&doc, &sd, source);
+    let author = story_author(&doc, &ld, &sd, url);
     let published = meta(&doc, "article:published_time").or(sd.date.clone()).and_then(|d| parse_romanian_date(&d)).and_then(|d| crate::protv::settled(d, url));
     let (published_at, published_precision) = (published.map(|p| p.0), published.map(|p| p.1));
     let lead_text = first_text(&doc, r.lead).unwrap_or_default();
