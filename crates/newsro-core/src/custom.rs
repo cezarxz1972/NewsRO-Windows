@@ -15,10 +15,13 @@ use serde::Serialize;
 use serde_json::Value;
 use url::Url;
 
+use crate::dates::now_ms;
 use crate::feed::{Channel, Feed};
 use crate::model::Source;
 use crate::store::{Result, Store};
-use crate::text::{collapse_whitespace, plain_text, resolve_url};
+use crate::sync::Kind;
+use crate::sync_store::{note_change, note_deletion};
+use crate::text::{collapse_whitespace, normalize, plain_text, resolve_url};
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -40,6 +43,8 @@ pub struct CustomSource {
 // ---------- Registry ----------
 
 static REGISTRY: RwLock<Vec<CustomSource>> = RwLock::new(Vec::new());
+/// Each site's name and the first word of its address, folded.
+static OWN_NAMES: RwLock<Vec<(String, String)>> = RwLock::new(Vec::new());
 
 /// Leaks each distinct string once: ids, names and addresses of a handful of sites.
 pub fn intern(text: &str) -> &'static str {
@@ -54,7 +59,17 @@ pub fn intern(text: &str) -> &'static str {
 }
 
 pub fn set_registry(sources: Vec<CustomSource>) {
+    let fold = |text: &str| collapse_whitespace(&normalize(text)).trim().to_string();
+    let names = sources.iter().map(|c| (fold(&c.name), fold(&bare_host(&c.site_url)).split(' ').next().unwrap_or_default().to_string())).collect();
+    *OWN_NAMES.write().unwrap_or_else(|e| e.into_inner()) = names;
     *REGISTRY.write().unwrap_or_else(|e| e.into_inner()) = sources;
+}
+
+/// Whether a (folded) byline only names one of the added sites: "G4Media.ro", "Economedia".
+pub fn is_own_name(folded: &str) -> bool {
+    OWN_NAMES.read().unwrap_or_else(|e| e.into_inner()).iter().any(|(name, stem)| {
+        (name.len() >= 3 && folded.contains(name.as_str())) || (stem.len() >= 4 && folded.replace(' ', "").contains(stem.as_str()))
+    })
 }
 
 fn read<T>(f: impl FnOnce(&[CustomSource]) -> T) -> T {
@@ -277,7 +292,10 @@ pub fn encode_logo(bytes: &[u8]) -> Option<(String, bool)> {
 
 impl Store {
     pub fn custom_sources(&self) -> Result<Vec<CustomSource>> {
-        let conn = self.conn();
+        Self::read_custom_sources(&self.conn())
+    }
+
+    pub(crate) fn read_custom_sources(conn: &rusqlite::Connection) -> Result<Vec<CustomSource>> {
         let mut stmt = conn.prepare(
             "SELECT id, name, feed_url, site_url, logo, logo_is_light, is_wordpress, is_enabled, added_at FROM custom_sources ORDER BY added_at, id",
         )?;
@@ -298,7 +316,19 @@ impl Store {
     }
 
     pub fn put_custom_source(&self, c: &CustomSource) -> Result<()> {
-        Ok(Self::write_custom_source(&self.conn(), c)?)
+        {
+            let conn = self.conn();
+            Self::write_custom_source(&conn, c)?;
+            note_change(&conn, Kind::Source, &c.id, now_ms())?;
+        }
+        self.changed_by_person();
+        Ok(())
+    }
+
+    /// The picture belongs to this computer: finding it is not a change to sync.
+    pub(crate) fn set_logo(&self, id: &str, logo: Option<&str>, is_light: bool) -> Result<()> {
+        self.conn().execute("UPDATE custom_sources SET logo = ?2, logo_is_light = ?3 WHERE id = ?1", params![id, logo, is_light])?;
+        Ok(())
     }
 
     pub(crate) fn write_custom_source(conn: &rusqlite::Connection, c: &CustomSource) -> rusqlite::Result<()> {
@@ -314,8 +344,21 @@ impl Store {
 
     /// Removes the site; its saved articles and history stay readable.
     pub fn delete_custom_source(&self, id: &str) -> Result<()> {
-        let conn = self.conn();
-        // The library keeps its own copy, so saved articles stay.
+        {
+            let mut conn = self.conn();
+            // All or none: a site half removed would leave rows the search index points to.
+            let tx = conn.transaction()?;
+            let added = Self::read_custom_sources(&tx)?.into_iter().find(|c| c.id == id).map(|c| c.added_at);
+            Self::remove_custom_source(&tx, id)?;
+            note_deletion(&tx, Kind::Source, id, added, now_ms())?;
+            tx.commit()?;
+        }
+        self.changed_by_person();
+        Ok(())
+    }
+
+    /// The library keeps its own copy, so saved articles stay.
+    pub(crate) fn remove_custom_source(conn: &rusqlite::Connection, id: &str) -> Result<()> {
         conn.execute("DELETE FROM articles_fts WHERE rowid IN (SELECT rowid FROM articles WHERE source = ?1)", params![id])?;
         conn.execute("DELETE FROM articles WHERE source = ?1", params![id])?;
         conn.execute("DELETE FROM custom_sources WHERE id = ?1", params![id])?;

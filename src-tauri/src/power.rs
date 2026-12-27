@@ -17,6 +17,11 @@ impl PowerStatus {
     pub fn allows_background(&self) -> bool {
         !self.battery_saver
     }
+
+    /// Reading that goes on for hours (the headline archive, the name index) waits for the charger.
+    pub fn allows_long_reading(&self) -> bool {
+        !self.battery_saver && !self.on_battery
+    }
 }
 
 #[cfg(windows)]
@@ -38,6 +43,35 @@ pub fn status() -> PowerStatus {
 #[cfg(not(windows))]
 pub fn status() -> PowerStatus {
     PowerStatus::default()
+}
+
+/// Hears of the computer going to sleep and waking up (the lid, the power button, "Sleep").
+pub fn watch_sleep(app: &tauri::AppHandle) {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Power::{PowerRegisterSuspendResumeNotification, DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{DEVICE_NOTIFY_CALLBACK, PBT_APMRESUMEAUTOMATIC, PBT_APMSUSPEND};
+
+        unsafe extern "system" fn heard(app: *const core::ffi::c_void, event: u32, _: *const core::ffi::c_void) -> u32 {
+            // SAFETY: the handle below is leaked on purpose, so it lives as long as the process.
+            let app = unsafe { &*app.cast::<tauri::AppHandle>() };
+            match event {
+                PBT_APMSUSPEND => crate::going_to_sleep(app),
+                PBT_APMRESUMEAUTOMATIC => crate::woke_up(app),
+                _ => {}
+            }
+            0
+        }
+
+        // Both live until NewsRO exits: Windows may call at any time.
+        let context: &'static tauri::AppHandle = Box::leak(Box::new(app.clone()));
+        let recipient = Box::leak(Box::new(DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS { Callback: Some(heard), Context: std::ptr::from_ref(context).cast_mut().cast() }));
+        let mut registration = std::ptr::null_mut();
+        // SAFETY: with DEVICE_NOTIFY_CALLBACK the recipient is a pointer to the parameters above.
+        unsafe { PowerRegisterSuspendResumeNotification(DEVICE_NOTIFY_CALLBACK, std::ptr::from_mut(recipient).cast(), &mut registration) };
+    }
+    #[cfg(not(windows))]
+    let _ = app;
 }
 
 /// Windows build number (22000+ is Windows 11) from `RtlGetVersion`, which, unlike

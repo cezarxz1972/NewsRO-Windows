@@ -16,6 +16,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::service::{SITEMAP_FOLDER, THUMBNAIL_FOLDER};
+use crate::side_index::INDEX_FOLDER;
 use crate::store::{IndexStats, Store};
 
 pub const KEY_INTERVAL: &str = "cleanupInterval";
@@ -253,6 +254,14 @@ pub struct MaintenanceReport {
     pub bytes_after: u64,
 }
 
+struct Running<'a>(&'a AtomicBool);
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 pub struct CacheMaintenanceService {
     store: Arc<Store>,
     images: Option<PathBuf>,
@@ -317,6 +326,8 @@ impl CacheMaintenanceService {
         if self.running.swap(true, Ordering::SeqCst) {
             return MaintenanceReport { ran_at: now, ..Default::default() };
         }
+        // Also given back when a pass fails half-way, or no cleanup would ever run again.
+        let _running = Running(&self.running);
         let budget = self.limit().budget();
         let mut report = MaintenanceReport { ran_at: now, bytes_before: self.usage().total_bytes, ..Default::default() };
         let sitemaps = self.sitemaps();
@@ -348,10 +359,9 @@ impl CacheMaintenanceService {
         // Last write of the pass, so the WAL is folded back and truncated to zero.
         self.store.compact();
         if let Some(root) = &self.cache_root {
-            report.stale_files_removed = remove_stale(root, &[THUMBNAIL_FOLDER, SITEMAP_FOLDER], Duration::from_secs(24 * 3600).as_millis() as i64, now);
+            report.stale_files_removed = remove_stale(root, &[THUMBNAIL_FOLDER, SITEMAP_FOLDER, INDEX_FOLDER], Duration::from_secs(24 * 3600).as_millis() as i64, now);
         }
         report.bytes_after = self.usage().total_bytes;
-        self.running.store(false, Ordering::SeqCst);
         report
     }
 }
@@ -411,7 +421,7 @@ mod tests {
             precision: None,
             previous_title: None,
             previous_summary: None,
-            content_updated_at: None, outlet_updated_at: None, has_video: None, video_duration: None,
+            content_updated_at: None, outlet_updated_at: None, has_video: None, video_duration: None, tagged_person: None, archived_copy_url: None,
         }
     }
 

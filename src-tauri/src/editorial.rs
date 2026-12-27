@@ -8,6 +8,7 @@ use newsro_core::entities::NamedEntity;
 use newsro_core::model::Article;
 use newsro_core::quality::Comparison;
 use newsro_core::quotes::{self, Quote};
+use newsro_core::search::Sort;
 use newsro_core::store::Filter;
 use newsro_core::timeline::Timeline;
 use serde::Serialize;
@@ -57,8 +58,8 @@ pub fn article_quotes(state: State<'_, AppState>, article: Article) -> QuotesVie
     let found = quotes::extract(content.as_ref().map_or(&[], |c| c.blocks.as_slice()));
     let author = article.author.as_deref().or(content.as_ref().and_then(|c| c.author.as_deref()));
     let title = content.as_ref().map_or_else(|| citation_title(&article), |c| c.title.clone());
-    let markdown = quotes::markdown(&found, &article, author, Some(&title), None);
-    let quotes = found.into_iter().map(|quote| QuoteView { citation: quotes::citation(&quote.text, &article, author, None), quote }).collect();
+    let markdown = quotes::markdown(&found, &article, author, Some(&title));
+    let quotes = found.into_iter().map(|quote| QuoteView { citation: quotes::citation(&quote.text, &article, author), quote }).collect();
     QuotesView { quotes, markdown }
 }
 
@@ -70,7 +71,15 @@ pub fn get_timeline(state: State<'_, AppState>, article: Option<Article>, query:
         Some(a) => store.topic_timeline(&a),
         None => {
             let query = query.unwrap_or_default().read();
-            let filter = Filter { mode: query.mode, sources: &query.sources, period: query.period, video_only: query.video_only };
+            let filter = Filter {
+                mode: query.mode,
+                sources: &query.sources,
+                period: query.period,
+                video_only: query.video_only,
+                subsites: query.subsites.clone(),
+                is_browsing: query.is_browsing,
+                oldest_first: query.sort == Sort::Oldest,
+            };
             store.search_timeline(&query.text, &filter)
         }
     }

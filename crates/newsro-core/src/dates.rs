@@ -289,6 +289,11 @@ impl CalendarDay {
         (other.naive() - self.naive()).num_days()
     }
 
+    /// "septembrie"
+    pub fn month_name(self) -> &'static str {
+        MONTH_NAMES[self.month as usize - 1]
+    }
+
     /// "sep"
     pub fn short_month(self) -> &'static str {
         SHORT_MONTHS[self.month as usize - 1]
@@ -525,6 +530,25 @@ mod tests {
         assert_eq!(CalendarDay::new(2023, 2, 29), None);
         assert!(day(2023, 12, 9).is_weekend() && !day(2023, 12, 5).is_weekend());
         assert_eq!(CalendarDay::parse_iso("2023-12-05"), Some(winter));
+    }
+
+    #[test]
+    fn dates_as_old_pages_printed_them() {
+        let at = |d, h, mi| bucharest_time(2015, 11, d, h, mi, 0).unwrap();
+        for (text, expected) in [
+            ("03-11-2015 | 19:15", (at(3, 19, 15), Precision::Minute)),
+            ("Data publicării: 03 noiembrie 2015, ora 19:20", (at(3, 19, 20), Precision::Minute)),
+            ("Marţi, 3 Noiembrie 2015 | 19:20", (at(3, 19, 20), Precision::Minute)),
+            ("03.11.2015", (at(3, 12, 0), Precision::Day)),
+            ("3 nov. 2015", (at(3, 12, 0), Precision::Day)),
+            ("03/11/2015 - 08:05", (at(3, 8, 5), Precision::Minute)),
+        ] {
+            assert_eq!(parse_romanian_date(text), Some(expected), "{text}");
+        }
+        assert_eq!(parse_romanian_date("14 Mai 2012").map(|d| CalendarDay::containing(d.0)), CalendarDay::new(2012, 5, 14));
+        for text in ["31.02.2015", "acum 3 ore", "Actualizat", "2015"] {
+            assert_eq!(parse_romanian_date(text), None, "{text}");
+        }
     }
 
     #[test]

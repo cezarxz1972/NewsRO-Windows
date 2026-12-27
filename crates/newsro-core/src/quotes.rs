@@ -7,7 +7,7 @@ use serde::Serialize;
 
 use crate::author::normalize_author;
 use crate::briefing::clean_headline;
-use crate::citation::{escape_markdown, numeric_stamp};
+use crate::citation::{date_text, escape_markdown};
 use crate::model::{Article, Block};
 use crate::text::{collapse_whitespace, normalize};
 
@@ -58,7 +58,8 @@ pub fn extract(blocks: &[Block]) -> Vec<Quote> {
                     inner
                 }
             }
-            Block::Heading { .. } | Block::Image { .. } => Vec::new(),
+            Block::Callout { lines, .. } => lines.iter().flat_map(|l| from_text(l)).collect(),
+            _ => Vec::new(),
         };
         quotes.extend(found.into_iter().filter(|q| seen.insert(crate::revisions::key(&q.text))));
     }
@@ -252,21 +253,17 @@ fn credit(a: &Article, author: Option<&str>) -> String {
     }
 }
 
-/// `„…” — Sursă, Autor (DD.MM.YYYY HH:mm) | URL` (the author is omitted when unknown).
-pub fn citation(quote: &str, a: &Article, author: Option<&str>, date: Option<i64>) -> String {
-    format!("„{quote}” — {} ({}) | {}", credit(a, author), numeric_stamp(date.unwrap_or(a.published_at)), a.url)
+/// `„…” — Sursă, Autor (DD.MM.YYYY HH:mm) | URL` (what is unknown is left out).
+pub fn citation(quote: &str, a: &Article, author: Option<&str>) -> String {
+    let date = date_text(a).map(|d| format!(" ({d})")).unwrap_or_default();
+    format!("„{quote}” — {}{date} | {}", credit(a, author), a.url)
 }
 
 /// Every quote as a Markdown document: heading, blockquotes with speakers, source line.
-pub fn markdown(quotes: &[Quote], a: &Article, author: Option<&str>, title: Option<&str>, date: Option<i64>) -> String {
+pub fn markdown(quotes: &[Quote], a: &Article, author: Option<&str>, title: Option<&str>) -> String {
     let headline = collapse_whitespace(&clean_headline(title.unwrap_or(&a.title)));
-    let mut out = format!(
-        "## Citate — {}\n\n_{} · {}_ · <{}>\n",
-        escape_markdown(&headline),
-        escape_markdown(&credit(a, author)),
-        numeric_stamp(date.unwrap_or(a.published_at)),
-        a.url
-    );
+    let origin: Vec<String> = std::iter::once(escape_markdown(&credit(a, author))).chain(date_text(a)).collect();
+    let mut out = format!("## Citate — {}\n\n_{}_ · <{}>\n", escape_markdown(&headline), origin.join(" · "), a.url);
     for quote in quotes {
         out += &format!("\n> „{}”\n", escape_markdown(&quote.text));
         if let Some(speaker) = &quote.speaker {

@@ -67,7 +67,7 @@ pub fn heading(html: &str, name: &str) -> Option<String> {
     H1.captures_iter(html).take(4).filter_map(|m| normalize_author(&m[1])).find(|h| !is_desk(h) && matches(Some(h), name))
 }
 
-fn capitalized(word: &str) -> String {
+pub(crate) fn capitalized(word: &str) -> String {
     let mut chars = word.chars();
     chars.next().map(|c| c.to_uppercase().chain(chars.flat_map(char::to_lowercase)).collect()).unwrap_or_default()
 }
@@ -119,6 +119,13 @@ pub struct ListingPager {
     pub canonical: Option<String>,
 }
 
+/// `<link rel="canonical" href="…">`: the address a page gives itself.
+pub fn canonical_link(html: &str) -> Option<String> {
+    static LINK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)<link\b[^>]*>").unwrap());
+    static HREF: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"href="([^"]+)""#).unwrap());
+    LINK.find_iter(html).take(60).find(|m| m.as_str().contains("canonical")).and_then(|m| HREF.captures(m.as_str())).map(|m| m[1].to_string())
+}
+
 impl ListingPager {
     /// `parameter` is the page parameter of the outlet's listing ("page" or "p"); `path` the last
     /// part of the listing's own path: links to other listings do not count.
@@ -126,8 +133,6 @@ impl ListingPager {
         static NUMBER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[?&;](p|page)=(\d{1,5})").unwrap());
         // Observator links only the pages nearby and says the total in its title.
         static TOTAL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"agina \d+ din (\d{1,5})").unwrap());
-        static LINK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)<link\b[^>]*>").unwrap());
-        static HREF: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"href="([^"]+)""#).unwrap());
         let decoded = |s: &str| percent_encoding::percent_decode_str(&s.to_lowercase()).decode_utf8_lossy().into_owned();
         let wanted = decoded(path);
         let mut last: Option<u32> = None;
@@ -143,7 +148,6 @@ impl ListingPager {
             }
         }
         last = last.max(TOTAL.captures(html).and_then(|m| m[1].parse().ok()));
-        let canonical = LINK.find_iter(html).take(60).find(|m| m.as_str().contains("canonical")).and_then(|m| HREF.captures(m.as_str())).map(|m| m[1].to_string());
-        ListingPager { last, canonical }
+        ListingPager { last, canonical: canonical_link(html) }
     }
 }

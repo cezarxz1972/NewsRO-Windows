@@ -1,6 +1,6 @@
 //! Custom protocols served by Rust:
 //!
-//! - `thumb`: `http://thumb.localhost/?u=<image url>&w=<240|640|960>` → downsampled JPEG from the
+//! - `thumb`: `http://thumb.localhost/?u=<image url>&w=<240|640|960|1440>` → downsampled JPEG from the
 //!   bounded memory/disk caches. WebView2 never receives a multi-megabyte original.
 //! - `media`: `http://media.localhost/?u=<stream url>&r=<referer>` → Referer/Origin-aware video
 //!   proxy. HLS playlists are rewritten so every segment and key also goes through the proxy;
@@ -13,6 +13,7 @@ use tauri::http::{header, Request, Response, StatusCode};
 use tauri::{Manager, Runtime, UriSchemeContext, UriSchemeResponder};
 
 use crate::AppState;
+use newsro_core::service::LARGEST_PICTURE;
 use newsro_core::video::{is_hls, rewrite_playlist};
 
 fn query(request: &Request<Vec<u8>>) -> Vec<(String, String)> {
@@ -39,6 +40,8 @@ pub fn thumb<R: Runtime>(ctx: UriSchemeContext<'_, R>, request: Request<Vec<u8>>
         let Some(url) = param(&q, "u") else { return responder.respond(empty(StatusCode::BAD_REQUEST)) };
         let edge = match param(&q, "w").and_then(|w| w.parse::<u32>().ok()) {
             Some(w) if w <= 240 => 240,
+            // A whole-width picture on a screen scaled to 150% or more.
+            Some(w) if w > 960 => LARGEST_PICTURE,
             Some(w) if w > 640 => 960,
             _ => 640,
         };
@@ -141,16 +144,22 @@ pub fn media<R: Runtime>(ctx: UriSchemeContext<'_, R>, request: Request<Vec<u8>>
         if let Some(range) = upstream.headers.get("content-range").and_then(|v| v.to_str().ok()) {
             builder = builder.header(header::CONTENT_RANGE, range);
         }
-        responder.respond(builder.body(Cow::Owned(upstream.body)).unwrap());
+        responder.respond(builder.body(Cow::Owned(upstream.body)).unwrap_or_else(|_| empty(StatusCode::BAD_GATEWAY)));
     });
 }
 
-/// "bytes=N-" or "bytes=N-M" → at most a 4 MB window starting at N.
+/// "bytes=N-" or "bytes=N-M" → at most a 4 MB window starting at N; "bytes=-N" → the last N bytes,
+/// 4 MB at most.
 pub fn bounded_range(range: &str) -> String {
     let spec = range.trim().strip_prefix("bytes=").unwrap_or("0-");
+    // One window at a time: players ask for a single range, and only the first one is served.
+    let spec = spec.split(',').next().unwrap_or("0-");
     let (start, end) = spec.split_once('-').unwrap_or(("0", ""));
+    if let (true, Ok(last)) = (start.trim().is_empty(), end.trim().parse::<u64>()) {
+        return format!("bytes=-{}", last.clamp(1, CHUNK));
+    }
     let start: u64 = start.trim().parse().unwrap_or(0);
-    let limit = start + CHUNK - 1;
+    let limit = start.saturating_add(CHUNK - 1);
     let end = end.trim().parse::<u64>().ok().map(|e| e.min(limit)).unwrap_or(limit);
     format!("bytes={start}-{end}")
 }
@@ -165,6 +174,10 @@ mod tests {
         assert_eq!(bounded_range("bytes=100-200"), "bytes=100-200");
         assert_eq!(bounded_range("bytes=10-99999999"), "bytes=10-4194313");
         assert_eq!(bounded_range("garbage"), "bytes=0-4194303");
+        assert_eq!(bounded_range("bytes=-500"), "bytes=-500");
+        assert_eq!(bounded_range("bytes=-99999999"), "bytes=-4194304");
+        assert_eq!(bounded_range("bytes=0-99,200-299"), "bytes=0-99");
+        assert_eq!(bounded_range(&format!("bytes={}-", u64::MAX)), format!("bytes={0}-{0}", u64::MAX));
     }
 
     #[test]

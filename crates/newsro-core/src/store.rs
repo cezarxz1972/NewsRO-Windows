@@ -3,27 +3,34 @@
 //! library (saved + history), bounded article bodies and small settings.
 //!
 //! Search runs strictly inside SQLite (`LIMIT`/`OFFSET`), never by loading the table into RAM:
-//! FTS5 prefix/phrase queries for the fast path plus `LIKE '%…%'` for mid-word and 1–2 letter
-//! substrings. Diacritics (including the legacy cedillas ş/ţ) are folded into `title_norm`,
+//! FTS5 prefix/phrase queries for the fast path, then the index's own word list for mid-word and
+//! 1–2 letter fragments, so no query ever scans the articles. Diacritics (including the legacy cedillas ş/ţ) are folded into `title_norm`,
 //! `summary_norm`, `author_norm`, `body_norm`, `source` and `url_slug` columns.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 use serde::Serialize;
 
+use crate::extract::PageMeta;
 use crate::dates::{now_ms, CalendarDay};
 use crate::period::Period;
 use crate::model::{Article, Block, Category, ExtractedArticle, ExtractionMethod, Precision, Source};
+use crate::protv;
 use crate::revisions::{is_meaningful_summary_change, is_meaningful_title_change};
 use crate::search::MatchMode;
+use crate::subsites;
+use crate::sync::Kind;
+use crate::sync_store::{note_change, note_deletion, write_shared_setting, Observer, CREATE_STATE, HISTORY_CLEARED_KEY};
 use crate::text::{fold, slug, title_from_slug};
 
 pub struct Store {
     conn: Mutex<Connection>,
     path: Option<PathBuf>,
+    /// Told when the person changes something that syncs.
+    pub(crate) observer: Mutex<Option<Observer>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -41,7 +48,13 @@ pub const MAX_ARTICLES: i64 = 60_000;
 /// Unsaved article bodies: rolling cache of 7 days / 150 articles. Saved ones are permanent.
 pub const BODY_TTL_MS: i64 = 7 * 24 * 3600 * 1000;
 pub const BODY_MAX_UNSAVED: i64 = 150;
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 9;
+/// Everything read, with its time: articles of the archive and marks that came before their article.
+pub(crate) const READS: &str = "SELECT id, MAX(read_at) FROM (SELECT id, read_at FROM articles WHERE read_at IS NOT NULL UNION ALL SELECT id, read_at FROM read_marks) GROUP BY id";
+/// "Found again" is noted at most this often, so an unchanged refresh writes next to nothing.
+const SEEN_AGAIN_MS: i64 = 6 * 3_600_000;
+/// A complete past day is asked for again after this long.
+const ARCHIVE_DAY_LIFETIME_MS: i64 = 60 * 24 * 3_600_000;
 /// Per-article body text cap (characters) so one huge page never bloats the database.
 const BODY_MAX_CHARS: usize = 60_000;
 
@@ -52,13 +65,19 @@ pub enum Shelf {
 }
 
 impl Shelf {
-    fn key(self) -> &'static str {
+    pub(crate) fn key(self) -> &'static str {
         match self {
             Shelf::Saved => "saved",
             Shelf::History => "history",
         }
     }
-    fn cap(self) -> i64 {
+    fn kind(self) -> Kind {
+        match self {
+            Shelf::Saved => Kind::Saved,
+            Shelf::History => Kind::History,
+        }
+    }
+    pub(crate) fn cap(self) -> i64 {
         match self {
             // What the user saved is never deleted by the app.
             Shelf::Saved => i64::MAX,
@@ -82,6 +101,14 @@ pub struct Hydrated {
     pub video_duration: Option<u32>,
 }
 
+impl From<PageMeta> for Hydrated {
+    fn from(page: PageMeta) -> Hydrated {
+        let author = page.author.as_deref().and_then(crate::author::normalize_author);
+        let PageMeta { published, modified, title, summary, image, has_video, video_duration, .. } = page;
+        Hydrated { author, published, modified, title, summary, image, has_video: Some(has_video), video_duration }
+    }
+}
+
 /// What a search of the local index is limited to.
 #[derive(Debug, Clone, Default)]
 pub struct Filter<'a> {
@@ -89,6 +116,12 @@ pub struct Filter<'a> {
     pub sources: &'a [Source],
     pub period: Period,
     pub video_only: bool,
+    /// Parts of the Știrile ProTV site; empty means all of it. Other outlets are not affected.
+    pub subsites: BTreeSet<String>,
+    /// Without words, everything the other limits leave is wanted, not nothing.
+    pub is_browsing: bool,
+    /// The first matches are the oldest ones, not the newest.
+    pub oldest_first: bool,
 }
 
 /// Live numbers for Settings › Stocare & Curățare automată.
@@ -150,7 +183,7 @@ impl ParsedQuery {
 }
 
 pub(crate) const ARTICLE_COLUMNS: &str = "a.id, a.source, a.title, a.summary, a.url, a.image_url, a.published_at, a.category, a.is_noise, a.author, a.video, \
-     a.precision, a.previous_title, a.previous_summary, a.content_updated_at, a.outlet_updated_at, a.has_video, a.video_duration";
+     a.precision, a.previous_title, a.previous_summary, a.content_updated_at, a.outlet_updated_at, a.has_video, a.video_duration, a.archived_copy_url";
 
 pub(crate) fn precision_to_i(p: Option<Precision>) -> Option<i64> {
     p.map(|p| p as i64)
@@ -173,10 +206,85 @@ fn fts_quote(term: &str) -> String {
     format!("\"{}\"", term.replace('"', ""))
 }
 
+/// How the database came up at launch.
+pub struct Opened {
+    pub store: Store,
+    /// The damaged database was set aside here, and a new one was started with everything that could
+    /// still be read from it.
+    pub damaged_copy: Option<PathBuf>,
+}
+
+/// Another program (a backup, an antivirus) may hold the file for a moment.
+const BUSY_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn is_damage(error: &StoreError) -> bool {
+    use rusqlite::ErrorCode::{DatabaseCorrupt, NotADatabase};
+    matches!(error, StoreError::Sqlite(e) if matches!(e.sqlite_error_code(), Some(DatabaseCorrupt | NotADatabase)))
+}
+
+/// Adds a column unless the table has it already.
+fn add_column(conn: &Connection, table: &str, column: &str, kind: &str) -> Result<()> {
+    let known: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)", params![table, column], |r| r.get(0))?;
+    if !known {
+        conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind};"))?;
+    }
+    Ok(())
+}
+
 impl Store {
     pub fn open(path: &Path) -> Result<Store> {
         let conn = Connection::open(path)?;
         Self::init(conn, Some(path.to_path_buf()))
+    }
+
+    /// Opens the database whatever state it is in. A damaged file is never deleted: it is renamed,
+    /// and what the person made themselves (saved articles, history, folders, added sites, settings,
+    /// read marks) is carried over to the new one row by row. A file that is only locked, or a disk
+    /// that refuses to be written, stays an error.
+    pub fn open_or_recover(path: &Path, now: i64) -> Result<Opened> {
+        match Self::open(path) {
+            Ok(store) => return Ok(Opened { store, damaged_copy: None }),
+            Err(e) if !is_damage(&e) => return Err(e),
+            Err(_) => {}
+        }
+        let named = |base: &Path, ext: &str| PathBuf::from(format!("{}{ext}", base.display()));
+        let copy = named(path, &format!(".deteriorat-{now}"));
+        std::fs::rename(path, &copy).map_err(|_| rusqlite::Error::InvalidPath(path.to_path_buf()))?;
+        for ext in ["-wal", "-shm"] {
+            let _ = std::fs::rename(named(path, ext), named(&copy, ext));
+        }
+        let store = Self::open(path)?;
+        store.salvage(&copy);
+        Ok(Opened { store, damaged_copy: Some(copy) })
+    }
+
+    /// Copies the rows of the person's own tables that a damaged database still gives.
+    fn salvage(&self, damaged: &Path) {
+        use rusqlite::types::Value;
+        let Ok(old) = Connection::open_with_flags(damaged, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY) else { return };
+        let conn = self.conn();
+        for table in ["library", "settings", "custom_sources", "smart_folders", "read_marks", "enriched_authors", "sync_state"] {
+            let names = |c: &Connection| -> Vec<String> {
+                let Ok(mut stmt) = c.prepare(&format!("SELECT name FROM pragma_table_info('{table}')")) else { return Vec::new() };
+                let names = stmt.query_map([], |r| r.get(0)).map(|rows| rows.flatten().collect()).unwrap_or_default();
+                names
+            };
+            let current = names(&conn);
+            let columns: Vec<String> = names(&old).into_iter().filter(|c| current.contains(c)).collect();
+            if columns.is_empty() {
+                continue;
+            }
+            let list = columns.join(", ");
+            let places = vec!["?"; columns.len()].join(", ");
+            let Ok(mut read) = old.prepare(&format!("SELECT {list} FROM {table}")) else { continue };
+            let Ok(mut rows) = read.query([]) else { continue };
+            while let Ok(Some(row)) = rows.next() {
+                let values: Vec<Value> = (0..columns.len()).filter_map(|i| row.get(i).ok()).collect();
+                if values.len() == columns.len() {
+                    let _ = conn.execute(&format!("INSERT OR REPLACE INTO {table} ({list}) VALUES ({places})"), params_from_iter(values));
+                }
+            }
+        }
     }
 
     pub fn in_memory() -> Result<Store> {
@@ -187,18 +295,39 @@ impl Store {
         // Small page cache and no mmap: the store must not grow the app's working set.
         // auto_vacuum must be set before the first page is written (or followed by a VACUUM) so
         // that files can really shrink on disk after cleanups.
+        conn.busy_timeout(BUSY_WAIT)?;
         conn.execute_batch("PRAGMA auto_vacuum=INCREMENTAL;")?;
         let auto_vacuum: i64 = conn.query_row("PRAGMA auto_vacuum", [], |r| r.get(0))?;
-        if auto_vacuum != 2 {
+        let renumbered = auto_vacuum != 2;
+        if renumbered {
             conn.execute_batch("VACUUM;")?;
         }
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-1024; PRAGMA mmap_size=0; PRAGMA temp_store=FILE;")?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        let store = Store { conn: Mutex::new(conn), path };
+        let store = Store { conn: Mutex::new(conn), path, observer: Mutex::default() };
         if version < SCHEMA_VERSION {
             store.migrate(version)?;
         }
+        store.conn().execute_batch("CREATE VIRTUAL TABLE IF NOT EXISTS temp.articles_vocab USING fts5vocab(main, articles_fts, row);")?;
+        if renumbered {
+            // VACUUM may give the rows of `articles` other numbers, which the search index and the
+            // names point to.
+            store.rebuild_index()?;
+        }
         Ok(store)
+    }
+
+    /// Writes the whole search index again from the articles; the names are read again on their own.
+    pub fn rebuild_index(&self) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        tx.execute_batch("DELETE FROM articles_fts; DELETE FROM article_entities; UPDATE articles SET entities_v = NULL;")?;
+        let rows: Vec<i64> = tx.prepare("SELECT rowid FROM articles")?.query_map([], |r| r.get(0))?.flatten().collect();
+        for rowid in rows {
+            Self::reindex(&tx, rowid)?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     fn migrate(&self, from: i64) -> Result<()> {
@@ -307,6 +436,16 @@ impl Store {
                  UPDATE articles SET has_video = 1 WHERE url LIKE '%/video/%' OR id IN (SELECT id FROM library WHERE content LIKE '%\"video\":{%');",
             )?;
         }
+        if from < 8 {
+            // Folder sync: when each thing last changed, what was deleted, and when an offline text
+            // was read.
+            tx.execute_batch(CREATE_STATE)?;
+            add_column(&tx, "library", "content_at", "INTEGER")?;
+        }
+        if from < 9 {
+            Self::add_archive_columns(&tx)?;
+            Self::set_aside_mistaken(&tx)?;
+        }
         tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
         tx.commit()?;
         Ok(())
@@ -319,10 +458,10 @@ impl Store {
     // ---------- FTS maintenance ----------
 
     pub(crate) fn reindex(conn: &Connection, rowid: i64) -> rusqlite::Result<()> {
-        conn.execute("DELETE FROM articles_fts WHERE rowid = ?1", params![rowid])?;
+        conn.prepare_cached("DELETE FROM articles_fts WHERE rowid = ?1")?.execute(params![rowid])?;
         let row = conn
+            .prepare_cached("SELECT title, summary, author, body_text, source, url FROM articles WHERE rowid = ?1")?
             .query_row(
-                "SELECT title, summary, author, body_text, source, url FROM articles WHERE rowid = ?1",
                 params![rowid],
                 |r| {
                     Ok((
@@ -337,18 +476,15 @@ impl Store {
             )
             .optional()?;
         if let Some((title, summary, author, body, source, url)) = row {
-            conn.execute(
-                "INSERT INTO articles_fts (rowid, title_norm, summary_norm, author_norm, body_norm, source, url_slug) VALUES (?1,?2,?3,?4,?5,?6,?7)",
-                params![
-                    rowid,
-                    fold(&title),
-                    fold(&summary),
-                    fold(author.as_deref().unwrap_or("")),
-                    fold(body.as_deref().unwrap_or("")),
-                    fold(Source::from_id(&source).map(Source::display_name).unwrap_or(&source)),
-                    fold(&slug(&url)),
-                ],
-            )?;
+            conn.prepare_cached("INSERT INTO articles_fts (rowid, title_norm, summary_norm, author_norm, body_norm, source, url_slug) VALUES (?1,?2,?3,?4,?5,?6,?7)")?.execute(params![
+                rowid,
+                fold(&title),
+                fold(&summary),
+                fold(author.as_deref().unwrap_or("")),
+                fold(body.as_deref().unwrap_or("")),
+                fold(Source::from_id(&source).map(Source::display_name).unwrap_or(&source)),
+                fold(&slug(&url)),
+            ])?;
         }
         Ok(())
     }
@@ -375,101 +511,104 @@ impl Store {
         let mut revised = 0;
         for a in articles.iter_mut() {
             let existing = tx
-                .query_row(
-                    "SELECT rowid, title, summary, previous_title, previous_summary, content_updated_at, precision, published_at, author, outlet_updated_at,
-                        has_video, video_duration FROM articles WHERE id = ?1",
-                    params![a.id],
-                    |r| {
-                        Ok((
-                            r.get::<_, i64>(0)?,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, String>(2)?,
-                            r.get::<_, Option<String>>(3)?,
-                            r.get::<_, Option<String>>(4)?,
-                            r.get::<_, Option<i64>>(5)?,
-                            r.get::<_, Option<i64>>(6)?,
-                            r.get::<_, i64>(7)?,
-                            r.get::<_, Option<String>>(8)?,
-                            r.get::<_, Option<i64>>(9)?,
-                            r.get::<_, Option<bool>>(10)?,
-                            r.get::<_, Option<u32>>(11)?,
-                        ))
-                    },
-                )
+                .prepare_cached(&format!("SELECT {ARTICLE_COLUMNS}, a.rowid, a.seen_at FROM articles a WHERE a.id = ?1"))?
+                .query_row(params![a.id], |r| Ok((Self::row_to_article(r)?, r.get::<_, i64>("rowid")?, r.get::<_, Option<i64>>("seen_at")?)))
                 .optional()?;
-            let mut title = a.title.clone();
-            let mut summary = a.summary.clone();
-            let (mut prev_title, mut prev_summary, mut updated_at) = (a.previous_title.clone(), a.previous_summary.clone(), a.content_updated_at);
-            if let Some((_, old_title, old_summary, p_title, p_summary, p_at, old_prec, old_published, old_author, old_update, old_video, old_duration)) = &existing {
-                a.has_video = a.has_video.max(*old_video);
-                a.video_duration = a.video_duration.or(*old_duration);
-                prev_title = p_title.clone().or(prev_title);
-                prev_summary = p_summary.clone().or(prev_summary);
-                updated_at = p_at.or(updated_at);
-                let placeholder = *old_title == title_from_slug(&a.url);
-                if !placeholder && is_meaningful_title_change(old_title, &a.title) {
-                    prev_title = Some(old_title.clone());
-                    updated_at = Some(now);
-                } else if !placeholder && !is_meaningful_title_change(old_title, &a.title) {
+            if let Some((old, ..)) = &existing {
+                a.has_video = a.has_video.max(old.has_video);
+                a.video_duration = a.video_duration.or(old.video_duration);
+                a.previous_title = old.previous_title.clone().or(a.previous_title.take());
+                a.previous_summary = old.previous_summary.clone().or(a.previous_summary.take());
+                a.content_updated_at = old.content_updated_at.or(a.content_updated_at);
+                let placeholder = old.is_bare();
+                // Once found on the outlet's own lists it is not gone; but a month's file, which
+                // gives no headline, still names what the site dropped.
+                if a.is_bare() {
+                    a.archived_copy_url.clone_from(&old.archived_copy_url);
+                } else if !placeholder && old.archived_copy_url.is_none() {
+                    a.archived_copy_url = None;
+                }
+                a.take_headline(old);
+                if !placeholder && is_meaningful_title_change(&old.title, &a.title) {
+                    a.previous_title = Some(old.title.clone());
+                    a.content_updated_at = Some(now);
+                } else if !placeholder {
                     // Whitespace / quote / entity noise: keep the stored wording (no flip-flopping).
-                    a.title = old_title.clone();
+                    a.title.clone_from(&old.title);
                 }
-                if !placeholder && is_meaningful_summary_change(old_summary, &a.summary) {
-                    prev_summary = Some(old_summary.clone());
-                    updated_at = Some(now);
+                if !placeholder && is_meaningful_summary_change(&old.summary, &a.summary) {
+                    a.previous_summary = Some(old.summary.clone());
+                    a.content_updated_at = Some(now);
                 }
-                if updated_at != *p_at {
+                if a.content_updated_at != old.content_updated_at {
                     revised += 1;
                 }
                 if a.summary.is_empty() {
-                    summary = old_summary.clone();
+                    a.summary.clone_from(&old.summary);
                 }
-                a.settle_date(*old_published, precision_from_i(*old_prec), *old_update);
+                a.settle_date(old.published_at, old.precision, old.outlet_updated_at);
                 if a.author.is_none() {
-                    a.author = old_author.clone();
+                    a.author.clone_from(&old.author);
                 }
-                title = a.title.clone();
+                if a.image_url.is_none() {
+                    a.image_url.clone_from(&old.image_url);
+                }
+                // A refresh finds mostly stories that did not change: nothing is written for them,
+                // apart from "found again" a few times a day.
+                let row = Article { url: a.url.clone(), source: a.source, video: a.video, ..old.clone() };
+                if *a == row {
+                    let (_, rowid, seen) = existing.as_ref().unwrap();
+                    if seen.is_none_or(|at| now - at >= SEEN_AGAIN_MS) {
+                        tx.prepare_cached("UPDATE articles SET seen_at = ?2 WHERE rowid = ?1")?.execute(params![rowid, now])?;
+                    }
+                    continue;
+                }
             }
-            a.previous_title = prev_title.clone();
-            a.previous_summary = prev_summary.clone();
-            a.content_updated_at = updated_at;
-            a.summary = summary.clone();
-            tx.execute(
+            tx.prepare_cached(
                 "INSERT INTO articles (id, source, title, summary, url, image_url, published_at, category, is_noise, author, video, precision,
-                    previous_title, previous_summary, content_updated_at, outlet_updated_at, has_video, video_duration, seen_at)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)
+                    previous_title, previous_summary, content_updated_at, outlet_updated_at, has_video, video_duration, seen_at,
+                    subsite_id, archived_copy_url)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)
                  ON CONFLICT(id) DO UPDATE SET title=excluded.title, summary=excluded.summary,
-                    image_url=COALESCE(excluded.image_url, articles.image_url),
-                    author=COALESCE(excluded.author, articles.author),
+                    image_url=excluded.image_url, author=excluded.author,
                     published_at=excluded.published_at, precision=excluded.precision,
                     category=excluded.category, is_noise=excluded.is_noise,
                     previous_title=excluded.previous_title, previous_summary=excluded.previous_summary,
                     content_updated_at=excluded.content_updated_at, outlet_updated_at=excluded.outlet_updated_at,
-                    has_video=excluded.has_video, video_duration=excluded.video_duration, seen_at=excluded.seen_at",
-                params![
-                    a.id,
-                    a.source.id(),
-                    title,
-                    summary,
-                    a.url,
-                    a.image_url,
-                    a.published_at,
-                    a.category.id(),
-                    a.is_noise,
-                    a.author,
-                    a.video,
-                    precision_to_i(a.precision),
-                    prev_title,
-                    prev_summary,
-                    updated_at,
-                    a.outlet_updated_at,
-                    a.has_video,
-                    a.video_duration,
-                    now
-                ],
-            )?;
-            let rowid: i64 = tx.query_row("SELECT rowid FROM articles WHERE id = ?1", params![a.id], |r| r.get(0))?;
-            Self::reindex(&tx, rowid)?;
+                    has_video=excluded.has_video, video_duration=excluded.video_duration, seen_at=excluded.seen_at,
+                    archived_copy_url=excluded.archived_copy_url",
+            )?
+            .execute(params![
+                a.id,
+                a.source.id(),
+                a.title,
+                a.summary,
+                a.url,
+                a.image_url,
+                a.published_at,
+                a.category.id(),
+                a.is_noise,
+                a.author,
+                a.video,
+                precision_to_i(a.precision),
+                a.previous_title,
+                a.previous_summary,
+                a.content_updated_at,
+                a.outlet_updated_at,
+                a.has_video,
+                a.video_duration,
+                now,
+                subsites::of_article(a).map(|p| p.id),
+                a.archived_copy_url
+            ])?;
+            let searchable_changed = existing.as_ref().is_none_or(|(old, ..)| old.title != a.title || old.summary != a.summary || old.author != a.author);
+            if searchable_changed {
+                let rowid = match &existing {
+                    Some((_, rowid, _)) => *rowid,
+                    None => tx.prepare_cached("SELECT rowid FROM articles WHERE id = ?1")?.query_row(params![a.id], |r| r.get(0))?,
+                };
+                Self::reindex(&tx, rowid)?;
+            }
         }
         // Rolling archive cap: the unsaved rows not found for the longest time go first.
         let count: i64 = tx.query_row("SELECT COUNT(*) FROM articles", [], |r| r.get(0))?;
@@ -501,7 +640,8 @@ impl Store {
         let category: String = row.get(7)?;
         Ok(Article {
             id: row.get(0)?,
-            source: Source::from_id(&source).unwrap_or(Source::Digi24),
+            // A source this version does not know is left out, never shown under another name.
+            source: Source::from_id(&source).ok_or_else(|| rusqlite::Error::InvalidColumnName(format!("source {source}")))?,
             title: row.get(2)?,
             summary: row.get(3)?,
             url: row.get(4)?,
@@ -518,6 +658,8 @@ impl Store {
             outlet_updated_at: row.get(15)?,
             has_video: row.get(16)?,
             video_duration: row.get(17)?,
+            tagged_person: None,
+            archived_copy_url: row.get(18)?,
         })
     }
 
@@ -548,9 +690,27 @@ impl Store {
         }
     }
 
+    /// Every word replaced by the indexed words that contain it (the most frequent ones when there
+    /// are very many). None when some word is part of no indexed word: nothing can match then.
+    fn fragment_expression(conn: &Connection, query: &ParsedQuery) -> Result<Option<String>> {
+        const MOST_WORDS: i64 = 400;
+        let mut stmt = conn.prepare_cached("SELECT term FROM temp.articles_vocab WHERE term LIKE ?1 ESCAPE '\\' ORDER BY doc DESC LIMIT ?2")?;
+        let mut parts = Vec::new();
+        for word in &query.words {
+            let terms: Vec<String> = stmt.query_map(params![format!("%{}%", escape_like(word)), MOST_WORDS], |r| r.get(0))?.flatten().collect();
+            if terms.is_empty() {
+                return Ok(None);
+            }
+            parts.push(format!("({})", terms.iter().map(|t| fts_quote(t)).collect::<Vec<_>>().join(" OR ")));
+        }
+        parts.extend(query.phrases.iter().map(|p| fts_quote(p)));
+        Ok(Some(parts.join(" AND ")))
+    }
+
     /// Diacritic-insensitive search over everything ever stored (no date cutoff), `limit`/`offset`
     /// paged in SQL. Fast path: FTS5 prefix/phrase `MATCH`. Words that are only a fragment of a
-    /// longer word ("ohan" in "Iohannis", or 1–2 letters) fall back to `LIKE '%…%'`. Every word
+    /// longer word ("ohan" in "Iohannis", or 1–2 letters) are looked up in the index's word list.
+    /// Every word
     /// must match (AND), in any of the columns (or only title/author per `mode`).
     pub fn search(&self, query: &str, mode: MatchMode, sources: &[Source], limit: usize, offset: usize) -> Result<Vec<Article>> {
         self.search_filtered(query, &Filter { mode, sources, ..Default::default() }, limit, offset)
@@ -558,9 +718,10 @@ impl Store {
 
     /// [`Store::search`] kept to a period (a story of unknown date is in none) and to videos.
     pub fn search_filtered(&self, query: &str, filter: &Filter, limit: usize, offset: usize) -> Result<Vec<Article>> {
-        let Filter { mode, sources, period, video_only } = filter.clone();
+        let Filter { mode, sources, period, video_only, subsites, is_browsing, oldest_first } = filter.clone();
+        let order = if oldest_first { "a.published_at, a.id" } else { "a.published_at DESC, a.id DESC" };
         let parsed = ParsedQuery::parse(query);
-        if parsed.is_empty() {
+        if parsed.is_empty() && !is_browsing {
             return Ok(Vec::new());
         }
         let conn = self.conn();
@@ -582,6 +743,18 @@ impl Store {
         if video_only {
             source_sql += " AND COALESCE(a.has_video, a.video) = 1";
         }
+        // Parts of the Știrile ProTV site say nothing about the other outlets.
+        let parts = subsites::including(&subsites);
+        if !parts.is_empty() {
+            let list = parts.iter().map(|id| format!("'{id}'")).collect::<Vec<_>>().join(",");
+            source_sql += &format!(" AND (a.source <> 'protv' OR a.subsite_id IN ({list}))");
+        }
+        if parsed.is_empty() {
+            let sql = format!("SELECT {ARTICLE_COLUMNS} FROM articles a WHERE a.is_noise = 0{source_sql} ORDER BY {order} LIMIT ?1 OFFSET ?2");
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params![limit as i64, offset as i64], Self::row_to_article)?;
+            return Ok(rows.flatten().collect());
+        }
         let mut found: Vec<Article> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
 
@@ -594,7 +767,7 @@ impl Store {
         }
         let sql = format!(
             "SELECT {ARTICLE_COLUMNS} FROM articles_fts f JOIN articles a ON a.rowid = f.rowid
-             WHERE articles_fts MATCH ?1 AND a.is_noise = 0{source_sql} ORDER BY a.published_at DESC LIMIT ?2"
+             WHERE articles_fts MATCH ?1 AND a.is_noise = 0{source_sql} ORDER BY {order} LIMIT ?2"
         );
         if let Ok(mut stmt) = conn.prepare(&sql) {
             if let Ok(rows) = stmt.query_map(params![expr, want as i64], Self::row_to_article) {
@@ -605,28 +778,25 @@ impl Store {
             }
         }
 
-        // 2. Substring fallback (mid-word fragments, 1–2 letters), still inside SQLite.
+        // 2. Fragments from the middle of a word and 1–2 letters: the index's own word list says
+        // which whole words hold them, so no article is ever scanned.
         if found.len() < want {
-            let columns = match Self::column_for(mode) {
-                Some(c) => c.to_string(),
-                None => "(f.title_norm || ' ' || f.summary_norm || ' ' || f.author_norm || ' ' || f.body_norm || ' ' || f.source || ' ' || f.url_slug)".to_string(),
-            };
-            let col_expr = if mode == MatchMode::All { columns } else { format!("f.{columns}") };
-            let needles: Vec<String> = parsed.words.iter().chain(parsed.phrases.iter()).map(|w| format!("%{}%", escape_like(w))).collect();
-            let conds = needles.iter().map(|_| format!("{col_expr} LIKE ? ESCAPE '\\'")).collect::<Vec<_>>().join(" AND ");
-            let sql = format!(
-                "SELECT {ARTICLE_COLUMNS} FROM articles_fts f JOIN articles a ON a.rowid = f.rowid
-                 WHERE {conds} AND a.is_noise = 0{source_sql} ORDER BY a.published_at DESC LIMIT {want}"
-            );
-            let mut stmt = conn.prepare(&sql)?;
-            let rows = stmt.query_map(params_from_iter(needles.iter()), Self::row_to_article)?;
-            for a in rows.flatten() {
-                if seen.insert(a.id.clone()) {
-                    found.push(a);
+            if let Some(mut expr) = Self::fragment_expression(&conn, &parsed)? {
+                if let Some(col) = Self::column_for(mode) {
+                    expr = format!("{{{col}}} : ({expr})");
+                }
+                let mut stmt = conn.prepare(&sql)?;
+                for a in stmt.query_map(params![expr, want as i64], Self::row_to_article)?.flatten() {
+                    if seen.insert(a.id.clone()) {
+                        found.push(a);
+                    }
                 }
             }
         }
-        found.sort_by(|a, b| b.published_at.cmp(&a.published_at).then_with(|| b.id.cmp(&a.id)));
+        found.sort_by(|a, b| {
+            let newest = b.published_at.cmp(&a.published_at).then_with(|| b.id.cmp(&a.id));
+            if oldest_first { newest.reverse() } else { newest }
+        });
         Ok(found.into_iter().skip(offset).take(limit).collect())
     }
 
@@ -641,6 +811,146 @@ impl Store {
         Ok(rows.flatten().filter(|a| sources.is_empty() || sources.contains(&a.source)).collect())
     }
 
+    // ---------- Archive days ----------
+
+    /// The part of stirileprotv.ro a story belongs to, the copy a lost story was read from, and the
+    /// past days already read whole. Nothing is removed.
+    fn add_archive_columns(tx: &Connection) -> Result<()> {
+        add_column(tx, "articles", "subsite_id", "TEXT")?;
+        add_column(tx, "articles", "archived_copy_url", "TEXT")?;
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS articles_subsite ON articles(subsite_id, published_at) WHERE subsite_id IS NOT NULL;
+             CREATE TABLE IF NOT EXISTS archive_days (day TEXT NOT NULL, outlet TEXT NOT NULL, stories INTEGER NOT NULL, read INTEGER NOT NULL,
+                PRIMARY KEY (day, outlet)) WITHOUT ROWID;",
+        )?;
+        let rows: Vec<(i64, String, i64, Option<i64>)> = tx
+            .prepare("SELECT rowid, url, published_at, precision FROM articles WHERE source = 'protv'")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .flatten()
+            .collect();
+        let first_exact = protv::first_exact_day().start();
+        for (rowid, url, published, precision) in rows {
+            if let Some(part) = subsites::of_url(&url) {
+                tx.prepare_cached("UPDATE articles SET subsite_id = ?2 WHERE rowid = ?1")?.execute(params![rowid, part.id])?;
+            }
+            // Days of 2008–2010 were kept as if every story had appeared at midnight.
+            let known = precision_from_i(precision).unwrap_or(Precision::Second);
+            if published < first_exact && known > Precision::Unknown {
+                let (at, precision) = protv::settled((published, known), &url).unwrap_or((published, Precision::Unknown));
+                tx.prepare_cached("UPDATE articles SET published_at = ?2, precision = ?3 WHERE rowid = ?1")?.execute(params![rowid, at, precision as i64])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// What older versions had taken for a name, a date or a picture. Only that is removed, here and
+    /// in the saved copies; the story's own page gives the real one.
+    fn set_aside_mistaken(tx: &Connection) -> Result<()> {
+        // "Data publicării: 26.05.2014 23:48" stands where Digi24's pages until 2020 have no reporter.
+        const LABEL: &str = "LIKE 'Data publi%' OR author LIKE 'Data actuali%'";
+        let signed: Vec<i64> = tx.prepare(&format!("SELECT rowid FROM articles WHERE author {LABEL}"))?.query_map([], |r| r.get(0))?.flatten().collect();
+        for rowid in signed {
+            tx.execute("UPDATE articles SET author = NULL WHERE rowid = ?1", params![rowid])?;
+            Self::reindex(tx, rowid)?;
+        }
+        tx.execute_batch(&format!(
+            "DELETE FROM enriched_authors WHERE author {LABEL};
+             UPDATE library SET json = json_set(json, '$.author', NULL)
+                WHERE json_extract(json, '$.author') LIKE 'Data publi%' OR json_extract(json, '$.author') LIKE 'Data actuali%';"
+        ))?;
+        // HotNews' desk stories were signed with their section, and Agerpres' with the agency alone
+        // although a credit line names who wrote them: their pages are read again when next shown.
+        let misread = |source: &str, author: &str| match source {
+            "hotnews" => crate::author::is_section(author),
+            _ => crate::author::is_desk(author),
+        };
+        let rows: Vec<(i64, String, String, String)> = tx
+            .prepare("SELECT rowid, id, source, author FROM articles WHERE source IN ('hotnews', 'agerpres') AND author IS NOT NULL")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .flatten()
+            .collect();
+        for (rowid, id, source, author) in rows {
+            if misread(&source, &author) {
+                tx.prepare_cached("DELETE FROM enriched_authors WHERE id = ?1")?.execute(params![id])?;
+                tx.prepare_cached("UPDATE articles SET author = NULL, author_checked_at = NULL WHERE rowid = ?1")?.execute(params![rowid])?;
+                tx.prepare_cached("UPDATE library SET json = json_set(json, '$.author', NULL) WHERE id = ?1 AND json_extract(json, '$.author') = ?2")?
+                    .execute(params![id, author])?;
+                Self::reindex(tx, rowid)?;
+            }
+        }
+        // Kanal D's files gave the day of the last edit, for half of the stories another day.
+        tx.execute_batch(
+            "UPDATE articles SET precision = 0 WHERE source = 'kanald' AND precision = 1;
+             UPDATE library SET json = json_set(json, '$.precision', 'unknown')
+                WHERE json_extract(json, '$.source') = 'kanald' AND json_extract(json, '$.precision') = 'day';",
+        )?;
+        // The cards HotNews shares for a story without a picture.
+        for card in ["%/1200x630.%", "%/hotnews.jpg%"] {
+            tx.execute("UPDATE articles SET image_url = NULL WHERE source = 'hotnews' AND image_url LIKE ?1", [card])?;
+            tx.execute(
+                "UPDATE library SET json = json_set(json, '$.imageUrl', NULL)
+                    WHERE json_extract(json, '$.source') = 'hotnews' AND json_extract(json, '$.imageUrl') LIKE ?1",
+                [card],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Stories of one outlet on one Bucharest day, newest first.
+    pub fn articles_on(&self, day: CalendarDay, source: Source) -> Result<Vec<Article>> {
+        self.between(day.start(), day.next_start(), &[source])
+    }
+
+    /// The stories of a past day already read whole; None when it has to be asked for. A day is
+    /// served from here only while the index still holds as many stories as the outlet gave, so a
+    /// cleanup never makes a day look emptier than it was.
+    pub fn archived_day(&self, day: CalendarDay, source: Source, now: i64) -> Result<Option<Vec<Article>>> {
+        let known: Option<(i64, i64)> = self
+            .conn()
+            .query_row("SELECT stories, read FROM archive_days WHERE day = ?1 AND outlet = ?2", params![day.iso(), source.id()], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        let Some((stories, _)) = known.filter(|(_, read)| (0..ARCHIVE_DAY_LIFETIME_MS).contains(&(now - read))) else { return Ok(None) };
+        let articles = self.articles_on(day, source)?;
+        Ok((!articles.is_empty() && articles.len() as i64 >= stories).then_some(articles))
+    }
+
+    /// Remembers that an outlet gave everything it has for a day, once its stories are indexed.
+    pub fn record_archive_day(&self, day: CalendarDay, source: Source, now: i64) -> Result<()> {
+        let count = self.articles_on(day, source)?.len();
+        if count > 0 {
+            self.conn().execute("INSERT OR REPLACE INTO archive_days (day, outlet, stories, read) VALUES (?1, ?2, ?3, ?4)", params![day.iso(), source.id(), count as i64, now])?;
+        }
+        Ok(())
+    }
+
+    /// The day an indexed story was given turned out not to be known: it stays findable by its
+    /// words, and leaves the day. An exact time is never touched.
+    pub fn forget_day(&self, id: &str) -> Result<()> {
+        self.conn().execute("UPDATE articles SET precision = 0 WHERE id = ?1 AND precision = 1", params![id])?;
+        Ok(())
+    }
+
+    /// Which of these stories are indexed with a date of their own.
+    pub fn dated_ids(&self, ids: &[String]) -> Result<HashSet<String>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare_cached("SELECT 1 FROM articles WHERE id = ?1 AND COALESCE(precision, 3) > 0")?;
+        let mut known = HashSet::new();
+        for id in ids {
+            if stmt.exists(params![id])? {
+                known.insert(id.clone());
+            }
+        }
+        Ok(known)
+    }
+
+    /// How many indexed stories each part of the Știrile ProTV site has.
+    pub fn subsite_counts(&self) -> Result<HashMap<String, i64>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare_cached("SELECT subsite_id, COUNT(*) FROM articles WHERE subsite_id IS NOT NULL GROUP BY subsite_id")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.flatten().collect())
+    }
+
     pub fn article_count(&self) -> Result<i64> {
         Ok(self.conn().query_row("SELECT COUNT(*) FROM articles", [], |r| r.get(0))?)
     }
@@ -650,6 +960,19 @@ impl Store {
     /// Some(Some(name)) known, Some(None) checked without result (negative cache), None never checked.
     pub fn author(&self, id: &str) -> Result<Option<Option<String>>> {
         Ok(self.conn().query_row("SELECT author FROM enriched_authors WHERE id = ?1", params![id], |r| r.get(0)).optional()?)
+    }
+
+    /// Which of these pages were read before, and the byline found on each.
+    pub fn known_authors(&self, ids: &[String]) -> Result<Vec<(String, Option<String>)>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare_cached("SELECT author FROM enriched_authors WHERE id = ?1 AND checked_at > 0")?;
+        let mut out = Vec::new();
+        for id in ids {
+            if let Some(author) = stmt.query_row(params![id], |r| r.get(0)).optional()? {
+                out.push((id.clone(), author));
+            }
+        }
+        Ok(out)
     }
 
     pub fn set_author(&self, id: &str, author: Option<&str>, now: i64) -> Result<()> {
@@ -733,8 +1056,11 @@ impl Store {
         Ok(())
     }
 
-    /// Ids of `articles` whose page is worth reading: no author checked yet, or no exact date. A
-    /// page is read once for its byline and, when its date is still open, at most once an hour.
+    /// Ids of `articles` whose page is worth reading: no author checked yet, no exact date or no
+    /// picture. A
+    /// page is read once for its byline and, when its date is still open, at most once an hour. The
+    /// pages of old Știrile ProTV stories are not opened for what they do not say: a reporter before
+    /// November 2020, an hour before 2011.
     pub fn needs_hydration(&self, articles: &[Article]) -> Vec<String> {
         const RETRY_MS: i64 = 3_600_000;
         let conn = self.conn();
@@ -743,13 +1069,14 @@ impl Store {
             Err(_) => return Vec::new(),
         };
         let now = now_ms();
+        let lacks_time = |a: &Article, p: Precision| p == Precision::Unknown || (p == Precision::Day && protv::may_tell_the_time(a));
         articles
             .iter()
             .filter(|a| {
                 let checked = stmt.query_row(params![a.id], |r| r.get::<_, i64>(0)).optional().ok().flatten();
                 match (checked, a.precision.unwrap_or(Precision::Second)) {
-                    (None, p) => a.author.is_none() || p <= Precision::Day,
-                    (Some(at), p) if p <= Precision::Day => now - at >= RETRY_MS,
+                    (None, p) => (a.author.is_none() && !protv::is_unsigned(a)) || lacks_time(a, p) || a.is_bare() || a.image_url.is_none(),
+                    (Some(at), p) if lacks_time(a, p) => now - at >= RETRY_MS,
                     _ => false,
                 }
             })
@@ -758,25 +1085,46 @@ impl Store {
     }
 
     /// Articles in the archive still waiting for a byline check (background sweep), newest first.
+    /// Old Știrile ProTV pages that name nobody are left out.
     pub fn unchecked_articles(&self, limit: usize, skip: &[Source]) -> Result<Vec<Article>> {
         let skipped = skip.iter().map(|s| format!("'{}'", s.id())).collect::<Vec<_>>().join(",");
         let conn = self.conn();
         let mut stmt = conn.prepare(&format!(
             "SELECT {ARTICLE_COLUMNS} FROM articles a WHERE a.author IS NULL AND a.author_checked_at IS NULL AND a.is_noise = 0
-             AND a.source NOT IN ({skipped}) AND a.id NOT IN (SELECT id FROM enriched_authors) ORDER BY a.published_at DESC LIMIT ?1"
+             AND a.source NOT IN ({skipped}) AND NOT (a.source = 'protv' AND a.published_at < ?2 AND COALESCE(a.precision, 3) > 0)
+             AND a.id NOT IN (SELECT id FROM enriched_authors) ORDER BY a.published_at DESC LIMIT ?1"
         ))?;
-        let rows = stmt.query_map(params![limit as i64], Self::row_to_article)?;
+        let rows = stmt.query_map(params![limit as i64, protv::first_signed_day().start()], Self::row_to_article)?;
         Ok(rows.flatten().collect())
     }
 
     // ---------- Read state ----------
 
     pub fn set_read(&self, id: &str, read: bool, now: i64) -> Result<()> {
-        let conn = self.conn();
-        conn.execute("UPDATE articles SET read_at = ?2 WHERE id = ?1", params![id, read.then_some(now)])?;
-        if !read {
-            conn.execute("DELETE FROM read_marks WHERE id = ?1", params![id])?;
+        {
+            let conn = self.conn();
+            if read {
+                if conn.execute("UPDATE articles SET read_at = ?2 WHERE id = ?1", params![id, now])? == 0 {
+                    // Opened from an old search result: read all the same, should it arrive later.
+                    conn.execute("INSERT OR REPLACE INTO read_marks (id, read_at) VALUES (?1, ?2)", params![id, now])?;
+                }
+                note_change(&conn, Kind::Read, id, now)?;
+            } else {
+                let at = conn
+                    .query_row("SELECT MAX(read_at) FROM (SELECT read_at FROM articles WHERE id = ?1 UNION ALL SELECT read_at FROM read_marks WHERE id = ?1)", params![id], |r| r.get(0))
+                    .optional()?
+                    .flatten();
+                Self::unmark_read(&conn, id)?;
+                note_deletion(&conn, Kind::Read, id, at, now)?;
+            }
         }
+        self.changed_by_person();
+        Ok(())
+    }
+
+    pub(crate) fn unmark_read(conn: &Connection, id: &str) -> Result<()> {
+        conn.execute("UPDATE articles SET read_at = NULL WHERE id = ?1", params![id])?;
+        conn.execute("DELETE FROM read_marks WHERE id = ?1", params![id])?;
         Ok(())
     }
 
@@ -957,26 +1305,95 @@ impl Store {
     // ---------- Library ----------
 
     pub fn add(&self, shelf: Shelf, article: &Article, now: i64) -> Result<()> {
-        let conn = self.conn();
+        {
+            let conn = self.conn();
+            Self::put_on_shelf(&conn, shelf, article, now)?;
+            Self::trim_shelf(&conn, shelf)?;
+            note_change(&conn, shelf.kind(), &article.id, now)?;
+        }
+        self.changed_by_person();
+        Ok(())
+    }
+
+    fn put_on_shelf(conn: &Connection, shelf: Shelf, article: &Article, at: i64) -> Result<()> {
         conn.execute(
             "INSERT INTO library (shelf, id, json, at) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(shelf, id) DO UPDATE SET json=excluded.json, at=excluded.at",
-            params![shelf.key(), article.id, serde_json::to_string(article)?, now],
-        )?;
-        conn.execute(
-            "DELETE FROM library WHERE shelf = ?1 AND id IN (SELECT id FROM library WHERE shelf = ?1 ORDER BY at DESC LIMIT -1 OFFSET ?2)",
-            params![shelf.key(), shelf.cap()],
+            params![shelf.key(), article.id, serde_json::to_string(article)?, at],
         )?;
         if shelf == Shelf::Saved {
-            conn.execute("UPDATE articles SET saved_at = ?2 WHERE id = ?1", params![article.id, now])?;
+            conn.execute("UPDATE articles SET saved_at = ?2 WHERE id = ?1", params![article.id, at])?;
         }
         Ok(())
     }
 
+    pub(crate) fn trim_shelf(conn: &Connection, shelf: Shelf) -> Result<()> {
+        conn.execute(
+            "DELETE FROM library WHERE shelf = ?1 AND id IN (SELECT id FROM library WHERE shelf = ?1 ORDER BY at DESC LIMIT -1 OFFSET ?2)",
+            params![shelf.key(), shelf.cap()],
+        )?;
+        Ok(())
+    }
+
+    /// An entry from a backup or another computer: on its shelf, and in the search index like any
+    /// story found here.
+    pub(crate) fn write_library(conn: &Connection, shelf: Shelf, a: &Article, at: i64) -> Result<()> {
+        conn.execute(
+            "INSERT OR IGNORE INTO articles (id, source, title, summary, url, image_url, published_at, category, is_noise, author, video, precision,
+                outlet_updated_at, has_video, video_duration, seen_at, subsite_id, archived_copy_url)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
+            params![
+                a.id,
+                a.source.id(),
+                a.title,
+                a.summary,
+                a.url,
+                a.image_url,
+                a.published_at,
+                a.category.id(),
+                a.is_noise,
+                a.author,
+                a.video,
+                precision_to_i(a.precision),
+                a.outlet_updated_at,
+                a.has_video,
+                a.video_duration,
+                at,
+                subsites::of_article(a).map(|p| p.id),
+                a.archived_copy_url
+            ],
+        )?;
+        Self::put_on_shelf(conn, shelf, a, at)?;
+        if let Some(author) = &a.author {
+            conn.execute(
+                "INSERT INTO enriched_authors (id, author, checked_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(id) DO UPDATE SET author = excluded.author WHERE enriched_authors.author IS NULL",
+                params![a.id, author, at],
+            )?;
+        }
+        let rowid: i64 = conn.query_row("SELECT rowid FROM articles WHERE id = ?1", params![a.id], |r| r.get(0))?;
+        Ok(Self::reindex(conn, rowid)?)
+    }
+
+    /// The text of a saved article, read at `at`, searchable at once.
+    pub(crate) fn write_offline_copy(conn: &Connection, a: &Article, content: &ExtractedArticle, at: i64) -> Result<()> {
+        conn.execute("UPDATE library SET content = ?2, content_at = ?3 WHERE shelf = 'saved' AND id = ?1", params![a.id, serde_json::to_string(content)?, at])?;
+        let body: String = content.blocks.iter().filter_map(Block::text).collect::<Vec<_>>().join("\n").chars().take(BODY_MAX_CHARS).collect();
+        conn.execute("UPDATE articles SET body_text = ?2, body_at = ?3 WHERE id = ?1 AND body_text IS NULL", params![a.id, body, at])?;
+        let rowid: Option<i64> = conn.query_row("SELECT rowid FROM articles WHERE id = ?1", params![a.id], |r| r.get(0)).optional()?;
+        rowid.map_or(Ok(()), |rowid| Ok(Self::reindex(conn, rowid)?))
+    }
+
     /// The offline copy of a saved article (nothing is stored for the others).
     pub fn save_content(&self, id: &str, content: &ExtractedArticle) -> Result<()> {
-        let conn = self.conn();
-        conn.execute("UPDATE library SET content = ?2 WHERE shelf = 'saved' AND id = ?1", params![id, serde_json::to_string(content)?])?;
+        // Read again and unchanged: it keeps the time it was first read.
+        let changed = self.conn().execute(
+            "UPDATE library SET content = ?2, content_at = ?3 WHERE shelf = 'saved' AND id = ?1 AND content IS NOT ?2",
+            params![id, serde_json::to_string(content)?, now_ms()],
+        )?;
+        if changed > 0 {
+            self.changed_by_person();
+        }
         Ok(())
     }
 
@@ -989,11 +1406,11 @@ impl Store {
             return Ok(Some(content));
         }
         let row = conn
-            .query_row("SELECT title, author, image_url, body_text FROM articles WHERE id = ?1 AND body_text IS NOT NULL", params![id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, String>(3)?))
+            .query_row("SELECT title, author, image_url, body_text, archived_copy_url FROM articles WHERE id = ?1 AND body_text IS NOT NULL", params![id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, String>(3)?, r.get::<_, Option<String>>(4)?))
             })
             .optional()?;
-        Ok(row.map(|(title, author, lead_image, body)| ExtractedArticle {
+        Ok(row.map(|(title, author, lead_image, body, archived_copy_url)| ExtractedArticle {
             title,
             author,
             published_at: None,
@@ -1002,11 +1419,26 @@ impl Store {
             gallery: Vec::new(),
             video: None,
             method: ExtractionMethod::SourceRules,
+            published_precision: None,
+            archived_copy_url,
         }))
     }
 
     pub fn remove(&self, shelf: Shelf, id: &str) -> Result<()> {
-        let conn = self.conn();
+        {
+            let conn = self.conn();
+            let at: Option<i64> = conn.query_row("SELECT at FROM library WHERE shelf = ?1 AND id = ?2", params![shelf.key(), id], |r| r.get(0)).optional()?;
+            if at.is_none() {
+                return Ok(());
+            }
+            Self::take_off_shelf(&conn, shelf, id)?;
+            note_deletion(&conn, shelf.kind(), id, at, now_ms())?;
+        }
+        self.changed_by_person();
+        Ok(())
+    }
+
+    pub(crate) fn take_off_shelf(conn: &Connection, shelf: Shelf, id: &str) -> Result<()> {
         conn.execute("DELETE FROM library WHERE shelf = ?1 AND id = ?2", params![shelf.key(), id])?;
         if shelf == Shelf::Saved {
             conn.execute("UPDATE articles SET saved_at = NULL WHERE id = ?1", params![id])?;
@@ -1015,11 +1447,20 @@ impl Store {
     }
 
     pub fn clear(&self, shelf: Shelf) -> Result<()> {
-        let conn = self.conn();
-        conn.execute("DELETE FROM library WHERE shelf = ?1", params![shelf.key()])?;
-        if shelf == Shelf::Saved {
-            conn.execute("UPDATE articles SET saved_at = NULL", [])?;
+        {
+            let mut conn = self.conn();
+            let tx = conn.transaction()?;
+            let entries: Vec<(String, i64)> = tx.prepare("SELECT id, at FROM library WHERE shelf = ?1")?.query_map(params![shelf.key()], |r| Ok((r.get(0)?, r.get(1)?)))?.flatten().collect();
+            for (id, at) in &entries {
+                Self::take_off_shelf(&tx, shelf, id)?;
+                note_deletion(&tx, shelf.kind(), id, Some(*at), now_ms())?;
+            }
+            if shelf == Shelf::History {
+                Self::write_setting(&tx, HISTORY_CLEARED_KEY, &now_ms().to_string())?;
+            }
+            tx.commit()?;
         }
+        self.changed_by_person();
         Ok(())
     }
 
@@ -1051,11 +1492,19 @@ impl Store {
     // ---------- Settings & meta ----------
 
     pub fn setting(&self, key: &str) -> Result<Option<String>> {
-        Ok(self.conn().query_row("SELECT value FROM settings WHERE key = ?1", params![key], |r| r.get(0)).optional()?)
+        Self::read_setting(&self.conn(), key)
+    }
+
+    pub(crate) fn read_setting(conn: &Connection, key: &str) -> Result<Option<String>> {
+        Ok(conn.query_row("SELECT value FROM settings WHERE key = ?1", params![key], |r| r.get(0)).optional()?)
     }
 
     pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
-        Ok(Self::write_setting(&self.conn(), key, value)?)
+        let is_shared = write_shared_setting(&self.conn(), key, value, now_ms())?;
+        if is_shared {
+            self.changed_by_person();
+        }
+        Ok(())
     }
 
     pub(crate) fn write_setting(conn: &Connection, key: &str, value: &str) -> rusqlite::Result<()> {
@@ -1095,7 +1544,7 @@ mod tests {
             precision: None,
             previous_title: None,
             previous_summary: None,
-            content_updated_at: None, outlet_updated_at: None, has_video: None, video_duration: None,
+            content_updated_at: None, outlet_updated_at: None, has_video: None, video_duration: None, tagged_person: None, archived_copy_url: None,
         }
     }
 
@@ -1210,6 +1659,12 @@ mod tests {
         up(&store, &[article("b", &slug_title, 1)]);
         let mut real = vec![article("b", "Titlul real al articolului", 1)];
         assert_eq!(store.upsert_articles_at(&mut real, 400).unwrap(), 0);
+        // Listed again by a sitemap that only gives its address and day, it keeps what is known.
+        let mut bare = article("b", &slug_title, 1);
+        (bare.summary, bare.image_url, bare.precision) = (String::new(), None, Some(Precision::Day));
+        let known = store.get("b").unwrap().unwrap();
+        assert_eq!(store.upsert_articles_at(&mut [bare], 500).unwrap(), 0);
+        assert_eq!(store.get("b").unwrap().unwrap(), known);
     }
 
     #[test]
@@ -1298,6 +1753,121 @@ mod tests {
         assert!(store.list(Shelf::History).unwrap().is_empty());
         store.set_setting("readerSize", "20").unwrap();
         assert_eq!(store.setting("readerSize").unwrap().as_deref(), Some("20"));
+    }
+
+    fn dump(store: &Store) -> (i64, i64) {
+        let conn = store.conn();
+        let one = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+        (one("SELECT total_changes()"), one("SELECT seen_at FROM articles WHERE id = 'a'"))
+    }
+
+    #[test]
+    fn a_refresh_writes_nothing_for_stories_that_did_not_change() {
+        const T: i64 = 1_798_000_000_000;
+        let store = Store::in_memory().unwrap();
+        let mut list = [article("a", "Guvernul a aprobat bugetul pe 2027", T)];
+        store.upsert_articles_at(&mut list, T).unwrap();
+        let before = dump(&store);
+        store.upsert_articles_at(&mut [article("a", "Guvernul a aprobat bugetul pe 2027", T)], T + 60_000).unwrap();
+        assert_eq!(dump(&store), before);
+        // "Found again" is still noted, a few times a day.
+        store.upsert_articles_at(&mut [article("a", "Guvernul a aprobat bugetul pe 2027", T)], T + SEEN_AGAIN_MS).unwrap();
+        assert_eq!(dump(&store).1, T + SEEN_AGAIN_MS);
+        // A new picture or byline still arrives, and the byline can be searched.
+        let mut better = article("a", "Guvernul a aprobat bugetul pe 2027", T);
+        better.image_url = Some("https://hotnews.ro/a.jpg".into());
+        better.author = Some("Ana Pop".into());
+        store.upsert_articles_at(&mut [better], T + 120_000).unwrap();
+        assert_eq!(store.search("ana pop", MatchMode::Author, &[], 5, 0).unwrap()[0].image_url.as_deref(), Some("https://hotnews.ro/a.jpg"));
+        // The copy without them does not take them away, on screen either.
+        let mut poorer = [article("a", "Guvernul a aprobat bugetul pe 2027", T)];
+        store.upsert_articles_at(&mut poorer, T + 180_000).unwrap();
+        assert_eq!((poorer[0].author.as_deref(), poorer[0].image_url.is_some()), (Some("Ana Pop"), true));
+    }
+
+    fn folder(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("newsro-store-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_damaged_database_is_set_aside_and_the_persons_own_things_come_back() {
+        let dir = folder("damaged");
+        let path = dir.join("newsro.sqlite");
+        {
+            let store = Store::open(&path).unwrap();
+            let saved = article("a", "Un articol salvat", 5);
+            up(&store, std::slice::from_ref(&saved));
+            store.add(Shelf::Saved, &saved, 7).unwrap();
+            store.set_setting("theme", "dark").unwrap();
+            store.compact();
+        }
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[..16].fill(0);
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(Store::open(&path).is_err());
+        let opened = Store::open_or_recover(&path, 42).unwrap();
+        let copy = opened.damaged_copy.unwrap();
+        assert!(copy.exists() && copy.to_string_lossy().ends_with(".deteriorat-42"));
+        up(&opened.store, &[article("b", "După reparare", 9)]);
+        assert_eq!(opened.store.article_count().unwrap(), 1);
+        // A healthy file is opened as it is.
+        drop(opened.store);
+        assert!(Store::open_or_recover(&path, 43).unwrap().damaged_copy.is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn what_a_damaged_database_still_gives_is_carried_over() {
+        let dir = folder("salvage");
+        let old = dir.join("old.sqlite");
+        {
+            let store = Store::open(&old).unwrap();
+            let saved = article("a", "Un articol salvat", 5);
+            up(&store, std::slice::from_ref(&saved));
+            store.add(Shelf::Saved, &saved, 7).unwrap();
+            store.set_setting("theme", "dark").unwrap();
+            store.conn().execute("INSERT INTO read_marks (id, read_at) VALUES ('x', 3)", []).unwrap();
+        }
+        let store = Store::open(&dir.join("new.sqlite")).unwrap();
+        store.salvage(&old);
+        assert_eq!(store.list(Shelf::Saved).unwrap()[0].title, "Un articol salvat");
+        assert_eq!(store.setting("theme").unwrap().as_deref(), Some("dark"));
+        assert!(store.read_ids(10).unwrap().contains("x"));
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_old_file_is_made_shrinkable_without_mixing_up_its_search_index() {
+        let dir = folder("vacuum");
+        let path = dir.join("newsro.sqlite");
+        {
+            // As written before the database could shrink: rows deleted, numbers with gaps.
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("CREATE TABLE filler (x)").unwrap();
+            let store = Store { conn: Mutex::new(conn), path: Some(path.clone()), observer: Mutex::default() };
+            store.migrate(0).unwrap();
+            up(&store, &[article("a", "Prima", 1), article("b", "Cutremur la Vrancea", 2), article("c", "Alegeri la Cluj", 3)]);
+            store.conn().execute_batch("DELETE FROM articles_fts WHERE rowid = 1; DELETE FROM articles WHERE id = 'a'").unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.search("cutremur", MatchMode::All, &[], 5, 0).unwrap()[0].id, "b");
+        assert_eq!(store.search("alegeri", MatchMode::All, &[], 5, 0).unwrap()[0].id, "c");
+        assert_eq!(store.search("prima", MatchMode::All, &[], 5, 0).unwrap().len(), 0);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_source_from_a_newer_version_is_left_out_not_renamed() {
+        let store = Store::in_memory().unwrap();
+        up(&store, &[article("a", "Prima știre", 1), article("b", "A doua știre", 2)]);
+        store.conn().execute("UPDATE articles SET source = 'altceva' WHERE id = 'a'", []).unwrap();
+        let ids: Vec<String> = store.between(0, 10, &[]).unwrap().into_iter().map(|a| a.id).collect();
+        assert_eq!(ids, ["b"]);
     }
 
     #[test]

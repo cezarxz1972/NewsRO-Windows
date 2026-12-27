@@ -7,6 +7,7 @@ use std::time::Duration;
 use newsro_core::alerts::{AlertSettings, MAX_INDIVIDUAL};
 use newsro_core::dates::{now_ms, to_local};
 use newsro_core::model::Article;
+use newsro_core::text::counted;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager};
@@ -17,6 +18,8 @@ use crate::AppState;
 
 const TRAY_ID: &str = "alerts";
 const TRAY_HINT_KEY: &str = "trayHintShown";
+/// How long Battery Saver postpones a check that is due.
+const SAVER_RETRY_MS: i64 = 5 * 60_000;
 
 /// What a click on the notification opens.
 #[derive(Clone)]
@@ -39,7 +42,7 @@ pub fn evaluate(app: &AppHandle, articles: &[Article]) {
     let Ok(items) = store.claim_alerts(settings.candidates(articles, now, hour), now) else { return };
     if items.len() > MAX_INDIVIDUAL {
         let headlines: Vec<&str> = items.iter().take(3).map(|i| i.article.title.as_str()).collect();
-        let _ = notify(app, &format!("{} știri noi pe subiectele tale", items.len()), &headlines.join("\n"), Target::View("latest"));
+        let _ = notify(app, &format!("{} pe subiectele tale", counted(items.len(), "știre nouă", "știri noi")), &headlines.join("\n"), Target::View("latest"));
         return;
     }
     for item in items {
@@ -49,19 +52,30 @@ pub fn evaluate(app: &AppHandle, articles: &[Article]) {
     }
 }
 
-/// Checks every 15–60 minutes while the user chose to; Battery Saver pauses it.
+/// Checks every 15–60 minutes while the user chose to; Battery Saver pauses it. With background
+/// alerts off nothing wakes: the task sleeps until the settings change.
 pub fn spawn_background_checks(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
+        let Some(changed) = app.try_state::<AppState>().map(|s| s.alerts_changed.clone()) else { return };
         loop {
-            tokio::time::sleep(Duration::from_secs(60)).await;
-            let Some(state) = app.try_state::<AppState>() else { continue };
+            let Some(state) = app.try_state::<AppState>() else { return };
             let settings = state.engine.store().alert_settings();
-            let due = state.last_alert_check.load(Ordering::SeqCst) + i64::from(settings.background_minutes) * 60_000;
-            if settings.keeps_running() && now_ms() >= due && power::status().allows_background() {
-                state.last_alert_check.store(now_ms(), Ordering::SeqCst);
-                let latest = state.engine.load_latest().await;
-                evaluate(&app, &latest.items);
+            if !settings.keeps_running() {
+                changed.notified().await;
+                continue;
             }
+            let due = state.last_alert_check.load(Ordering::SeqCst) + i64::from(settings.background_minutes) * 60_000;
+            let mut left = due - now_ms();
+            if left <= 0 {
+                if power::status().allows_background() {
+                    state.last_alert_check.store(now_ms(), Ordering::SeqCst);
+                    let latest = state.engine.load_latest().await;
+                    evaluate(&app, &latest.items);
+                    continue;
+                }
+                left = SAVER_RETRY_MS;
+            }
+            let _ = tokio::time::timeout(Duration::from_millis(left.clamp(1_000, 3_600_000) as u64), changed.notified()).await;
         }
     });
 }
@@ -85,6 +99,7 @@ pub fn update_tray(app: &AppHandle, settings: &AlertSettings) -> tauri::Result<(
         .on_menu_event(|app, event| match event.id().as_ref() {
             "open" => show_window(app),
             "quit" => {
+                crate::sync::flush_before_exit(app);
                 maintenance_before_exit(app);
                 app.exit(0);
             }

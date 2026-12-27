@@ -15,31 +15,37 @@ use futures::StreamExt;
 use serde::Serialize;
 use tokio::sync::Semaphore;
 
-use crate::archive::{self, ArchiveStatus, SitemapEntry};
-use crate::dates::{now_ms, parse_date_query, CalendarDay, DateQuery};
 use crate::custom::{self, CustomSource};
+use crate::dates::{now_ms, parse_date_query, DateQuery};
+use crate::day_archive::DayArchive;
 use crate::external;
 use crate::extract::{extract_article, extract_page_meta, PageMeta};
 use crate::feed::{feed_articles, parse_feed, Feed};
-use crate::gate::asks_for_crawl_delay;
+use crate::gate::{asks_for_crawl_delay, is_slow, COURTESY, PACED_BURST, VISIBLE_COURTESY};
 use crate::health::{Channel, Route, Tracker};
-use crate::hygiene::{self, Wanted};
 use crate::images::{self, DiskCache, MemoryCache};
 use crate::model::{Article, ExtractedArticle, ExtractionMethod, Precision, RankedStory, Source};
 use crate::net::{Http, NetError, MAX_TEXT};
 use crate::parse::{article_from_listing, article_spans, articles_from_items, edit_stamped, homepage_articles, homepage_images, ordered_slugs, wordpress_articles};
+use crate::online::{self, Direct, OnlineSearch};
 use crate::pictures::{is_refusal, Pictures};
 use crate::plan::{Cursor, Query};
-use crate::reader::{ArchiveReader, Fetch, Paced, State, Step};
+use crate::protv_archive::ProTvArchive;
+use crate::protv_recovery::{is_elsewhere, Recovery};
 use crate::quality::{self, Comparison, Density};
 use crate::ranking::{rank, RankingConfig};
+use crate::reader::{ArchiveReader, Fetch, Paced, State, Step};
 use crate::rss::parse_rss;
-use crate::search::{self, latest_endpoint, merge_results, merge_wire, Format, MatchMode};
+use crate::search::{self, latest_endpoint, merge_wire, Format, MatchMode};
+use crate::names::NameIndex;
+use crate::side_index::INDEX_FOLDER;
 use crate::store::{Shelf, Store};
 use crate::text::{canonical, slug, truncate};
+use crate::titles::TitleArchive;
 use crate::trends::{self, BreakingSpike, TrendingTopic};
 use crate::video::observator;
 use crate::wayback::{self, Snapshot};
+use crate::wayback_list::{ArchiveOrg, PATIENCE, YEAR_PATIENCE};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -64,15 +70,6 @@ pub struct LatestResult {
     pub items: Vec<Article>,
 }
 
-/// A hydrated article pushed live to the UI; `evicted` = the post-hydration relevance filter
-/// found it does not match the searched journalist / topic.
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HydrationUpdate {
-    pub article: Article,
-    pub evicted: bool,
-}
-
 /// Opened article: the readable content plus the archive row it updated (author + exact date).
 pub struct OpenedArticle {
     pub content: Arc<ExtractedArticle>,
@@ -81,32 +78,24 @@ pub struct OpenedArticle {
     pub offline: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DateArchiveResult {
-    pub day: String,
-    /// Same ranking + clustering pipeline as `Astăzi`, with the chosen day as the reference
-    /// timestamp (not `now`, so scores do not decay to zero for historical dates).
-    pub stories: Vec<RankedStory>,
-    pub reference_time: i64,
-    pub title: String,
-    pub query_text: String,
-    pub previous_query: String,
-    pub next_query: Option<String>,
-    pub keywords: String,
-    pub articles: Vec<Article>,
-    pub statuses: HashMap<Source, ArchiveStatus>,
+impl OpenedArticle {
+    /// A text from web.archive.org says so itself, whether or not the site answers.
+    fn kept(content: Arc<ExtractedArticle>) -> OpenedArticle {
+        OpenedArticle { offline: content.archived_copy_url.is_none(), content, updated: None }
+    }
 }
 
 pub struct EngineConfig {
     /// Per-request and per-source budget (5–8 s).
     pub source_budget: Duration,
     pub enrichment_concurrency: usize,
+    /// The version of the browser behind the window (see [`crate::net::user_agent`]).
+    pub browser_version: Option<String>,
 }
 
 impl Default for EngineConfig {
     fn default() -> Self {
-        EngineConfig { source_budget: Duration::from_secs(8), enrichment_concurrency: 4 }
+        EngineConfig { source_budget: Duration::from_secs(8), enrichment_concurrency: 4, browser_version: None }
     }
 }
 
@@ -114,15 +103,57 @@ impl Default for EngineConfig {
 pub const THUMBNAIL_FOLDER: &str = "thumbs";
 pub const SITEMAP_FOLDER: &str = "sitemaps";
 
-type SitemapCache = Vec<(String, Instant, Arc<Vec<SitemapEntry>>)>;
+/// Longest side of the pictures kept, in pixels. The largest fills the Reader on a screen scaled to
+/// 150% or more.
+const SMALLEST_PICTURE: u32 = 160;
+pub const LARGEST_PICTURE: u32 = 1440;
+
+/// Time a page read in the background may take, and the most of one processor core that reading may
+/// use on average.
+const QUIET_BUDGET: Duration = Duration::from_secs(30);
+const BACKGROUND_EFFORT: f64 = 0.1;
+
+/// The ways an engine reads what it does not get from the feeds (tests answer without a network).
+pub struct Fetchers {
+    /// The outlets' archives.
+    pub listings: Arc<dyn Fetch>,
+    /// Pages of single stories.
+    pub stories: Arc<dyn Fetch>,
+    /// web.archive.org, for stories an outlet lost.
+    pub copies: Arc<dyn Fetch>,
+    /// The outlets' lists and pages read in the background, by the headline archive and the name
+    /// index.
+    pub quiet: Arc<dyn Fetch>,
+    /// web.archive.org's lists of whole years.
+    pub years: Arc<dyn Fetch>,
+    /// Google News and GDELT, for "Căutare online".
+    pub news: Arc<dyn Fetch>,
+    pub texts: Arc<dyn Fetch>,
+}
+
+impl Fetchers {
+    /// One way for everything (tests).
+    pub fn only(fetch: Arc<dyn Fetch>) -> Fetchers {
+        Fetchers { listings: fetch.clone(), stories: fetch.clone(), copies: fetch.clone(), quiet: fetch.clone(), years: fetch.clone(), news: fetch.clone(), texts: fetch }
+    }
+}
 
 pub struct Engine {
     http: Http,
     /// The outlets' archives, listing by listing and sitemap by sitemap.
-    reader: ArchiveReader,
+    reader: Arc<ArchiveReader>,
+    /// Any single day, outlet by outlet.
+    pub(crate) days: DayArchive,
     /// Pages of single search results.
     stories: Arc<dyn Fetch>,
-    store: Arc<Store>,
+    /// Saved copies of pages an outlet lost.
+    copies: Arc<dyn Fetch>,
+    /// The headlines of all years and the names in Știrile ProTV's stories, None without a folder to
+    /// keep them in.
+    titles: Option<Arc<TitleArchive>>,
+    names: Option<Arc<NameIndex>>,
+    online: OnlineSearch,
+    pub(crate) store: Arc<Store>,
     budget: Duration,
     /// At most 4 concurrent page / feed / sitemap fetches (battery- and socket-friendly).
     net: Arc<Semaphore>,
@@ -139,12 +170,11 @@ pub struct Engine {
     hydration_epoch: AtomicU64,
     /// Names are being read from the archive.
     indexing: AtomicBool,
+    /// The [`Engine::generation`] whose background sweep is running: one at a time is enough.
+    sweeping: Mutex<Option<u64>>,
     /// Number of priority-1 hydrations running (the background sweep yields to them).
     priority_active: AtomicUsize,
     paused: AtomicBool,
-    sitemaps: tokio::sync::Mutex<SitemapCache>,
-    observator_files: tokio::sync::Mutex<Vec<(u32, String)>>,
-    observator_starts: Mutex<HashMap<String, i64>>,
     /// The last opened articles, the current one last.
     articles: Mutex<Vec<(String, Instant, Arc<ExtractedArticle>)>>,
     /// When each page was last read, for [`Engine::check_edits`].
@@ -152,11 +182,44 @@ pub struct Engine {
     /// The PC's address on the network it is on, to notice when it joins another one.
     network: Mutex<Option<IpAddr>>,
     /// The ranked stories of the last feed load (the briefing for today is built from them).
-    last_stories: Mutex<Vec<RankedStory>>,
+    pub(crate) last_stories: Mutex<Vec<RankedStory>>,
     /// How each outlet answered last, for Settings.
     health: Tracker,
     memory: MemoryCache,
     disk: Option<DiskCache>,
+}
+
+/// Counts one piece of work for as long as it lives.
+struct Busy<'a>(&'a AtomicUsize);
+
+impl<'a> Busy<'a> {
+    fn new(counter: &'a AtomicUsize) -> Busy<'a> {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Busy(counter)
+    }
+}
+
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// One pass over the pages of a view, or one background sweep: it ends when the view changes or the
+/// app is hidden.
+#[derive(Clone, Copy)]
+struct Round {
+    epoch: u64,
+    generation: u64,
+}
+
+/// Frees the place of the background sweep, unless a newer one has it.
+struct Sweeping<'a>(&'a Mutex<Option<u64>>, u64);
+
+impl Drop for Sweeping<'_> {
+    fn drop(&mut self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).take_if(|generation| *generation == self.1);
+    }
 }
 
 async fn within<T>(budget: Duration, work: impl Future<Output = T>) -> Option<T> {
@@ -179,19 +242,38 @@ const EDIT_CHECK_AGE_MS: i64 = 24 * 3_600_000;
 
 impl Engine {
     /// `cache_dir`: the app's cache folder. Pictures go to its `thumbs`, the outlets' sitemaps to
-    /// its `sitemaps`; without one nothing is kept on disk.
+    /// its `sitemaps`, the headline archive and the name index to its `index`; without one nothing
+    /// is kept on disk.
     pub fn new(store: Arc<Store>, cache_dir: Option<&Path>, config: EngineConfig) -> Engine {
-        let http = Http::new(config.source_budget);
-        let paced = Arc::new(Paced { http: http.clone(), budget: config.source_budget });
-        Engine::with_fetch(store, cache_dir, config, http, paced.clone(), paced)
+        let http = Http::as_browser(config.source_budget, config.browser_version.as_deref());
+        let paced = |budget, spare, burst| Arc::new(Paced { http: http.clone(), budget, spare, burst });
+        let fetch = Fetchers {
+            listings: paced(config.source_budget, 0, PACED_BURST),
+            stories: paced(config.source_budget, COURTESY, PACED_BURST),
+            copies: Arc::new(ArchiveOrg { http: http.clone(), patience: PATIENCE }),
+            quiet: paced(QUIET_BUDGET, COURTESY, 1),
+            years: Arc::new(ArchiveOrg { http: http.clone(), patience: YEAR_PATIENCE }),
+            news: Arc::new(Direct { http: http.clone(), patience: online::PATIENCE }),
+            texts: Arc::new(Direct { http: http.clone(), patience: online::TEXTS_PATIENCE }),
+        };
+        Engine::with_fetch(store, cache_dir, config, http.clone(), fetch)
     }
 
     /// With other ways to read archives and results (tests answer them without a network).
-    pub fn with_fetch(store: Arc<Store>, cache_dir: Option<&Path>, config: EngineConfig, http: Http, listings: Arc<dyn Fetch>, stories: Arc<dyn Fetch>) -> Engine {
+    pub fn with_fetch(store: Arc<Store>, cache_dir: Option<&Path>, config: EngineConfig, http: Http, fetch: Fetchers) -> Engine {
+        let Fetchers { listings, stories, copies, quiet, years, news, texts } = fetch;
+        let index = cache_dir.map(|d| d.join(INDEX_FOLDER));
+        let reader = Arc::new(ArchiveReader::new(listings.clone(), cache_dir.map(|d| d.join(SITEMAP_FOLDER))));
+        let protv = ProTvArchive::new(listings.clone(), reader.clone(), Some(store.clone()), Some(Recovery::new(listings.clone(), copies.clone())));
         Engine {
             http,
-            reader: ArchiveReader::new(listings, cache_dir.map(|d| d.join(SITEMAP_FOLDER))),
+            days: DayArchive::new(listings, store.clone(), protv, config.source_budget * 3),
+            reader,
             stories,
+            copies,
+            titles: index.as_ref().map(|d| Arc::new(TitleArchive::new(&d.join("titles.sqlite"), quiet.clone(), years, BACKGROUND_EFFORT))),
+            names: index.map(|d| Arc::new(NameIndex::new(&d.join("names.sqlite"), quiet))),
+            online: OnlineSearch::new(news, texts),
             store,
             budget: config.source_budget,
             net: Arc::new(Semaphore::new(config.enrichment_concurrency.max(1))),
@@ -203,11 +285,9 @@ impl Engine {
             generation: AtomicU64::new(0),
             hydration_epoch: AtomicU64::new(0),
             indexing: AtomicBool::new(false),
+            sweeping: Mutex::default(),
             priority_active: AtomicUsize::new(0),
             paused: AtomicBool::new(false),
-            sitemaps: tokio::sync::Mutex::new(Vec::new()),
-            observator_files: tokio::sync::Mutex::new(Vec::new()),
-            observator_starts: Mutex::new(HashMap::new()),
             articles: Mutex::new(Vec::new()),
             last_read: Mutex::new(HashMap::new()),
             network: Mutex::new(local_address()),
@@ -218,29 +298,82 @@ impl Engine {
         }
     }
 
+    /// The headlines of all years.
+    pub fn titles(&self) -> Option<&Arc<TitleArchive>> {
+        self.titles.as_ref()
+    }
+
+    /// "Căutare online".
+    pub fn online(&self) -> &OnlineSearch {
+        &self.online
+    }
+
+    /// What this computer has about a subject, for the page of the online search: stories it knows,
+    /// then headlines gathered from the outlets' lists.
+    pub fn online_local(&self, text: &str, source: Option<Source>) -> Vec<Article> {
+        let sources: Vec<Source> = source.into_iter().collect();
+        let mut found = self.store.search(text, MatchMode::All, &sources, online::LOCAL_LIMIT, 0).unwrap_or_default();
+        if let Some(titles) = &self.titles {
+            let known: HashSet<String> = found.iter().map(|a| a.id.clone()).collect();
+            let query = Query { text: text.to_string(), sources, ..Default::default() };
+            found.extend(titles.search(&query, online::LOCAL_LIMIT).into_iter().filter(|a| !known.contains(&a.id)));
+        }
+        found
+    }
+
+    /// The names in Știrile ProTV's stories.
+    pub fn names(&self) -> Option<&Arc<NameIndex>> {
+        self.names.as_ref()
+    }
+
     /// One bounded fetch: waits for its turn on polite sites and for one of the 4 permits, then
-    /// applies the per-request timeout.
+    /// applies the per-request timeout. A dropped connection or a server briefly out of breath is
+    /// asked once more within that time; an address that keeps failing is left alone for a while
+    /// (see [`crate::breaker`]), unless the person asks for a refresh.
     async fn net_text(&self, url: &str, force: bool) -> Option<String> {
+        const SECOND_TRY: Duration = Duration::from_millis(700);
+        if !self.http.breaker().admits(url, force, now_ms()) {
+            let minutes = self.http.breaker().remaining(url, now_ms()).map_or(1, |p| p.as_secs().div_ceil(60).max(1));
+            self.health.note_answer(url, Some(format!("nu a răspuns de mai multe ori, se reîncearcă peste {minutes} min")));
+            return None;
+        }
         self.http.wait_turn(url).await;
         let _permit = self.net.acquire().await.ok()?;
-        let answer = within(self.budget, self.http.get_text(url, force)).await;
+        let answer = within(self.budget, async {
+            match self.http.get_current(url, force).await {
+                Err(e) if e.is_passing() => {
+                    tokio::time::sleep(SECOND_TRY).await;
+                    self.http.get_current(url, force).await
+                }
+                answer => answer,
+            }
+        })
+        .await;
         let error = match &answer {
             Some(Ok(_)) => None,
-            Some(Err(e @ (NetError::Status(_) | NetError::BrowserCheck | NetError::TooLarge))) => Some(e.to_string()),
-            Some(Err(_)) => Some("fără răspuns".into()),
+            Some(Err(NetError::Request(_))) => Some("fără răspuns".into()),
+            Some(Err(e)) => Some(e.to_string()),
             None => Some("timp de așteptare depășit".into()),
         };
+        // A check or a named pause has its own rule, and "no such page" is an answer.
+        let is_failure = match &answer {
+            Some(Ok(_)) => false,
+            Some(Err(NetError::BrowserCheck | NetError::Paused)) => false,
+            Some(Err(e)) => is_refusal(e),
+            None => true,
+        };
+        if !is_failure {
+            self.http.breaker().answered(url);
+        } else if local_address().is_some() {
+            // Without a network nobody failed.
+            self.http.breaker().failed(url, now_ms());
+        }
         self.health.note_answer(url, error);
         answer.and_then(Result::ok)
     }
 
     pub fn health(&self) -> &Tracker {
         &self.health
-    }
-
-    async fn net_bytes(&self, url: &str, force: bool, headers: &[(&str, &str)], max: usize) -> Option<Vec<u8>> {
-        let _permit = self.net.acquire().await.ok()?;
-        within(self.budget * 2, self.http.get_bytes(url, force, headers, max)).await?.ok()
     }
 
     /// Outlets of `failed` that wait for the person to pass a check in a browser.
@@ -257,8 +390,18 @@ impl Engine {
         *known = Some(current);
         if moved {
             self.pictures.forget_refusals();
+            self.http.breaker().forget();
         }
         moved && self.http.gate().network_changed()
+    }
+
+    /// Online again after a break, or awake again: what failed meanwhile says nothing about the
+    /// outlets, so they and their pictures may be asked at once.
+    pub fn network_returned(&self) {
+        self.notice_network();
+        self.pictures.forget_refusals();
+        self.http.breaker().forget();
+        self.days.forget_failures();
     }
 
     /// What the archive holds from outlets that did not answer, so their stories stay on screen.
@@ -290,6 +433,7 @@ impl Engine {
         self.paused.store(true, Ordering::SeqCst);
         self.generation.fetch_add(1, Ordering::SeqCst);
         self.memory.clear();
+        self.days.release_memory();
         // The article open in the Reader stays, so Ctrl+F still works in it afterwards.
         let mut articles = self.articles.lock().unwrap_or_else(|e| e.into_inner());
         let old = articles.len().saturating_sub(1);
@@ -418,54 +562,6 @@ impl Engine {
         FeedResult { generated_at: now, failed, needs_check, stories, spikes, topics }
     }
 
-    // ---------- Briefing ----------
-
-    /// The local daily digest for `day` (today: the last feed; any other day: that day's archive
-    /// through the same ranking pipeline). No network beyond the feed / archive itself, no API.
-    pub async fn briefing(&self, day: CalendarDay, period: crate::briefing::BriefingPeriod, sources: &[Source]) -> crate::briefing::DailyBriefing {
-        let now = now_ms();
-        let stories = if day == CalendarDay::containing(now) {
-            let have = self.last_stories.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            if have.is_empty() {
-                self.load_feed(false).await.stories
-            } else {
-                have
-            }
-        } else {
-            self.date_archive(&DateQuery { day, keywords: String::new() }, &[]).await.stories
-        };
-        crate::briefing::DailyBriefingBuilder::default().build(&stories, day, period, sources, now)
-    }
-
-    // ---------- Local index extension ----------
-
-    /// "Extinde indexul local (ultimele pagini)": walks the last `days` days of every outlet's
-    /// archive (sitemaps / REST, cached per month) and stores the headlines as lightweight
-    /// metadata rows, so offline search reaches further back. Cancellable, with a progress callback
-    /// `(day_index, days, rows_added)`.
-    pub async fn extend_index<P>(&self, days: u32, cancel: &AtomicBool, mut on_progress: P) -> usize
-    where
-        P: FnMut(u32, u32, usize),
-    {
-        let now = now_ms();
-        let today = CalendarDay::containing(now);
-        let mut added = 0;
-        for i in 0..days {
-            if cancel.load(Ordering::SeqCst) || self.is_paused() {
-                break;
-            }
-            let day = today.adding(-(i as i64));
-            let budget = self.budget * 3;
-            let outcomes = join_all(Source::active().into_iter().map(|source| async move { within(budget, self.fetch_day(source, day, now)).await })).await;
-            let mut rows: Vec<Article> = outcomes.into_iter().flatten().filter_map(|o| o.0).flat_map(|l| archive::filter_to_day(l, day)).filter(|a| !a.is_noise).collect();
-            let known = self.store.article_count().unwrap_or(0);
-            let _ = self.store.upsert_articles_at(&mut rows, now);
-            added += (self.store.article_count().unwrap_or(known) - known).max(0) as usize;
-            on_progress(i + 1, days, added);
-        }
-        added
-    }
-
     // ---------- Latest ----------
 
     pub fn latest_from_rss(source: Source, xml: &str, now: i64) -> Vec<Article> {
@@ -581,242 +677,13 @@ impl Engine {
         Some((stored.unwrap_or(row), true))
     }
 
+    /// How many pages of search results the site of this one allows now.
+    pub fn room_for_results(&self, a: &Article) -> usize {
+        self.stories.room(&a.url)
+    }
+
     pub fn detect_date(query: &str) -> Option<DateQuery> {
         parse_date_query(query, now_ms())
-    }
-
-    // ---------- Exact-day archives ----------
-
-    pub async fn date_archive(&self, query: &DateQuery, sources: &[Source]) -> DateArchiveResult {
-        let now = now_ms();
-        let day = query.day;
-        let today = CalendarDay::containing(now);
-        let sources: Vec<Source> = if sources.is_empty() { Source::active() } else { sources.to_vec() };
-        let mut statuses = HashMap::new();
-        let mut articles = Vec::new();
-        if day > today {
-            for s in &sources {
-                statuses.insert(*s, ArchiveStatus::Unavailable { reason: "data este în viitor".into() });
-            }
-        } else {
-            let budget = self.budget * 3;
-            let outcomes = join_all(sources.iter().map(|&source| async move {
-                match within(budget, self.fetch_day(source, day, now)).await {
-                    Some(o) => (source, o),
-                    None => (source, (None, Some(ArchiveStatus::Failed))),
-                }
-            }))
-            .await;
-            for (source, (list, note)) in outcomes {
-                let Some(list) = list else {
-                    statuses.insert(source, note.unwrap_or(ArchiveStatus::Failed));
-                    continue;
-                };
-                let strict = archive::filter_to_day(list, day);
-                statuses.insert(source, if strict.is_empty() { note.unwrap_or(ArchiveStatus::Empty) } else { ArchiveStatus::Found { count: strict.len() } });
-                articles.extend(strict);
-            }
-        }
-        // Articles already cached locally for that day fill in titles, images and authors.
-        let local = archive::filter_to_day(self.store.between(day.start(), day.next_start(), &sources).unwrap_or_default(), day);
-        let mut merged = merge_results(local, articles);
-        if !query.keywords.is_empty() {
-            // Sitemap items carry only slug titles: keep candidates that match now or still await
-            // hydration (the post-hydration relevance filter evicts false positives later).
-            merged.retain(|a| search::matches(a, &query.keywords, MatchMode::All) || !self.store.needs_hydration(std::slice::from_ref(a)).is_empty());
-        }
-        merged.retain(|a| !a.is_noise);
-        merged.sort_by(|a, b| b.published_at.cmp(&a.published_at).then_with(|| b.id.cmp(&a.id)));
-        let _ = self.store.apply_authors(&mut merged);
-        let _ = self.store.upsert_articles_at(&mut merged, now);
-        // The same RankingEngine + clustering as `Astăzi`, ranked against the end of the chosen
-        // day (not `now`), so historical scores do not decay to zero.
-        let reference_time = if day == today { now } else { day.end() };
-        let mut stories = rank(&merged, &HashMap::new(), reference_time, &RankingConfig::default());
-        for st in &mut stories {
-            st.lead.summary = truncate(&st.lead.summary, 320);
-        }
-        let next = day.adding(1);
-        DateArchiveResult {
-            day: day.iso(),
-            stories,
-            reference_time,
-            title: day.title(),
-            query_text: query.text_for(day),
-            previous_query: query.text_for(day.adding(-1)),
-            next_query: (next <= today).then(|| query.text_for(next)),
-            keywords: query.keywords.clone(),
-            articles: merged,
-            statuses,
-        }
-    }
-
-    async fn fetch_day(&self, source: Source, day: CalendarDay, now: i64) -> (Option<Vec<Article>>, Option<ArchiveStatus>) {
-        match source {
-            Source::Hotnews => self.wordpress_day(source, day, now).await,
-            Source::Custom(_) if source.is_wordpress() => self.wordpress_day(source, day, now).await,
-            // No public archive: the caller adds what the local index holds for that day.
-            Source::Custom(_) | Source::Web(_) => (Some(Vec::new()), Some(ArchiveStatus::Unavailable { reason: "doar știrile deja adunate".into() })),
-            Source::Digi24 => self.sitemap_day(&[archive::digi24_sitemap_url(day)], day, source, CalendarDay::new(2012, 6, 1).unwrap()).await,
-            Source::Protv => self.sitemap_day(&[archive::protv_sitemap_url(day)], day, source, CalendarDay::new(2017, 1, 1).unwrap()).await,
-            Source::Kanald => self.sitemap_day(&archive::kanald_sitemap_urls(day, now), day, source, CalendarDay::new(2017, 1, 1).unwrap()).await,
-            Source::Observator => self.observator_day(day).await,
-            Source::Agerpres => self.agerpres_day(day).await,
-        }
-    }
-
-    async fn wordpress_day(&self, source: Source, day: CalendarDay, now: i64) -> (Option<Vec<Article>>, Option<ArchiveStatus>) {
-        let mut out = Vec::new();
-        for page in 1..=4 {
-            let Some(text) = self.net_text(&archive::wordpress_day_url(source.home(), day, page, 50), false).await else {
-                // WordPress answers 400 past the last page; earlier pages already count.
-                return if page == 1 { (None, Some(ArchiveStatus::Failed)) } else { (Some(out), None) };
-            };
-            let batch = wordpress_articles(&text, source, now);
-            let n = batch.len();
-            out.extend(batch);
-            if n < 50 {
-                break;
-            }
-        }
-        (Some(out), None)
-    }
-
-    async fn sitemap(&self, url: &str) -> Option<Arc<Vec<SitemapEntry>>> {
-        {
-            let mut cache = self.sitemaps.lock().await;
-            cache.retain(|c| c.1.elapsed() < Duration::from_secs(600));
-            if let Some(c) = cache.iter().find(|c| c.0 == url) {
-                return Some(c.2.clone());
-            }
-        }
-        // Days open much faster from a copy on disk; Știrile ProTV's months carry nothing it loses.
-        let entries = if let Some(closed_since) = archive::closed_protv_month(url, now_ms()) {
-            self.reader.sitemap(url, Some(closed_since), now_ms()).await.ok()?
-        } else {
-            let mut data = self.net_bytes(url, false, &[], 40 << 20).await?;
-            if archive::is_gzip(&data) {
-                data = archive::gunzip(&data, 80 << 20)?;
-            }
-            tokio::task::spawn_blocking(move || archive::sitemap_entries(&data)).await.ok()?
-        };
-        if entries.is_empty() {
-            return None;
-        }
-        let entries = Arc::new(entries);
-        let mut cache = self.sitemaps.lock().await;
-        cache.retain(|c| c.0 != url);
-        cache.push((url.to_string(), Instant::now(), entries.clone()));
-        // At most three parsed sitemaps in memory (day-by-day stepping reuses the month).
-        while cache.len() > 3 {
-            cache.remove(0);
-        }
-        Some(entries)
-    }
-
-    async fn sitemap_day(&self, urls: &[String], day: CalendarDay, source: Source, earliest: CalendarDay) -> (Option<Vec<Article>>, Option<ArchiveStatus>) {
-        if day < earliest {
-            return (Some(Vec::new()), Some(ArchiveStatus::Unavailable { reason: format!("arhiva publică începe în {}", earliest.year) }));
-        }
-        let mut out = Vec::new();
-        let mut loaded = false;
-        for url in urls {
-            if let Some(entries) = self.sitemap(url).await {
-                loaded = true;
-                out.extend(archive::articles_from_entries(&entries, day, source));
-            }
-        }
-        if loaded {
-            (Some(out), None)
-        } else {
-            (None, Some(ArchiveStatus::Failed))
-        }
-    }
-
-    async fn observator_start(&self, url: &str) -> Option<i64> {
-        if let Some(s) = self.observator_starts.lock().unwrap_or_else(|e| e.into_inner()).get(url) {
-            return Some(*s);
-        }
-        let data = self.net_bytes(url, false, &[("Range", "bytes=0-8191")], 1 << 20).await?;
-        let head = &data[..data.len().min(8192)];
-        let start = archive::representative_start(&archive::sitemap_entries(head))?;
-        self.observator_starts.lock().unwrap_or_else(|e| e.into_inner()).insert(url.to_string(), start);
-        Some(start)
-    }
-
-    async fn observator_day(&self, day: CalendarDay) -> (Option<Vec<Article>>, Option<ArchiveStatus>) {
-        if day < archive::observator_first_day() {
-            return (Some(Vec::new()), Some(ArchiveStatus::Unavailable { reason: "arhiva publică începe în 2020".into() }));
-        }
-        let files = {
-            let mut files = self.observator_files.lock().await;
-            if files.is_empty() {
-                let Some(index) = self.net_bytes(archive::OBSERVATOR_INDEX, false, &[], 4 << 20).await else {
-                    return (None, Some(ArchiveStatus::Failed));
-                };
-                *files = archive::observator_article_sitemaps(&index);
-            }
-            files.clone()
-        };
-        if files.is_empty() {
-            return (None, Some(ArchiveStatus::Failed));
-        }
-        // Binary search with cheap Range probes of each file's first entries.
-        let (mut low, mut high, mut chosen) = (0i64, files.len() as i64 - 1, 0usize);
-        while low <= high {
-            let mid = ((low + high) / 2) as usize;
-            let Some(start) = self.observator_start(&files[mid].1).await else { return (None, Some(ArchiveStatus::Failed)) };
-            if start < day.next_start() {
-                chosen = mid;
-                low = mid as i64 + 1;
-            } else {
-                high = mid as i64 - 1;
-            }
-        }
-        let mut candidates = vec![chosen];
-        let chosen_start = self.observator_starts.lock().unwrap_or_else(|e| e.into_inner()).get(&files[chosen].1).copied();
-        if chosen_start.is_some_and(|s| s > day.start()) && chosen > 0 {
-            candidates.insert(0, chosen - 1);
-        }
-        let mut out = Vec::new();
-        let mut loaded = false;
-        for i in candidates {
-            if let Some(entries) = self.sitemap(&files[i].1).await {
-                loaded = true;
-                out.extend(archive::articles_from_entries(&entries, day, Source::Observator));
-            }
-        }
-        if loaded {
-            (Some(out), None)
-        } else {
-            (None, Some(ArchiveStatus::Failed))
-        }
-    }
-
-    async fn agerpres_day(&self, day: CalendarDay) -> (Option<Vec<Article>>, Option<ArchiveStatus>) {
-        let none = || (Some(Vec::new()), Some(ArchiveStatus::Unavailable { reason: "nu a publicat rezumatul acestei zile".into() }));
-        if day.is_weekend() {
-            return (Some(Vec::new()), Some(ArchiveStatus::Unavailable { reason: "rezumatul zilei apare doar în zilele lucrătoare".into() }));
-        }
-        let mut number = archive::agerpres_estimate(day);
-        let mut tried = HashSet::new();
-        for _ in 0..5 {
-            if !tried.insert(number) {
-                break;
-            }
-            let Some(html) = self.net_text(&archive::agerpres_digest_url(number), false).await else { return (None, Some(ArchiveStatus::Failed)) };
-            let Some(covered) = archive::agerpres_digest_day(&html) else { return (None, Some(ArchiveStatus::Failed)) };
-            if covered == day {
-                return (Some(archive::agerpres_articles(&html, day)), None);
-            }
-            let correction = archive::weekdays_between(covered, day);
-            // Holidays have no digest: neighbours on both sides mean there is none for this day.
-            if correction == 0 || tried.contains(&(number + correction)) {
-                return none();
-            }
-            number = (number + correction).max(1);
-        }
-        none()
     }
 
     // ---------- Reader View ----------
@@ -845,23 +712,30 @@ impl Engine {
             return Ok(OpenedArticle { content: content.clone(), updated: None, offline: false });
         }
         self.http.wait_turn(url).await;
-        let answer = within(self.budget + Duration::from_secs(1), self.http.get_text(url, false))
-            .await
-            .ok_or_else(|| "Articolul nu a putut fi încărcat (timp depășit).".to_string())
-            .and_then(|r| r.map_err(|e| format!("Articolul nu a putut fi încărcat: {e}")));
+        let answer = match within(self.budget + Duration::from_secs(1), self.http.hurried().get_text(url, false)).await {
+            // A story the site dropped is answered with its homepage or a section.
+            Some(Ok(html)) if Source::of_url(url) == Some(Source::Protv) && is_elsewhere(&html) => Err((true, "pagina nu mai există pe site".to_string())),
+            Some(Ok(html)) => Ok(html),
+            Some(Err(e)) => Err((matches!(e, NetError::Status(404 | 410)), e.to_string())),
+            None => Err((false, "timp depășit".to_string())),
+        };
         let html = match (answer, hit) {
             (Ok(html), _) => html,
             // The outlet does not answer now: the copy read earlier is still good.
-            (Err(_), Some((_, content))) => return Ok(OpenedArticle { content, updated: None, offline: true }),
-            // Neither now nor in this session: the copy kept on this computer, if there is one.
-            (Err(e), None) => match copy() {
-                Some(content) => {
+            (Err(_), Some((_, content))) => return Ok(OpenedArticle::kept(content)),
+            // Neither now nor in this session: the copy kept on this computer, else the one the
+            // story was found by.
+            (Err((is_gone, reason)), None) => {
+                if let Some(content) = copy() {
                     let content = Arc::new(content);
                     self.keep_open(url, content.clone(), true);
-                    return Ok(OpenedArticle { content, updated: None, offline: true });
+                    return Ok(OpenedArticle::kept(content));
                 }
-                None => return Err(e),
-            },
+                return match if is_gone { self.saved_copy(&id).await } else { None } {
+                    Some(content) => Ok(OpenedArticle::kept(content)),
+                    None => Err(format!("Articolul nu a putut fi încărcat: {reason}")),
+                };
+            }
         };
         let (content, meta) = Self::extract(html, url, fallback_title, fallback_summary).await?;
         let page = Self::page_facts(&content, &meta);
@@ -879,6 +753,23 @@ impl Engine {
         if full != id && self.store.get(&full).ok().flatten().is_some() { full } else { id }
     }
 
+    /// The text of a story its site lost, from the copy on web.archive.org it was found by. The
+    /// facts of the story are known since then.
+    pub async fn saved_copy(&self, id: &str) -> Option<Arc<ExtractedArticle>> {
+        let story = self.store.get(id).ok().flatten()?;
+        let copy = story.archived_copy_url.as_deref().filter(|copy| wayback::from_copy_url(copy).is_some())?;
+        let page = self.copies.page(copy).await.ok()?;
+        let (mut content, _) = Self::extract(String::from_utf8_lossy(&page).into_owned(), &story.url, &story.title, &story.summary).await.ok()?;
+        if content.method == ExtractionMethod::FeedSummary {
+            return None;
+        }
+        content.archived_copy_url = Some(copy.to_string());
+        self.keep_text(id, &content);
+        let content = Arc::new(content);
+        self.keep_open(&story.url, content.clone(), false);
+        Some(content)
+    }
+
     async fn extract(html: String, url: &str, title: &str, summary: &str) -> Result<(ExtractedArticle, PageMeta), String> {
         let (u, t, s) = (url.to_string(), title.to_string(), summary.to_string());
         tokio::task::spawn_blocking(move || (extract_article(&html, &u, &t, &s), extract_page_meta(&html, &u))).await.map_err(|e| e.to_string())
@@ -887,7 +778,7 @@ impl Engine {
     fn page_facts(content: &ExtractedArticle, meta: &PageMeta) -> crate::store::Hydrated {
         crate::store::Hydrated {
             author: content.author.clone().or(meta.author.clone()),
-            published: meta.published.or_else(|| content.published_at.map(|p| (p, Precision::Minute))),
+            published: meta.published.or_else(|| content.published_at.map(|p| (p, content.published_precision.unwrap_or(Precision::Minute)))),
             modified: meta.modified,
             title: meta.title.clone(),
             summary: meta.summary.clone(),
@@ -1058,7 +949,7 @@ impl Engine {
 
     /// Downsampled JPEG thumbnail (memory LRU → disk LRU → network + decode).
     pub async fn thumbnail(&self, url: &str, max_edge: u32) -> Option<Arc<Vec<u8>>> {
-        let max_edge = max_edge.clamp(160, 960);
+        let max_edge = max_edge.clamp(SMALLEST_PICTURE, LARGEST_PICTURE);
         let key = Self::thumbnail_key(url, max_edge)?;
         if let Some(hit) = self.cached_thumbnail(&key) {
             return Some(hit);
@@ -1125,7 +1016,7 @@ impl Engine {
         let Some(disk) = &self.disk else { return };
         let round = self.prefetch_round.fetch_add(1, Ordering::SeqCst) + 1;
         join_all(pictures.iter().map(|(url, edge)| async move {
-            let edge = (*edge).clamp(160, 960);
+            let edge = (*edge).clamp(SMALLEST_PICTURE, LARGEST_PICTURE);
             let Some(key) = Self::thumbnail_key(url, edge) else { return };
             let _wait = self.prefetch_wait.acquire().await;
             if self.is_paused() || self.prefetch_round.load(Ordering::SeqCst) != round || disk.contains(&key) {
@@ -1141,122 +1032,149 @@ impl Engine {
 
     // ---------- Hydration (authors + exact dates) ----------
 
-    /// Starts a new priority-1 hydration generation: a query / view change cancels the previous one.
+    /// Starts a new priority-1 hydration round: a query / view change cancels the previous one.
     pub fn begin_hydration(&self) -> u64 {
         self.hydration_epoch.fetch_add(1, Ordering::SeqCst) + 1
     }
 
-    fn hydration_cancelled(&self, epoch: u64, generation: u64) -> bool {
-        self.is_paused() || self.generation() != generation || (epoch != 0 && self.hydration_epoch.load(Ordering::SeqCst) != epoch)
+    fn round(&self, epoch: u64) -> Round {
+        Round { epoch, generation: self.generation() }
+    }
+
+    fn is_over(&self, round: Round) -> bool {
+        self.is_paused() || self.generation() != round.generation || (round.epoch != 0 && self.hydration_epoch.load(Ordering::SeqCst) != round.epoch)
     }
 
     /// Reads one article page (6 s timeout): byline + exact publish time are written back to
     /// SQLite immediately. A failed / timed-out fetch records nothing, so it is retried later; a
     /// successful fetch with no byline is a negative cache entry (each URL fetched at most once).
-    async fn hydrate_one(&self, a: &Article, with_text: bool) -> Option<(Article, Option<String>)> {
+    async fn hydrate_one(&self, a: &Article) -> Option<Article> {
         let html = within(Duration::from_secs(6), self.http.get_text(&a.url, false)).await.and_then(Result::ok)?;
         self.last_read.lock().unwrap_or_else(|e| e.into_inner()).insert(a.id.clone(), now_ms());
         let url = a.url.clone();
-        let (meta, text) = tokio::task::spawn_blocking(move || {
-            let meta = extract_page_meta(&html, &url);
-            let text = with_text.then(|| {
-                let article = extract_article(&html, &url, "", "");
-                if article.method == ExtractionMethod::FeedSummary {
-                    return String::new();
-                }
-                article.blocks.iter().filter_map(|b| b.text()).collect::<Vec<_>>().join("\n")
-            });
-            (meta, text)
-        })
-        .await
-        .ok()?;
-        let author = meta.author.as_deref().and_then(crate::author::normalize_author);
-        let page = crate::store::Hydrated { author, published: meta.published, modified: meta.modified, title: meta.title.clone(), summary: meta.summary.clone(), image: meta.image.clone(), has_video: Some(meta.has_video), video_duration: meta.video_duration };
-        let updated = self.store.record_page(&a.id, &page, now_ms()).ok().flatten();
-        if let Some(t) = text.as_deref().filter(|t| t.split_whitespace().count() > 30) {
-            let _ = self.store.store_body(&a.id, t, now_ms());
-        }
-        Some((updated.unwrap_or_else(|| a.clone()), text))
+        let meta = tokio::task::spawn_blocking(move || extract_page_meta(&html, &url)).await.ok()?;
+        let updated = self.store.record_page(&a.id, &meta.into(), now_ms()).ok().flatten();
+        Some(updated.unwrap_or_else(|| a.clone()))
     }
 
-    /// PRIORITY 1: on-demand hydration of the visible cards and ALL loaded search / date-edition
-    /// results missing an author or a verified date. Batches of 4 concurrent fetches, 6 s each,
-    /// cancellable (`begin_hydration` on query change; pause on hide / minimize / Battery Saver).
-    /// With `wanted`, hydrated candidates that do not match the searched journalist / topic are
-    /// reported as `evicted`. `on_update` runs for every article that gained information.
-    pub async fn hydrate<F>(self: Arc<Self>, articles: Vec<Article>, wanted: Option<Wanted>, epoch: u64, on_update: F)
+    /// Reads a page for the window; false when nobody waits for it any more.
+    async fn hydrate_and_tell(&self, a: &Article, round: Round, on_update: &(impl Fn(Article) + Sync)) -> bool {
+        let read = self.hydrate_one(a).await;
+        if self.is_over(round) {
+            return false;
+        }
+        if let Some(article) = read {
+            on_update(article);
+        }
+        true
+    }
+
+    /// Waits until the site has room for one more page, `spare` pages left to others; false when
+    /// the page is not wanted any more or the site refuses.
+    async fn waits_for_room(&self, url: &str, spare: usize, round: Round) -> bool {
+        const LOOK: Duration = Duration::from_secs(5);
+        let is_wanted = || !self.is_over(round) && !self.http.gate().is_blocked(url);
+        while is_wanted() {
+            if self.http.wait_paced_briefly(url, spare, LOOK).await {
+                return is_wanted();
+            }
+            // A page nobody waits for any more is given up within seconds.
+            tokio::time::sleep(self.http.gate().pause(url, spare, now_ms()).clamp(Duration::from_secs(1), LOOK * 3)).await;
+        }
+        false
+    }
+
+    /// PRIORITY 1: on-demand hydration of the visible cards and of the loaded results of a day
+    /// missing an author, a verified date or a picture. At most 4 pages at once, 6 s each,
+    /// cancellable (`begin_hydration` on a view change; pause on hide / minimize). `on_update` runs
+    /// for every page read.
+    ///
+    /// Sites that ask for a pause between pages, or allow only so many in a few minutes, hold
+    /// nobody up: their pages are read on their own, one by one.
+    pub async fn hydrate<F>(self: Arc<Self>, articles: Vec<Article>, epoch: u64, on_update: F)
     where
-        F: Fn(HydrationUpdate) + Send + Sync + 'static,
+        F: Fn(Article) + Send + Sync + 'static,
     {
-        let generation = self.generation();
+        /// Pages of a slow site read for one view (about what fits on two screens), and how many
+        /// of them may use a larger part of its allowance.
+        const SLOW_DEPTH: usize = 40;
+        const SLOW_FIRST: usize = 8;
+        let round = self.round(epoch);
         let on_update = Arc::new(on_update);
         let pending: HashSet<String> = self.store.needs_hydration(&articles).into_iter().collect();
         let todo: Vec<Article> = articles.into_iter().filter(|a| pending.contains(&a.id)).collect();
         if todo.is_empty() {
             return;
         }
-        self.priority_active.fetch_add(1, Ordering::SeqCst);
-        let with_text = matches!(wanted, Some(Wanted::Topic(_)));
-        let mut tasks = Vec::new();
-        // Sites that ask for a pause between pages are read one page at a time, beside the rest.
+        // Given back however this ends: the caller may drop the whole call half-way.
+        let busy = Busy::new(&self.priority_active);
+        let (slow, todo): (Vec<Article>, Vec<Article>) = todo.into_iter().partition(|a| is_slow(&a.url));
         let (polite, todo): (Vec<Article>, Vec<Article>) = todo.into_iter().partition(|a| asks_for_crawl_delay(&a.url));
+        let mut tasks = Vec::new();
         if !polite.is_empty() {
-            let (engine, on_update, wanted) = (self.clone(), on_update.clone(), wanted.clone());
+            let (engine, on_update) = (self.clone(), on_update.clone());
             tasks.push(tokio::spawn(async move {
                 for a in polite {
-                    if engine.hydration_cancelled(epoch, generation) || engine.http.gate().is_blocked(&a.url) {
+                    if engine.is_over(round) || engine.http.gate().is_blocked(&a.url) {
                         return;
                     }
                     engine.http.wait_turn(&a.url).await;
-                    let Some((article, text)) = engine.hydrate_one(&a, with_text).await else { continue };
-                    if engine.hydration_cancelled(epoch, generation) {
+                    if !engine.hydrate_and_tell(&a, round, &*on_update).await {
                         return;
                     }
-                    let evicted = wanted.as_ref().is_some_and(|w| !hygiene::is_relevant(&article, true, w, text.as_deref()));
-                    on_update(HydrationUpdate { article, evicted });
                 }
             }));
         }
+        let unhurried = {
+            let (engine, on_update) = (self.clone(), on_update.clone());
+            tokio::spawn(async move {
+                for (i, a) in slow.iter().take(SLOW_DEPTH).enumerate() {
+                    let spare = if i < SLOW_FIRST { VISIBLE_COURTESY } else { COURTESY };
+                    if !engine.waits_for_room(&a.url, spare, round).await || !engine.hydrate_and_tell(a, round, &*on_update).await {
+                        return;
+                    }
+                }
+            })
+        };
         for a in todo {
-            if self.hydration_cancelled(epoch, generation) {
-                break;
-            }
             let Ok(permit) = self.hydrate_net.clone().acquire_owned().await else { break };
-            if self.hydration_cancelled(epoch, generation) {
+            if self.is_over(round) {
                 break;
             }
-            let (engine, on_update, wanted) = (self.clone(), on_update.clone(), wanted.clone());
+            let (engine, on_update) = (self.clone(), on_update.clone());
             tasks.push(tokio::spawn(async move {
                 let _permit = permit;
-                let Some((article, text)) = engine.hydrate_one(&a, with_text).await else { return };
-                if engine.hydration_cancelled(epoch, generation) {
-                    return;
-                }
-                let evicted = wanted.as_ref().is_some_and(|w| !hygiene::is_relevant(&article, true, w, text.as_deref()));
-                on_update(HydrationUpdate { article, evicted });
+                engine.hydrate_and_tell(&a, round, &*on_update).await;
             }));
         }
         for t in tasks {
             let _ = t.await;
         }
-        self.priority_active.fetch_sub(1, Ordering::SeqCst);
+        // What is left waits for room most of the time: the background sweep need not.
+        drop(busy);
+        let _ = unhurried.await;
     }
 
     /// Latest rows on screen: when did the outlet last edit them? Read from the article page for the
     /// outlets whose feed does not say, each page at most once in 15 minutes.
     pub async fn check_edits<F>(self: Arc<Self>, articles: Vec<Article>, on_update: F)
     where
-        F: Fn(HydrationUpdate),
+        F: Fn(Article),
     {
-        let generation = self.generation();
+        let round = self.round(0);
         for a in self.due_edit_checks(articles, now_ms()) {
+            if is_slow(&a.url) && !self.http.wait_paced_briefly(&a.url, COURTESY, Duration::from_secs(5)).await {
+                // Checked another time.
+                self.last_read.lock().unwrap_or_else(|e| e.into_inner()).remove(&a.id);
+                continue;
+            }
             let Ok(_permit) = self.hydrate_net.acquire().await else { return };
-            if self.hydration_cancelled(0, generation) {
+            if self.is_over(round) {
                 return;
             }
-            let Some((article, _)) = self.hydrate_one(&a, false).await else { continue };
+            let Some(article) = self.hydrate_one(&a).await else { continue };
             if article != a {
-                on_update(HydrationUpdate { article, evicted: false });
+                on_update(article);
             }
         }
     }
@@ -1281,50 +1199,95 @@ impl Engine {
 
     /// PRIORITY 2: background sweep over everything stored (all six outlets, every category, no
     /// 20–30 item blind spot) that still has no byline check. Yields to priority-1 work and stops
-    /// immediately when the app is hidden, minimized or in Battery Saver (pause / generation bump).
-    pub async fn sweep_authors<F>(self: Arc<Self>, max: usize, on_update: F)
+    /// when the app is hidden, minimized or in Battery Saver (pause / generation bump). One runs at
+    /// a time. Pages a site has no room for now are read later, while the others go on.
+    /// `allowed` is asked before every batch (Battery Saver may start meanwhile).
+    pub async fn sweep_authors<F>(self: Arc<Self>, max: usize, allowed: impl Fn() -> bool, on_update: F)
     where
-        F: Fn(HydrationUpdate) + Send + Sync + 'static,
+        F: Fn(Article) + Send + Sync + 'static,
     {
-        let generation = self.generation();
+        /// Pages that fail one after another: the network is gone or the outlets are down.
+        const GIVE_UP: usize = 6;
+        /// Read a few at a time, not one per wake-up.
+        const REST: Duration = Duration::from_secs(60);
+        let round = self.round(0);
+        {
+            let mut sweeping = self.sweeping.lock().unwrap_or_else(|e| e.into_inner());
+            if *sweeping == Some(round.generation) {
+                return;
+            }
+            *sweeping = Some(round.generation);
+        }
+        let _done = Sweeping(&self.sweeping, round.generation);
+        let failures = Arc::new(AtomicUsize::new(0));
+        // Pages that did not load wait for the next sweep; their stories stay unchecked.
+        let failed: Arc<Mutex<HashSet<String>>> = Arc::default();
         let mut done = 0;
-        while done < max {
+        while done < max && failures.load(Ordering::SeqCst) < GIVE_UP && allowed() {
             let skip: Vec<Source> = Source::active().into_iter().filter(|s| asks_for_crawl_delay(s.home()) || self.http.gate().is_blocked(s.home())).collect();
-            let batch = self.store.unchecked_articles(24, &skip).unwrap_or_default();
+            let missed = failed.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let gate = self.http.gate();
+            let mut batch: Vec<Article> = self.store.unchecked_articles(200 + missed.len(), &skip).unwrap_or_default();
+            batch.retain(|a| !missed.contains(&a.id));
+            let is_waiting = batch.iter().any(|a| is_slow(&a.url));
+            // As many pages of a slow site as it has room for.
+            let mut room = HashMap::new();
+            batch.retain(|a| {
+                if is_slow(&a.url) {
+                    let room = room.entry(a.source).or_insert_with(|| gate.room(&a.url, COURTESY, now_ms()));
+                    let fits = *room > 0;
+                    *room = room.saturating_sub(1);
+                    return fits;
+                }
+                gate.takes_background_turn(&a.url, now_ms())
+            });
+            batch.truncate(24);
             if batch.is_empty() {
-                break;
+                if !is_waiting {
+                    break;
+                }
+                tokio::time::sleep(REST).await;
+                if self.is_over(round) {
+                    return;
+                }
+                continue;
             }
             let mut tasks = Vec::new();
             for a in batch {
                 while self.priority_active.load(Ordering::SeqCst) > 0 {
-                    if self.hydration_cancelled(0, generation) {
+                    if self.is_over(round) {
                         return;
                     }
                     tokio::time::sleep(Duration::from_millis(250)).await;
                 }
-                if self.hydration_cancelled(0, generation) {
-                    return;
+                if is_slow(&a.url) && !self.http.wait_paced_briefly(&a.url, COURTESY, Duration::from_secs(1)).await {
+                    continue;
                 }
                 let Ok(permit) = self.hydrate_net.clone().acquire_owned().await else { return };
-                let engine = self.clone();
+                if self.is_over(round) {
+                    return;
+                }
+                if failures.load(Ordering::SeqCst) >= GIVE_UP {
+                    break;
+                }
+                let (engine, failures, failed) = (self.clone(), failures.clone(), failed.clone());
                 tasks.push(tokio::spawn(async move {
                     let _permit = permit;
-                    // Mark the row checked even when the fetch fails once, so a dead URL cannot
-                    // block the sweep forever.
-                    match engine.hydrate_one(&a, false).await {
-                        Some((article, _)) => Some(article),
-                        None => {
-                            let _ = engine.store.set_author(&a.id, None, now_ms());
-                            None
-                        }
+                    let found = engine.hydrate_one(&a).await;
+                    if found.is_some() {
+                        failures.store(0, Ordering::SeqCst);
+                    } else {
+                        failures.fetch_add(1, Ordering::SeqCst);
+                        failed.lock().unwrap_or_else(|e| e.into_inner()).insert(a.id);
                     }
+                    found
                 }));
                 done += 1;
                 tokio::time::sleep(Duration::from_millis(120)).await;
             }
             for t in tasks {
                 if let Ok(Some(article)) = t.await {
-                    on_update(HydrationUpdate { article, evicted: false });
+                    on_update(article);
                 }
             }
         }
@@ -1345,6 +1308,32 @@ impl Engine {
             Some(Err(e)) => Err(e.to_string()),
             None => Err("timp de așteptare depășit".into()),
         }
+    }
+
+    async fn find_logo(&self, source: &mut CustomSource, page: &custom::PageFacts, channel: &crate::feed::Channel) {
+        for icon in custom::icon_candidates(page, channel, &source.site_url) {
+            let bytes = within(Duration::from_secs(6), self.http.get_bytes(&icon, false, &[], 2 << 20)).await.and_then(Result::ok);
+            if let Some((logo, light)) = bytes.and_then(|b| custom::encode_logo(&b)) {
+                (source.logo, source.logo_is_light) = (Some(logo), light);
+                return;
+            }
+        }
+    }
+
+    /// Sites that came from a backup, an OPML list or another computer arrive without a logo.
+    /// true when one was found.
+    pub async fn fetch_missing_logos(&self) -> bool {
+        let mut found = false;
+        for mut source in self.store.custom_sources().unwrap_or_default().into_iter().filter(|c| c.logo.is_none() && c.is_enabled) {
+            let Ok(text) = self.probe(&source.site_url).await else { continue };
+            let page = custom::page_facts(&text, &source.site_url);
+            self.find_logo(&mut source, &page, &Default::default()).await;
+            found |= source.logo.is_some() && self.store.set_logo(&source.id, source.logo.as_deref(), source.logo_is_light).is_ok();
+        }
+        if found {
+            self.reload_sources();
+        }
+        found
     }
 
     async fn probe_feed(&self, url: &str) -> Option<Feed> {
@@ -1419,14 +1408,7 @@ impl Engine {
             let posts = search::wordpress_posts(source.site_url.trim_end_matches('/'), "per_page=1");
             source.is_wordpress = self.probe(&posts.url).await.is_ok_and(|t| serde_json::from_str::<Vec<serde_json::Value>>(&t).is_ok());
         }
-        for icon in custom::icon_candidates(&page, &feed.channel, &source.site_url) {
-            let bytes = within(Duration::from_secs(6), self.http.get_bytes(&icon, false, &[], 2 << 20)).await.and_then(Result::ok);
-            if let Some((logo, light)) = bytes.and_then(|b| custom::encode_logo(&b)) {
-                source.logo = Some(logo);
-                source.logo_is_light = light;
-                break;
-            }
-        }
+        self.find_logo(&mut source, &page, &feed.channel).await;
         self.store.put_custom_source(&source).map_err(|e| e.to_string())?;
         self.reload_sources();
         let mut articles = feed_articles(&feed, Source::Custom(custom::intern(&source.id)), now_ms());
@@ -1446,16 +1428,32 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn future_days_are_refused_without_network() {
-        let engine = Engine::new(Arc::new(Store::in_memory().unwrap()), None, EngineConfig::default());
-        let q = DateQuery { day: CalendarDay::new(2099, 1, 1).unwrap(), keywords: String::new() };
-        let r = engine.date_archive(&q, &Source::ALL).await;
-        assert!(r.articles.is_empty());
-        assert_eq!(r.statuses.len(), 6);
-        assert!(r.statuses.values().all(|s| matches!(s, ArchiveStatus::Unavailable { .. })));
-        assert_eq!(r.title, "1 Ianuarie 2099");
-        assert_eq!(r.previous_query, "31 dec 2098");
-        assert!(r.next_query.is_none());
+    async fn without_a_connection_the_sweep_stops_and_marks_nothing_as_read() {
+        let store = Arc::new(Store::in_memory().unwrap());
+        // Nothing listens there: every page fails at once.
+        let mut list: Vec<Article> = (0..40).map(|i| Article { url: format!("http://127.0.0.1:1/{i}"), ..crate::model::sample(&format!("Știrea {i}"), Source::Hotnews, i) }).collect();
+        for (i, a) in list.iter_mut().enumerate() {
+            a.id = format!("x{i}");
+        }
+        store.upsert_articles(&mut list).unwrap();
+        let engine = Arc::new(Engine::new(store.clone(), None, EngineConfig::default()));
+        engine.clone().sweep_authors(400, || true, |_| panic!("nothing was read")).await;
+        assert_eq!(store.unchecked_articles(100, &[]).unwrap().len(), 40, "the next sweep tries them again");
+        assert_eq!(engine.priority_active.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_dropped_hydration_gives_its_place_back() {
+        let store = Arc::new(Store::in_memory().unwrap());
+        let engine = Arc::new(Engine::new(store, None, EngineConfig::default()));
+        let story = Article { url: "http://127.0.0.1:1/a".into(), precision: Some(Precision::Unknown), ..crate::model::sample("O știre", Source::Hotnews, 1) };
+        {
+            let work = engine.clone().hydrate(vec![story], 0, |_| {});
+            futures::pin_mut!(work);
+            let _ = futures::poll!(&mut work);
+            assert_eq!(engine.priority_active.load(Ordering::SeqCst), 1);
+        }
+        assert_eq!(engine.priority_active.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
@@ -1465,5 +1463,33 @@ mod tests {
         assert_eq!(engine.article("https://example.com/a", "", "").await.err().as_deref(), Some("Adresă nepermisă."));
         assert_eq!(engine.article("file:///c:/a", "", "").await.err().as_deref(), Some("Adresă nepermisă."));
         assert!(engine.thumbnail("file:///c:/a.jpg", 640).await.is_none());
+    }
+
+    /// One picture, served to whoever asks.
+    async fn picture_server(width: u32, height: u32) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut picture = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(width, height).write_to(&mut picture, image::ImageFormat::Jpeg).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let _ = socket.read(&mut [0; 4096]).await;
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", picture.get_ref().len());
+                let _ = socket.write_all(head.as_bytes()).await;
+                let _ = socket.write_all(picture.get_ref()).await;
+            }
+        });
+        address
+    }
+
+    #[tokio::test]
+    async fn a_scaled_screen_gets_the_larger_picture() {
+        let engine = Engine::new(Arc::new(Store::in_memory().unwrap()), None, EngineConfig::default());
+        let url = format!("{}/mare.jpg", picture_server(3000, 1500).await);
+        for (asked, width) in [(240, 240), (960, 960), (LARGEST_PICTURE, 1440), (9000, 1440)] {
+            let small = engine.thumbnail(&url, asked).await.expect("a picture");
+            assert_eq!(image::load_from_memory(&small).unwrap().width(), width, "{asked}");
+        }
     }
 }

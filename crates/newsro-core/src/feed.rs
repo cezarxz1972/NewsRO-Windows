@@ -218,19 +218,14 @@ fn primary_category(tags: &[String]) -> Option<String> {
 }
 
 fn first_editorial_image(html: &str) -> Option<String> {
-    static IMG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)<img\b[^>]*>").unwrap());
-    static ATTR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?is)\s(data-src|data-lazy-src|src|width|height)\s*=\s*["']([^"']+)["']"#).unwrap());
-    IMG.find_iter(html).find_map(|tag| {
-        let value = |name: &str| ATTR.captures_iter(tag.as_str()).find(|c| c[1].eq_ignore_ascii_case(name)).map(|c| c[2].trim().to_string());
-        let src = value("data-src").or_else(|| value("data-lazy-src")).or_else(|| value("src"))?;
-        let small = |name: &str, min: u32| value(name).and_then(|v| v.parse::<u32>().ok()).is_some_and(|n| n < min);
-        const JUNK: &[&str] = &[
-            "pixel", "tracking", "track.", "/beacon", "1x1", "spacer", "blank.", "feedburner", "doubleclick", "stats.wp.com", "gravatar", "avatar", "emoji",
-            "smilies", "/wp-includes/", "app-store", "appstore", "google-play", "googleplay", "badge", "logo.", "favicon", "/icons/", ".svg",
-        ];
-        let lower = src.to_lowercase();
-        let ok = (lower.starts_with("http") || lower.starts_with("//")) && !small("width", 120) && !small("height", 80) && !JUNK.iter().any(|j| lower.contains(j));
-        ok.then(|| src.replace("&amp;", "&"))
+    const JUNK: &[&str] = &[
+        "pixel", "tracking", "track.", "/beacon", "1x1", "spacer", "blank.", "feedburner", "doubleclick", "stats.wp.com", "gravatar", "avatar", "emoji",
+        "smilies", "/wp-includes/", "app-store", "appstore", "google-play", "googleplay", "badge", "logo.", "favicon", "/icons/", ".svg",
+    ];
+    crate::picture::first_in(html, |address, tag| {
+        let small = |name: &str, min: u32| crate::picture::attribute(tag, name).and_then(|v| v.trim().parse::<u32>().ok()).is_some_and(|n| n < min);
+        let lower = address.to_lowercase();
+        (lower.starts_with("http") || lower.starts_with("//")) && !small("width", 120) && !small("height", 80) && !JUNK.iter().any(|j| lower.contains(j))
     })
 }
 

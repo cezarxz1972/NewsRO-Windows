@@ -12,7 +12,12 @@ const editorial = {
 
 /** "1 articol", "14 articole", "20 de articole". */
 const counted = (n, one, many) => (n === 1 ? `1 ${one}` : n && (n % 100 === 0 || n % 100 >= 20) ? `${n} de ${many}` : `${n} ${many}`);
-const keep = (a, story = null) => editorial.known.set(a.id, { article: a, story });
+function keep(a, story = null) {
+  editorial.known.delete(a.id);
+  editorial.known.set(a.id, { article: a, story });
+  // More than any panel shows: the ones seen first leave.
+  if (editorial.known.size > 1000) editorial.known.delete(editorial.known.keys().next().value);
+}
 const storyOf = (id) => (state.feed?.stories ?? []).find((s) => s.lead.id === id || s.related.some((a) => a.id === id)) ?? null;
 const wideButton = (id, label) => `<button class="btn" id="${id}">${label}</button>`;
 
@@ -71,7 +76,7 @@ function openPanel(html, actions = '') {
 // ---------- „Cine a dat primul & ce unghi are" ----------
 
 function comparisonHtml(c, currentId) {
-  return `<header><div><h3>Cine a dat primul &amp; ce unghi are</h3><p>${esc(c.summary)}</p></div><button class="btn" id="compare-copy">Copiază comparația (MD)</button></header>
+  return `<header><div><h3>Cine a dat primul &amp; ce unghi are</h3><p>${esc(c.summary)}</p></div><span class="header-actions">${currentId && splitChoices().length ? '<button class="btn" id="split-open">Compară alături</button>' : ''}<button class="btn" id="compare-copy">Copiază comparația (MD)</button></span></header>
     ${c.rows.map((r) => {
       const a = r.article;
       const facts = [r.wordText, r.quoteText].filter(Boolean).join(' · ');
@@ -160,7 +165,7 @@ function timelineHtml() {
     <div class="pills"><button class="pill ${oldest ? '' : 'active'}" data-order="new">Cele mai noi întâi</button><button class="pill ${oldest ? 'active' : ''}" data-order="old">Cele mai vechi întâi</button></div></div>
     ${turned(data.days).map((d) => `<section class="line-day"><h3>${esc(d.title)} <small>${counted(d.count, 'articol', 'articole')}</small></h3>
       ${turned(d.clusters).map((c) => `<div class="line-story">${c.map(item).join('')}</div>`).join('')}</section>`).join('')}
-    ${data.capped ? '<p class="notice">Se afișează cele mai recente 200 de potriviri.</p>' : ''}`;
+    ${data.isTruncated ? `<p class="notice">${line.query ? `Se afișează cele mai ${oldest ? 'vechi' : 'recente'} 200 de articole.` : 'Se afișează cele 200 de articole cele mai apropiate în timp de acesta.'}</p>` : ''}`;
 }
 
 const drawTimeline = () => { const box = $('#timeline'); if (box) box.innerHTML = timelineHtml(); };
@@ -232,7 +237,11 @@ function bindEditorial() {
       render();
     } else if (d.compare) openComparison(d.compare);
     else if (d.dossier) openDossier(d.dossier);
-    else if (d.order) { line.oldest = d.order === 'old'; drawTimeline(); }
+    else if (d.order) {
+      line.oldest = d.order === 'old';
+      // A search with more stories than fit begins at its other end.
+      if (line.query && line.data?.isTruncated) showSearchTimeline(); else drawTimeline();
+    }
     else if (d.quote) copyText(state.reader?.quotes?.quotes[d.quote].citation ?? '', 'Citatul a fost copiat');
     else switch (t.id) {
       case 'topic-clear': editorial.topic = null; render(); break;

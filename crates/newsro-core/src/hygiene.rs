@@ -8,8 +8,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use crate::author::normalize_author;
-use crate::model::Article;
-use crate::text::{collapse_whitespace, fold, plain_text};
+use crate::text::{collapse_whitespace, plain_text};
 
 // ---------- ListingRegion ----------
 
@@ -146,9 +145,12 @@ pub fn clean_listing_title(raw: &str) -> String {
 
 const PROMO_FRAGMENTS: &[&str] = &[
     "google-play", "googleplay", "google_play", "play-store", "playstore", "play_store", "app-store", "app_store", "appstore",
-    "apple-store", "applestore", "get-it-on", "getiton", "get_it_on", "appgallery", "app-gallery", "badge", "placeholder", "sprite",
-    "favicon", "store-btn", "download-app", "descarca-aplicatia",
+    "apple-store", "applestore", "get-it-on", "getiton", "get_it_on", "appgallery", "app-gallery", "badge", "sprite",
+    "favicon", "store-btn", "download-app", "descarca-aplicatia", "no-image", "noimage", "no_image", "default-image", "default_image",
 ];
+/// What an outlet shares for a story without a picture of its own: Știrile ProTV's card, HotNews's (a
+/// file named only after its size or after the site) and Digi24's, which stands behind its gateway.
+const OUTLET_CARDS: &[&str] = &["placeholder", "stirileprotv-og", "/1200x630.", "/hotnews.jpg", "/bin/images/digi24"];
 const PROMO_TOKENS: &[&str] = &["logo", "logos", "avatar", "avatars", "icon", "icons", "ico", "huawei", "spacer"];
 const STORE_STEMS: &[&str] = &["google", "apple", "huawei", "android", "ios"];
 
@@ -159,7 +161,10 @@ pub fn is_promo_image(value: &str) -> bool {
         return true;
     }
     let path = url::Url::parse(value).map(|u| u.path().to_lowercase()).unwrap_or_else(|_| lower.clone());
-    if PROMO_FRAGMENTS.iter().any(|f| path.contains(f)) {
+    if PROMO_FRAGMENTS.iter().chain(OUTLET_CARDS).any(|f| path.contains(f)) {
+        return true;
+    }
+    if crate::image_identity::original_path(value).is_some_and(|original| OUTLET_CARDS.iter().any(|f| original.contains(f))) {
         return true;
     }
     if path.split(|c: char| !c.is_alphanumeric()).any(|w| PROMO_TOKENS.contains(&w)) {
@@ -167,7 +172,8 @@ pub fn is_promo_image(value: &str) -> bool {
     }
     let file = path.rsplit('/').next().unwrap_or("");
     let stem = file.split('.').next().unwrap_or(file);
-    STORE_STEMS.contains(&stem)
+    // "Stirileprotv-og.png": the card a site shares when a page has no picture of its own.
+    STORE_STEMS.contains(&stem) || ["og-image", "og_image", "ogimage", "og", "default"].contains(&stem) || stem.ends_with("-og") || stem.ends_with("_og")
 }
 
 /// An `<img>` tag announcing a store or app download in its alt / title / class.
@@ -176,56 +182,6 @@ pub fn is_promo_tag(tag: &str) -> bool {
     ["google play", "app store", "app gallery", "appgallery", "descarcă aplicația", "descarca aplicatia", "get it on", "store-btn", "class=\"logo", "class=\"icon", "class=\"avatar"]
         .iter()
         .any(|m| lower.contains(m))
-}
-
-// ---------- Relevance (post-hydration eviction) ----------
-
-/// What a search is looking for, used to evict false positives after hydration.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Wanted {
-    /// A journalist (the search text is a person's name).
-    Author(String),
-    /// Keywords that must appear in the headline, summary, author or body.
-    Topic(String),
-}
-
-/// Same journalist, ignoring diacritics, case, spacing, middle initials and the order of the names;
-/// one name of a multi-author byline is enough.
-pub fn author_matches(author: Option<&str>, name: &str) -> bool {
-    crate::resolver::matches(author, name)
-}
-
-/// True when the query looks like a person's name (2–4 capitalised-or-lowercase words, no digits).
-pub fn looks_like_person(query: &str) -> bool {
-    let words: Vec<&str> = query.split_whitespace().collect();
-    (2..=4).contains(&words.len()) && words.iter().all(|w| w.chars().all(|c| c.is_alphabetic() || c == '-' || c == '.') && w.chars().count() > 1)
-}
-
-/// Post-hydration relevance filter: keeps a hydrated candidate only when its real byline (for an
-/// author search) or its text (for a topic search) matches. Un-hydrated candidates are kept.
-pub fn is_relevant(a: &Article, hydrated: bool, wanted: &Wanted, body: Option<&str>) -> bool {
-    match wanted {
-        Wanted::Author(name) => {
-            if !hydrated && a.author.is_none() {
-                return true;
-            }
-            author_matches(a.author.as_deref(), name) || fold(&a.title).contains(&fold(name))
-        }
-        Wanted::Topic(query) => {
-            let terms: Vec<String> = fold(query).split(' ').filter(|t| !t.is_empty()).map(str::to_string).collect();
-            if terms.is_empty() {
-                return true;
-            }
-            let hay = fold(&format!("{} {} {} {}", a.title, a.summary, a.author.as_deref().unwrap_or(""), body.unwrap_or("")));
-            terms.iter().all(|t| hay.contains(t.as_str()))
-        }
-    }
-}
-
-/// Convenience: drop evicted candidates from a result list (`hydrated(id)` says whether the page
-/// was fetched already).
-pub fn evict_irrelevant(list: Vec<Article>, wanted: &Wanted, hydrated: impl Fn(&str) -> bool) -> Vec<Article> {
-    list.into_iter().filter(|a| is_relevant(a, hydrated(&a.id), wanted, None)).collect()
 }
 
 /// Byline text from a listing block, normalized.
@@ -287,52 +243,13 @@ mod tests {
             "https://cdn.x.ro/img/logo.png",
             "https://cdn.x.ro/avatar/ion.jpg",
             "https://cdn.x.ro/img/placeholder.jpg",
+            "https://hotnews.ro/wp-content/uploads/2024/06/1200x630.png",
+            "https://hotnews.ro/wp-content/uploads/2024/04/hotnews.jpg",
             "data:image/gif;base64,AAAA",
         ] {
             assert!(is_promo_image(bad), "{bad}");
         }
         assert!(!is_promo_image("https://cdn.observatornews.ro/2026/12/15/marko-pavlovici.jpg"));
         assert!(is_promo_tag(r#"<img alt="Descarcă aplicația Observator" src="x.png">"#));
-    }
-
-    fn article(title: &str, author: Option<&str>) -> Article {
-        Article {
-            id: title.into(),
-            source: Source::Observator,
-            title: title.into(),
-            summary: String::new(),
-            url: format!("https://observatornews.ro/{title}"),
-            image_url: None,
-            published_at: 1,
-            category: crate::model::Category::Actualitate,
-            is_noise: false,
-            author: author.map(str::to_string),
-            video: false,
-            precision: None,
-            previous_title: None,
-            previous_summary: None,
-            content_updated_at: None, outlet_updated_at: None, has_video: None, video_duration: None,
-        }
-    }
-
-    #[test]
-    fn hydrated_false_positives_are_evicted_for_author_and_topic_searches() {
-        let wanted = Wanted::Author("Andreea Groza".into());
-        let list = vec![
-            article("Real", Some("Andreea Groza")),
-            article("Alt autor", Some("Ion Popescu")),
-            article("Neverificat", None),
-            article("Inițială", Some("Andreea M. Groza")),
-        ];
-        let kept = evict_irrelevant(list, &wanted, |id| id != "Neverificat");
-        let titles: Vec<&str> = kept.iter().map(|a| a.title.as_str()).collect();
-        assert_eq!(titles, ["Real", "Neverificat", "Inițială"], "un-hydrated candidates stay, evicted only after their page is read");
-        // Un-hydrated candidates stay until their page is read.
-        assert!(is_relevant(&article("x", None), false, &wanted, None));
-        let topic = Wanted::Topic("Guvern".into());
-        assert!(!is_relevant(&article("Meci de fotbal", Some("A B")), true, &topic, None));
-        assert!(is_relevant(&article("Meci de fotbal", Some("A B")), true, &topic, Some("Premierul a vorbit despre Guvern")), "hydrated text counts");
-        assert!(is_relevant(&article("Guvernul se reunește", None), true, &topic, None));
-        assert!(looks_like_person("Andreea Groza") && !looks_like_person("guvern"));
     }
 }

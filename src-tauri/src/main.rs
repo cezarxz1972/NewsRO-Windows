@@ -2,41 +2,58 @@
 //!
 //! The window shows a vanilla HTML/CSS/JS frontend. All networking, parsing, ranking, search,
 //! storage, thumbnail downsampling and video resolution run in compiled Rust; the frontend only
-//! renders. When the window is minimized the app cancels background work, drops its in-memory
-//! caches and asks WebView2 to suspend, so idle RAM and CPU drop to near zero.
+//! renders. When the window is minimized the app cancels background work and drops its in-memory
+//! caches; an archive the person asked for is read to its end, then WebView2 is asked to suspend,
+//! so idle RAM and CPU drop to near zero.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod alerts;
 mod commands;
+mod days;
+mod dialogs;
 mod editorial;
 mod extras;
+mod gathering;
+mod online;
 mod personal;
 mod power;
 mod protocols;
 mod research;
 mod sitecheck;
+mod sync;
 mod webview;
 
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
+use newsro_core::day_archive::Stopper;
 use newsro_core::service::{Engine, EngineConfig, THUMBNAIL_FOLDER};
 use newsro_core::maintenance::{CacheMaintenanceService, Trigger};
 use newsro_core::research::Command;
 use newsro_core::store::Store;
 use tauri::{Emitter, Manager, WindowEvent};
+use webview::Page;
 
 pub struct AppState {
     pub engine: Arc<Engine>,
     pub maintenance: Arc<CacheMaintenanceService>,
     pub research: research::Research,
-    pub extend_cancel: Arc<AtomicBool>,
+    pub days: days::Days,
+    pub gathering: gathering::Gathering,
+    pub online: online::Online,
+    /// "Extinde indexul local" while it runs.
+    pub extending: Mutex<Option<(u64, Stopper)>>,
     pub hydration_epoch: AtomicU64,
     /// A video is playing: the WebView2 cache must not be touched.
     pub video_active: AtomicBool,
     /// When fresh articles were last compared with the alert rules (ms).
     pub last_alert_check: AtomicI64,
+    /// Wakes the background check when the alert settings change.
+    pub alerts_changed: Arc<tokio::sync::Notify>,
+    /// Told once by the window: a damaged database was set aside.
+    pub startup_notice: Mutex<Option<String>>,
 }
 
 type Commands = Box<dyn Fn(tauri::ipc::Invoke) -> bool + Send + Sync>;
@@ -45,11 +62,11 @@ fn commands() -> Commands {
     Box::new(tauri::generate_handler![
         commands::get_feed,
         commands::get_latest,
-        commands::detect_date,
         research::research_start,
         research::research_command,
         research::research_end,
         research::parse_period,
+        research::read_search,
         research::period_years,
         commands::hydrate_visible,
         commands::check_edits,
@@ -66,7 +83,7 @@ fn commands() -> Commands {
         commands::set_read,
         commands::soft_ids,
         commands::read_ids,
-        commands::get_briefing,
+        days::get_briefing,
         commands::citation,
         commands::save_markdown,
         commands::export_collection,
@@ -76,7 +93,9 @@ fn commands() -> Commands {
         commands::extend_index_start,
         commands::extend_index_cancel,
         commands::set_video_active,
-        commands::date_archive,
+        days::date_archive,
+        days::day_stop,
+        days::protv_parts,
         commands::get_article,
         commands::resolve_video,
         commands::library_list,
@@ -87,9 +106,12 @@ fn commands() -> Commands {
         commands::get_setting,
         commands::set_setting,
         commands::power_status,
+        commands::startup_notice,
         commands::app_info,
+        commands::toggle_fullscreen,
         commands::open_external,
         commands::set_active,
+        commands::network_returned,
         personal::list_sources,
         personal::add_source,
         personal::update_source,
@@ -104,17 +126,63 @@ fn commands() -> Commands {
         personal::get_alert_settings,
         personal::set_alert_settings,
         personal::test_alert,
+        gathering::gathered,
+        gathering::set_gathering,
+        gathering::delete_gathered,
+        online::online_search,
+        online::online_all_years,
+        online::online_stop,
+        online::follow_link,
+        online::close_link,
         extras::export_review,
+        extras::export_briefing,
         extras::pressroom_stats,
         extras::source_health,
         extras::find_archived,
         extras::read_archived,
         extras::open_link,
+        extras::qr_code,
         extras::article_changes,
         extras::export_backup,
         extras::choose_backup,
         extras::import_backup,
+        sync::sync_status,
+        sync::sync_choose_folder,
+        sync::sync_disconnect,
+        sync::sync_now,
+        sync::sync_set_automatic,
+        sync::sync_reveal,
     ])
+}
+
+/// The database, or a sentence the person can act on. A damaged file is set aside, never deleted,
+/// and what they made (saved stories, folders, sites, settings) is carried over.
+fn open_store(path: &Path) -> Result<(Store, Option<String>), String> {
+    let opened = Store::open_or_recover(path, newsro_core::dates::now_ms()).map_err(|e| {
+        format!(
+            "NewsRO nu poate deschide baza de date:\n{}\n\nMotiv: {e}\n\nVerifică dacă este loc liber pe disc și dacă alt program (antivirus, copie de siguranță) ține fișierul deschis, apoi pornește din nou NewsRO.",
+            path.display()
+        )
+    })?;
+    let notice = opened.damaged_copy.map(|copy| {
+        format!("Baza de date era deteriorată. NewsRO a pornit cu una nouă și a păstrat ce a putut citi din știrile salvate, dosare, site-uri și setări. Fișierul vechi este în {}.", copy.display())
+    });
+    Ok((opened.store, notice))
+}
+
+/// NewsRO cannot start: says why in a plain Windows message, then leaves. Without it the window
+/// would simply never appear.
+fn give_up(reason: &str) -> ! {
+    eprintln!("{reason}");
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK, MB_SETFOREGROUND};
+        let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+        let (body, title) = (wide(reason), wide("NewsRO nu a putut porni"));
+        // SAFETY: both strings are NUL-terminated UTF-16 buffers that outlive the call.
+        unsafe { MessageBoxW(std::ptr::null_mut(), body.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR | MB_SETFOREGROUND) };
+    }
+    std::process::exit(1)
 }
 
 fn main() {
@@ -131,9 +199,13 @@ fn main() {
         .setup(|app| {
             let data = app.path().app_data_dir()?;
             let cache = app.path().app_cache_dir()?;
-            std::fs::create_dir_all(&data)?;
-            let store = Arc::new(Store::open(&data.join("newsro.sqlite")).map_err(|e| e.to_string())?);
-            let engine = Arc::new(Engine::new(store.clone(), Some(&cache), EngineConfig::default()));
+            if let Err(e) = std::fs::create_dir_all(&data) {
+                give_up(&format!("NewsRO nu poate crea dosarul {}:\n{e}", data.display()));
+            }
+            let (store, startup_notice) = open_store(&data.join("newsro.sqlite")).unwrap_or_else(|reason| give_up(&reason));
+            let store = Arc::new(store);
+            let config = EngineConfig { browser_version: tauri::webview_version().ok(), ..Default::default() };
+            let engine = Arc::new(Engine::new(store.clone(), Some(&cache), config));
             engine.reload_sources();
             let alert_settings = store.alert_settings();
             // WebView2 profile caches (HTTP, code, GPU shader): transient, trimmed by maintenance.
@@ -141,14 +213,20 @@ fn main() {
             let web = ["Cache", "Code Cache", "GPUCache"].iter().map(|d| ebwebview.join(d)).collect();
             let maintenance = Arc::new(CacheMaintenanceService::new(store.clone(), Some(cache.join(THUMBNAIL_FOLDER)), web, Some(cache)));
             app.manage(extras::PendingBackup::default());
+            app.manage(sync::Sync::default());
             app.manage(AppState {
                 engine,
                 maintenance,
                 research: research::Research::default(),
-                extend_cancel: Arc::new(AtomicBool::new(false)),
+                days: days::Days::default(),
+                gathering: gathering::Gathering::default(),
+                online: online::Online::default(),
+                extending: Mutex::default(),
                 hydration_epoch: AtomicU64::new(0),
                 video_active: AtomicBool::new(false),
                 last_alert_check: AtomicI64::new(0),
+                alerts_changed: Arc::default(),
+                startup_notice: Mutex::new(startup_notice),
             });
             // Launch + 5 s, low priority: never competes with the first feed load.
             let handle = app.handle().clone();
@@ -158,9 +236,12 @@ fn main() {
             });
             alerts::update_tray(app.handle(), &alert_settings)?;
             alerts::spawn_background_checks(app.handle().clone());
+            sync::start(app.handle());
+            power::watch_sleep(app.handle());
             if let Some(window) = app.get_webview_window("main") {
                 webview::configure(&window);
                 let _ = window.show();
+                gathering::set_in_front(app.handle(), webview::is_in_front(&window));
             }
             Ok(())
         })
@@ -180,6 +261,7 @@ fn main() {
                     // Focus changes only pause the frontend's timers; suspension is for minimize.
                     // Regaining focus always guarantees a resumed renderer.
                     let _ = app.emit("app-focus", *focused);
+                    gathering::set_in_front(app, *focused);
                     if *focused && !window.is_minimized().unwrap_or(false) {
                         set_active(app, &state, window.label(), true);
                     }
@@ -195,6 +277,9 @@ fn main() {
                         if let Some(site) = app.get_webview_window(sitecheck::LABEL) {
                             let _ = site.destroy();
                         }
+                        online::close(app);
+                        let _ = window.hide();
+                        sync::flush_before_exit(app);
                         maintenance_before_exit(app);
                     }
                 }
@@ -210,7 +295,7 @@ fn main() {
             commands(invoke)
         })
         .run(tauri::generate_context!())
-        .expect("NewsRO failed to start");
+        .unwrap_or_else(|e| give_up(&format!("NewsRO nu a putut porni:\n{e}\n\nDacă lipsește Microsoft Edge WebView2, instalează-l de pe site-ul Microsoft și pornește din nou.")));
 }
 
 /// Minimized ⇄ restored: suspend or resume background work and the WebView2 renderer.
@@ -221,22 +306,73 @@ pub fn set_active(app: &tauri::AppHandle, state: &AppState, label: &str, active:
     }
     if active {
         state.engine.resume();
-        state.research.send(Command::Resume);
     } else {
         state.engine.suspend();
-        state.research.send(Command::Pause);
     }
+    state.research.send(Command::Hidden(!active));
     if !active {
+        gathering::set_in_front(app, false);
         let _ = app.emit("app-active", false);
+        sync::flush(app);
         run_maintenance(app, Trigger::Hide);
     }
     if let Some(w) = app.get_webview_window(label) {
-        webview::set_suspended(&w, !active);
+        let page = if active { Page::OnScreen } else if is_reading(state) { Page::Hidden } else { Page::Asleep };
+        webview::set_page(&w, page);
     }
     // Only a resumed renderer runs the event.
     if active {
         let _ = app.emit("app-active", true);
     }
+}
+
+/// An archive the person asked for is still being read.
+fn is_reading(state: &AppState) -> bool {
+    state.days.is_reading() || state.research.is_reading() || state.online.is_reading() || state.extending.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+}
+
+/// A reading ended. Behind a hidden window the page sleeps from here on, a moment later, so that
+/// it still takes the answer.
+pub fn reading_ended(app: &tauri::AppHandle) {
+    let is_over = |app: &tauri::AppHandle| app.try_state::<AppState>().is_some_and(|s| s.engine.is_paused() && !is_reading(&s));
+    if !is_over(app) {
+        return;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        if let (true, Some(window)) = (is_over(&app), app.get_webview_window("main")) {
+            webview::set_page(&window, Page::Asleep);
+        }
+    });
+}
+
+/// The computer goes to sleep: requests would only fail, so archives stop where they are.
+pub fn going_to_sleep(app: &tauri::AppHandle) {
+    let Some(state) = app.try_state::<AppState>() else { return };
+    state.research.send(Command::Pause);
+    state.days.interrupt();
+    gathering::set_in_front(app, false);
+}
+
+/// Awake again: they go on from the same place, once the network has had a moment to return.
+pub fn woke_up(app: &tauri::AppHandle) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        let Some(state) = app.try_state::<AppState>() else { return };
+        state.engine.network_returned();
+        // A page asleep behind a hidden window hears nothing: it stays awake while it reads.
+        if let (true, Some(window)) = (state.engine.is_paused(), app.get_webview_window("main")) {
+            webview::set_page(&window, Page::Hidden);
+        }
+        state.research.send(Command::Resume);
+        if let Some(window) = app.get_webview_window("main") {
+            gathering::set_in_front(&app, webview::is_in_front(&window));
+        }
+        let _ = app.emit("awake", ());
+        reading_ended(&app);
+    });
 }
 
 /// Policy-gated cleanup on a blocking thread (skipped on Battery Saver unless well over the cap).

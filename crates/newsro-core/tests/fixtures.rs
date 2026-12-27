@@ -208,14 +208,20 @@ fn reader_metadata_dates_and_authors() {
     assert!(matches!(obs.blocks.first(), Some(Block::Paragraph { text }) if text.starts_with("Catastrofă")), "Observator lead paragraph");
     assert!(obs.published_at.is_some());
     assert_eq!(newsro_core::extract::extract_author(&fixture("article_obs.html"), OBS).as_deref(), Some("Iulia Pop"));
+    // Agerpres signs only in the credit line at the end of the text.
+    for (file, name) in [("article_agerpres.html", "Mihai Țenea"), ("article_agerpres_br.html", "Irinela Vișan")] {
+        assert_eq!(newsro_core::extract::extract_author(&fixture(file), "https://agerpres.ro/sport/2026/12/12/x--1621850").as_deref(), Some(name), "{file}");
+    }
 }
 
 #[test]
 fn readability_fallback_and_garbage() {
     let p = "Acesta este un paragraf lung de test care descrie un eveniment important petrecut astăzi în oraș, cu multe detalii utile pentru cititor.";
+    let q = "Al doilea vorbește despre altceva: drumarii au închis două benzi ale autostrăzii, iar șoferii așteaptă de câteva ore într-o coloană de zece kilometri.";
+    let r = "Ultimul spune ce urmează: ministrul transporturilor vine mâine dimineață la fața locului, iar circulația se reia cel mai devreme miercuri seara.";
     let html = format!(
         "<html><head><title>T</title><meta property=\"og:title\" content=\"Titlu generic\"></head><body><div class=\"menu\"><p>Acasă</p></div>\
-         <div class=\"banner-top\"><p>Reclamă mare aici</p></div><div class=\"story\"><p>{p}</p><p>{p}</p><p>{p}</p></div><script>var ad = 1;</script></body></html>"
+         <div class=\"banner-top\"><p>Reclamă mare aici</p></div><div class=\"story\"><p>{p}</p><p>{q}</p><p>{r}</p></div><script>var ad = 1;</script></body></html>"
     );
     let a = extract_article(&html, "https://example.ro/a", "", "");
     assert_eq!(a.title, "Titlu generic");
@@ -318,4 +324,26 @@ fn agerpres_single_paragraph_articles_are_split_and_open_in_full() {
     assert_ne!(a.method, ExtractionMethod::FeedSummary);
     let n = a.blocks.iter().filter(|b| matches!(b, Block::Paragraph { .. })).count();
     assert!(n >= 4 && a.word_count() > 100, "{n} paragraphs, {} words", a.word_count());
+}
+
+#[test]
+fn a_story_of_two_sentences_is_shown_whole_when_it_says_more_than_the_summary() {
+    let url = "https://hotnews.ro/video-protest-la-manchester-438364";
+    let page = |body: &str| format!(r#"<html><head><meta property="og:title" content="Protest la Manchester"></head><body><article><div class="article-single-content"><div class="entry-content">{body}</div></div></article></body></html>"#);
+    let story = page("<p>Aproximativ 300 de români au protestat duminică la Manchester.</p><p>Ei au scandat împotriva guvernului şi au cântat imnul României în centrul oraşului.</p>");
+    let read = extract_article(&story, url, "", "Aproximativ 300 de români au protestat duminică la Manchester.");
+    assert_eq!(read.blocks.len(), 2, "{:?}", read.blocks);
+    assert_eq!(read.method, ExtractionMethod::SourceRules);
+    // A note in place of the text says less than the summary.
+    let note = extract_article(&page("<p>Articolul nu mai este disponibil.</p>"), url, "", "Rezumatul din flux.");
+    assert_eq!(note.method, ExtractionMethod::FeedSummary);
+}
+
+#[test]
+fn the_credit_under_observator_s_lead_picture_is_not_text() {
+    let paragraph = "<p>Conducerea partidului a votat reconfirmarea deciziilor privind coaliţia, după o şedinţă de aproape patru ore la sediul central din capitală.</p>";
+    let page = format!(r#"<article class="cnt"><div class="media-top"><img src="https://img.observatornews.ro/0/2026/6/15/1/a.webp"><span class="image-name">Stenograme din ședința PNL Profimedia</span></div>{paragraph}{}</article>"#, "<p>Votul a fost secret, iar rezultatul a fost anunţat seara târziu de purtătorul de cuvânt, care a răspuns apoi întrebărilor jurnaliştilor.</p><p>Următoarea şedinţă are loc săptămâna viitoare, au precizat surse din partid, care au cerut să nu fie numite în presă.</p>");
+    let read = extract_article(&page, "https://observatornews.ro/politic/stenograme-din-sedinta-pnl-657577.html", "", "");
+    assert!(read.blocks.len() >= 3);
+    assert!(!format!("{:?}", read.blocks).contains("Profimedia"), "{:?}", read.blocks);
 }

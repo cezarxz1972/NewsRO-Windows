@@ -9,7 +9,7 @@ use serde::Serialize;
 
 use crate::author::normalize_author;
 use crate::citation::{escape_markdown, markdown_link};
-use crate::dates::{to_local, CalendarDay};
+use crate::dates::{now_ms, to_local, CalendarDay};
 use crate::entities::{entities, EntityType};
 use crate::model::{Article, Block, ExtractedArticle, Source};
 use crate::quotes;
@@ -157,7 +157,13 @@ impl Density {
 
 pub fn density(content: &ExtractedArticle) -> Density {
     // A caption is not the outlet's reporting.
-    let texts: Vec<&str> = content.blocks.iter().filter_map(Block::text).collect();
+    let texts: Vec<&str> = content
+        .blocks
+        .iter()
+        // A caption or somebody else's post is not the outlet's reporting.
+        .filter(|b| !matches!(b, Block::Image { .. } | Block::EmbedCard { .. }))
+        .flat_map(Block::text_parts)
+        .collect();
     text_density(&texts.join("\n"), quotes::extract(&content.blocks).len())
 }
 
@@ -280,9 +286,9 @@ fn time_text(ms: i64, with_day: bool) -> String {
     if !with_day {
         return clock.to_string();
     }
-    let day = CalendarDay::containing(ms).query_text();
-    let month = day.split(' ').nth(1).unwrap_or("");
-    format!("{} {month} · {clock}", to_local(ms).format("%d"))
+    let day = CalendarDay::containing(ms);
+    let year = if day.year == CalendarDay::containing(now_ms()).year { String::new() } else { format!(" {}", day.year) };
+    format!("{:02} {}{year} · {clock}", day.day, day.short_month())
 }
 
 fn lag_text(ms: i64) -> String {

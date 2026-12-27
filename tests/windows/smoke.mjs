@@ -2,12 +2,15 @@
 // DevTools protocol and checks each feature. Usage: node smoke.mjs <NewsRO.exe> <output dir>
 // Port 9333 is opened by a machine policy that build-windows.yml sets, not by the app.
 import { spawn, spawnSync } from 'node:child_process';
-import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:https';
 import { join } from 'node:path';
 import { chromium } from 'playwright-core';
 
+// NEWSRO_CERT names a folder with key.pem and cert.pem: *.google.com is then answered by this
+// script, never by Google (see the policy in build-windows.yml).
 const [exe, out] = process.argv.slice(2);
-const PORT = 9333;
+const PORT = 9333, GOOGLE = 8443;
 mkdirSync(out, { recursive: true });
 
 const results = [];
@@ -51,9 +54,15 @@ const view = (v) => page.click(`[data-view="${v}"]`);
 /** Windows PowerShell 5.1: the version that can still talk to WinRT. */
 const powershell = (script) => { const r = spawnSync('powershell.exe', ['-NoProfile', '-Command', script], { encoding: 'utf8', timeout: 30000 }); return (r.stdout + r.stderr).trim(); };
 /** By title: the process also owns an invisible helper window that Windows counts as shown. */
-const windowShown = () => powershell(`Add-Type -Namespace N -Name W -MemberDefinition '[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowW(IntPtr c, string t); [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);'; [N.W]::IsWindowVisible([N.W]::FindWindowW([IntPtr]::Zero, 'NewsRO'))`) === 'True';
+const windowShown = (title = 'NewsRO') => powershell(`Add-Type -Namespace N -Name W -MemberDefinition '[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowW(IntPtr c, string t); [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);'; [N.W]::IsWindowVisible([N.W]::FindWindowW([IntPtr]::Zero, '${title}'))`) === 'True';
 /** What the X button does. taskkill may pick another window of the process. */
 const closeWindow = () => powershell(`Add-Type -Namespace N -Name C -MemberDefinition '[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowW(IntPtr c, string t); [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr h, uint m, IntPtr w, IntPtr l);'; [N.C]::PostMessageW([N.C]::FindWindowW([IntPtr]::Zero, 'NewsRO'), 16, [IntPtr]::Zero, [IntPtr]::Zero)`);
+/** Windows lets no program bring another one in front, but a click on the title bar does. */
+const bringForward = () => powershell(`Add-Type -Namespace N -Name F -MemberDefinition '[StructLayout(LayoutKind.Sequential)] public struct Box { public int L, T, R, B; } [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowW(IntPtr c, string t); [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr a, int x, int y, int w, int t, uint f); [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out Box b); [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y); [DllImport("user32.dll")] public static extern void mouse_event(uint f, uint x, uint y, uint d, UIntPtr e); [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();';
+  $w = [N.F]::FindWindowW([IntPtr]::Zero, 'NewsRO'); $b = New-Object N.F+Box;
+  [N.F]::SetWindowPos($w, [IntPtr](-1), 0, 0, 0, 0, 3) | Out-Null; [N.F]::GetWindowRect($w, [ref]$b) | Out-Null;
+  [N.F]::SetCursorPos($b.L + 260, $b.T + 16) | Out-Null; [N.F]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); [N.F]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 700;
+  [N.F]::SetWindowPos($w, [IntPtr](-2), 0, 0, 0, 0, 3) | Out-Null; [N.F]::GetForegroundWindow() -eq $w`) === 'True';
 const invoke = (cmd, args = {}) => page.evaluate(([c, a]) => window.__TAURI__.core.invoke(c, a), [cmd, args]);
 function need(ok, message) { if (!ok) throw new Error(message); }
 
@@ -78,6 +87,11 @@ async function closeReader() {
 
 await check('App starts', launch);
 if (!page) finish();
+
+await check('Nothing is gathered on this PC until the person asks for it', async () => {
+  const { titlesOn, namesOn } = await invoke('gathered');
+  need(!titlesOn && !namesOn, `headlines: ${titlesOn}, names: ${namesOn}`);
+});
 
 await check('Astăzi shows stories', async () => {
   await page.waitForSelector('#page .card', { timeout: 60000 });
@@ -174,13 +188,32 @@ await check('Comparison, topics, timeline and dossier', async () => {
   return `${topics} topics, ${names.length} names`;
 });
 
+/** Waits until a day page (`name` in `state`) has read all its outlets. */
+const dayRead = (name) => page.waitForFunction((n) => !state[n].reading && (state[n].data || state[n].error), name, { timeout: 150000 });
+
 await check('Briefing', async () => {
   await view('briefing');
   await page.click('[data-period="allDay"]');
-  await page.waitForSelector('.brief-item', { timeout: 60000 });
+  await dayRead('briefing');
+  // Just after midnight in Bucharest today is still empty.
+  if (!(await page.locator('.brief-item').count())) { await page.click('#brief-prev'); await dayRead('briefing'); }
   await shot('briefing');
-  return `${await page.locator('.brief-item').count()} items`;
+  const n = await page.locator('.brief-item').count();
+  need(n > 5, `only ${n} items`);
+  return `${n} items`;
 });
+
+await check('Briefing of a day in 2018, from one outlet', async () => {
+  await page.evaluate(() => { state.briefing.sources = new Set(['hotnews']); setBriefing({ day: '2018-03-14' }); });
+  await dayRead('briefing');
+  await shot('briefing-2018');
+  const b = await page.evaluate(() => state.briefing.data?.briefing);
+  const all = b?.sections.flatMap((s) => s.items) ?? [];
+  await page.evaluate(() => { state.briefing.sources.clear(); setBriefing({ day: null }); });
+  need(all.length > 5 && all.every((i) => i.sources.every((s) => s === 'hotnews')), `${all.length} items${b?.silent.length ? ', did not answer' : ''}`);
+  need(all.every((i) => new Date(i.publishedAt + 2 * 3600e3).toISOString().startsWith('2018-03-14')), 'an item of another day');
+  return `${all.length} items`;
+}, { required: false });
 
 /** Fills the search box and waits until the archives were read as far as this search goes. */
 async function searchFor(text) {
@@ -223,7 +256,10 @@ await check('Search in a past year, video only', async () => {
 
 await check('Everything a journalist signed', async () => {
   await page.evaluate(() => searchAuthor('Paula Herlo'));
-  await page.waitForFunction(() => search.data?.found > 0 || (search.data && !search.data.progress), null, { timeout: 60000 });
+  // Știrile ProTV is read at the pace it accepts: a career takes longer than this check waits.
+  await sleep(1500);
+  await page.waitForFunction(() => search.data && !search.data.progress, null, { timeout: 110000 }).catch(() => {});
+  if (await page.locator('#search-stop').count()) await page.click('#search-stop').catch(() => {});
   const r = await archivesRead();
   await shot('autor');
   need(r.found > 20, told(r));
@@ -266,37 +302,52 @@ await check('Leaving the search ends it', async () => {
 await check('Edition of a past day', async () => {
   await view('date');
   await page.click('[data-edition-shift="7"]');
-  await page.waitForFunction(() => !state.edition.loading && (state.edition.data || state.edition.error), null, { timeout: 90000 });
+  await dayRead('edition');
   await sleep(1500);
   await shot('editie-pe-data');
-  const n = await page.evaluate(() => state.edition.data?.articles.length ?? 0);
+  const { n, silent } = await page.evaluate(() => ({ n: state.edition.data?.articles.length ?? 0, silent: unfinished(state.edition) }));
   need(n > 20, `only ${n} articles`);
-  return `${n} articles`;
+  return `${n} articles${silent.length ? `, silent: ${silent}` : ''}`;
 });
+
+await check('Știrile ProTV on a day of 2012, by microsite', async () => {
+  await page.evaluate(() => { state.edition.sources = new Set(['protv']); setEdition('2012-07-29'); });
+  await dayRead('edition');
+  const d = await page.evaluate(() => ({ dates: state.edition.data?.articles.map((a) => a.publishedAt) ?? [], parts: Object.keys(state.edition.data?.subsiteCounts ?? {}).length, status: state.edition.data?.statuses.protv }));
+  await shot('protv-2012');
+  await page.evaluate(() => { state.edition.sources.clear(); state.edition.day = null; forget(state.edition); });
+  need(d.dates.length > 50, `${d.dates.length} stories, ${JSON.stringify(d.status)}`);
+  need(d.dates.every((t) => new Date(t + 3 * 3600e3).toISOString().startsWith('2012-07-29')), 'a story of another day');
+  return `${d.dates.length} stories in ${d.parts} parts of the site`;
+}, { required: false });
 
 await check('Video starts', async () => {
   const candidates = await page.evaluate(() => {
     const all = [...(state.latest?.items ?? []), ...(state.feed?.stories ?? []).flatMap((s) => [s.lead, ...s.related])];
     const seen = new Set();
-    return all.filter((a) => a.video && !seen.has(a.id) && seen.add(a.id)).slice(0, 8);
+    const tried = {};
+    return all.filter((a) => (a.hasVideo || a.video) && !seen.has(a.id) && seen.add(a.id) && (tried[a.source] = (tried[a.source] ?? 0) + 1) <= 6);
   });
   need(candidates.length, 'no article marked as video right now');
   await view('today');
   const why = [];
+  let opened = 0;
   for (const a of candidates) {
+    // A clip of the outlet's own, not a YouTube or Facebook post inside the story.
+    const kind = await invoke('get_article', { url: a.url, title: a.title, summary: a.summary }).then((r) => r.content.video?.kind ?? 'none', () => 'no answer');
+    if (kind !== 'stream') { why.push(`${a.source}: ${kind}`); continue; }
+    if (++opened > 4) break;
     await page.evaluate((x) => { remember(x); openArticle(x.id); }, a);
     await page.waitForFunction(() => state.reader?.content, null, { timeout: 20000 });
-    if (await page.locator('#play-btn').count()) {
-      await page.click('#play-btn');
-      const played = await page.waitForFunction(() => { const v = document.querySelector('#player video'); return v && v.currentTime > 1; }, null, { timeout: 25000 }).then(() => true, () => false);
-      await shot('video');
-      const embed = await page.locator('#player iframe').count();
-      await closeReader();
-      if (played) return `${a.source}, native player`;
-      why.push(`${a.source}: ${embed ? 'outlet player shown instead' : 'did not start'}`);
-    } else await closeReader();
+    await page.click('#play-btn');
+    const played = await page.waitForFunction(() => { const v = document.querySelector('#player video'); return v && v.currentTime > 1; }, null, { timeout: 25000 }).then(() => true, () => false);
+    await shot('video');
+    const embed = await page.locator('#player iframe').count();
+    await closeReader();
+    if (played) return `${a.source}, native player`;
+    why.push(`${a.source}: ${embed ? 'outlet player shown instead' : 'did not start'}`);
   }
-  throw new Error(why.join('; ') || 'no candidate page had a video');
+  throw new Error(why.join('; '));
 }, { required: false });
 
 await check('Settings', async () => {
@@ -316,6 +367,7 @@ await check('Statistics, source health and picking for the press review', async 
   await shot('statistici');
   await page.click('#panel-close');
   await view('saved');
+  await page.click('#view-more');
   await page.click('#pick-start');
   await page.click('#page .row');
   need(await page.isEnabled('[data-review="csv"]'), 'nothing was picked');
@@ -346,6 +398,50 @@ await check('Agerpres articles have their full text', async () => {
   need(got.filter((n) => n > 60).length >= got.length / 2, `words per article: ${got}`);
   return `words per article: ${got}`;
 }, { required: false });
+
+await check('A Google News link leads to the outlet, unseen unless Google asks something', async () => {
+  const folder = process.env.NEWSRO_CERT;
+  need(folder, 'no certificate for the stand-in');
+  const TITLE = 'Dacă Google cere acordul, alege o opțiune. Articolul se deschide apoi singur.';
+  const story = (n) => `https://www.hotnews.ro/stire-de-proba-${n}-1000000${n}`;
+  const go = (url) => `<!doctype html><title>x</title><script>setTimeout(() => location.replace(${JSON.stringify(url)}), 400)</script>`;
+  const asked = [];
+  const google = createServer({ key: readFileSync(join(folder, 'key.pem')), cert: readFileSync(join(folder, 'cert.pem')) }, (request, answer) => {
+    asked.push(`${request.headers.host}${request.url}`);
+    answer.setHeader('content-type', 'text/html; charset=utf-8');
+    if (request.headers.host.startsWith('consent.')) answer.end(`<!doctype html><title>Acord</title><a id="yes" href="${story(2)}">Accept</a>`);
+    else answer.end(go(request.url.includes('consent') ? 'https://consent.google.com/m' : story(1)));
+  });
+  await new Promise((resolve, reject) => { google.once('error', reject); google.listen(GOOGLE, '127.0.0.1', resolve); });
+  try {
+    // Straight on: the window is never shown.
+    const first = invoke('follow_link', { url: 'https://news.google.com/rss/articles/CBMiproba?oc=5' });
+    await sleep(100);
+    const wasSeen = windowShown(TITLE);
+    need(await first === story(1), `led to ${await first}`);
+    need(!wasSeen, 'the window showed');
+    // Google asks for consent: the window shows, and goes once the person answered.
+    const second = invoke('follow_link', { url: 'https://news.google.com/rss/articles/CBMiconsent' });
+    let consent;
+    for (let i = 0; i < 60 && !consent; i++) {
+      consent = browser.contexts().flatMap((c) => c.pages()).find((p) => p.url().includes('consent.google.com'));
+      if (!consent) await sleep(250);
+    }
+    need(consent, `no consent page; asked: ${asked}`);
+    await consent.waitForSelector('#yes');
+    await sleep(700);
+    need(windowShown(TITLE), 'the window with the question is not visible');
+    await consent.screenshot({ path: join(out, 'acord-google.png') }).catch(() => {});
+    await consent.click('#yes', { noWaitAfter: true });
+    need(await second === story(2), `led to ${await second}`);
+    await sleep(500);
+    need(!windowShown(TITLE), 'the window stayed');
+    return `${asked.length} pages asked of the stand-in`;
+  } finally {
+    await invoke('close_link').catch(() => {});
+    google.close();
+  }
+});
 
 let outletPage = null;
 await check('Outlet window opens and cannot call the app', async () => {
@@ -397,11 +493,80 @@ await check('Folder gathers matching stories', async () => {
   await page.click('#new-folder');
   await page.fill('#folder-query', 'guvern SAU ministrul');
   await page.click('#sheet .btn.primary');
-  await page.waitForSelector('#folder-edit');
   await page.waitForSelector('#page .row');
   await shot('dosar');
   return page.textContent('#view-subtitle');
 });
+
+await check('One file in a shared folder keeps the computers together', async () => {
+  const folder = join(process.env.RUNNER_TEMP ?? out, 'newsro-sync');
+  mkdirSync(folder, { recursive: true });
+  await invoke('set_setting', { key: 'syncFolder', value: folder });
+  const status = await invoke('sync_now');
+  need(!status.error, status.error);
+  const file = JSON.parse(readFileSync(join(folder, 'NewsRO-Sync.json'), 'utf8'));
+  await view('settings');
+  await page.waitForSelector('#sync-now');
+  await page.locator('#sync-box').scrollIntoViewIfNeeded();
+  await shot('sincronizare');
+  await page.click('#sync-off');
+  return `${status.lastSummary}, format ${file.formatVersion ?? file.version ?? '?'}`;
+});
+
+await check('Two outlets side by side', async () => {
+  await view('today');
+  const id = await page.evaluate(() => state.feed.stories.find((s) => s.sourceCount > 1)?.lead.id);
+  need(id, 'no story from two outlets');
+  await page.evaluate((lead) => { const s = storyOf(lead); remember(s.lead, s); openArticle(lead); openSplit(); }, id);
+  await page.waitForFunction(() => state.split?.content && state.reader?.content, null, { timeout: 40000 });
+  await sleep(800);
+  await shot('alaturi');
+  await page.keyboard.press('Escape');
+  await closeReader();
+});
+
+await check('Tabs keep their articles, and the phone gets a QR code', async () => {
+  await view('latest');
+  await page.waitForSelector('.wire-item');
+  for (const n of [0, 1, 2]) {
+    await page.locator('.wire-item').nth(n).click({ modifiers: ['Control'] });
+    await page.waitForFunction((k) => tabs.list.length === k && state.reader?.content, n + 1, { timeout: 40000 });
+    if (n < 2) { await page.click('#reader-back'); await page.waitForSelector('#reader', { state: 'hidden' }); }
+  }
+  await sleep(600);
+  await shot('taburi');
+  await page.keyboard.press('Control+1');
+  need(await page.evaluate(() => state.reader === tabs.list[0].reader && !!document.querySelector('#reader-body h1')), 'Ctrl+1 did not bring the first tab');
+  await page.click('#reader-more');
+  await page.click('#menu button:has-text("Cod QR")');
+  await page.waitForSelector('#sheet svg.qr');
+  await shot('cod-qr');
+  await page.click('#panel-close');
+  for (let i = 0; i < 3; i++) await page.keyboard.press('Control+w');
+  await page.waitForSelector('#reader', { state: 'hidden' });
+});
+
+await check('The headline archive reads while NewsRO is in front, and only then', async () => {
+  const figures = async () => { const { titles } = await invoke('gathered'); return `${titles.stories}/${titles.done}`; };
+  // The windows opened by the checks before this one are gone: NewsRO comes in front again.
+  const isInFront = bringForward();
+  await invoke('set_gathering', { kind: 'titles', isOn: true });
+  await view('settings');
+  const before = await figures();
+  let now = before;
+  // While Știrile ProTV rests after the searches, the lists of the others are read.
+  for (let i = 0; i < 60 && now === before; i++) { await sleep(2000); now = await figures(); }
+  const reading = (await invoke('gathered')).titles.current ?? 'nothing';
+  await page.locator('#gathered-titles').scrollIntoViewIfNeeded();
+  await shot('arhiva-de-titluri');
+  await invoke('set_gathering', { kind: 'titles', isOn: false });
+  need(now !== before, `nothing was read (${now}; in front: ${isInFront}; reading: ${reading})`);
+  await sleep(5000);
+  const stopped = await figures();
+  await sleep(6000);
+  need(await figures() === stopped, 'it reads although it is switched off');
+  return `${before} → ${stopped} (headlines/lists)`;
+}, { required: false });
 
 await check('Notification reaches Windows', async () => {
   await view('settings');

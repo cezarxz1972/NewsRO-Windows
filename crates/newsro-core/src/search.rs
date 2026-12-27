@@ -205,22 +205,18 @@ pub fn sort_results(mut list: Vec<Article>, query: &str, sort: Sort) -> Vec<Arti
 /// Local results first, remote merged in, deduplicated by canonical URL; a remote copy fills in
 /// a missing author or image on the local one.
 pub fn merge_results(local: Vec<Article>, remote: Vec<Article>) -> Vec<Article> {
-    let mut order: Vec<String> = Vec::new();
-    let mut by_id: HashMap<String, Article> = HashMap::new();
-    for a in local.into_iter().chain(remote) {
-        if let Some(e) = by_id.get_mut(&a.id) {
-            if e.author.is_none() {
-                e.author = a.author;
+    let mut merged = local;
+    let mut position: HashMap<String, usize> = merged.iter().enumerate().map(|(i, a)| (a.id.clone(), i)).collect();
+    for article in remote {
+        match position.get(&article.id) {
+            Some(&i) => merged[i].merge(&article),
+            None => {
+                position.insert(article.id.clone(), merged.len());
+                merged.push(article);
             }
-            if e.image_url.is_none() {
-                e.image_url = a.image_url;
-            }
-        } else {
-            order.push(a.id.clone());
-            by_id.insert(a.id.clone(), a);
         }
     }
-    order.into_iter().filter_map(|id| by_id.remove(&id)).collect()
+    merged
 }
 
 #[cfg(test)]
@@ -242,7 +238,7 @@ mod tests {
             author: author.map(str::to_string),
             video: false,
             precision,
-            previous_title: None, previous_summary: None, content_updated_at: None, outlet_updated_at: None, has_video: None, video_duration: None,
+            previous_title: None, previous_summary: None, content_updated_at: None, outlet_updated_at: None, has_video: None, video_duration: None, tagged_person: None, archived_copy_url: None,
         }
     }
 

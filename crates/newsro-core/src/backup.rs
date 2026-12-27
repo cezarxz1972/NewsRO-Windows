@@ -17,14 +17,16 @@ use crate::external::article_id;
 use crate::folders::Folder;
 use crate::maintenance::{AutoClearInterval, StorageLimit};
 use crate::model::{Article, Block, Category, ExtractedArticle, ExtractionMethod, Precision, Source};
-use crate::store::{precision_to_i, Result, Shelf, Store};
+use crate::store::{Result, Shelf, Store, READS};
+use crate::sync::{Kind, ALERTS_ID};
+use crate::sync_store::{note_change, write_shared_setting};
 use crate::text::{canonical, counted, fold};
 
 pub const MAX_BYTES: u64 = 100 * 1024 * 1024;
 const VERSION: i64 = 1;
 const READ_LIMIT: usize = 2000;
 /// The Reader's normal text size, in pixels.
-const TEXT_SIZE: f64 = 19.0;
+pub(crate) const TEXT_SIZE: f64 = 19.0;
 
 // ---------- The document ----------
 
@@ -193,6 +195,8 @@ pub struct FileBlock {
     pub lines: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub excerpt: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub platform: Option<String>,
 }
 
 impl FileBlock {
@@ -204,11 +208,21 @@ impl FileBlock {
             Block::Quote { text } => of("quote", text),
             Block::ListItem { text } => of("listItem", text),
             Block::Image { url, caption } => FileBlock { kind: "image".into(), url: Some(url.clone()), caption: caption.clone(), ..Default::default() },
+            Block::Table { headers, rows } => FileBlock { kind: "table".into(), headers: Some(headers.clone()), rows: Some(rows.clone()), ..Default::default() },
+            Block::Callout { title, lines } => FileBlock { kind: "callout".into(), title: title.clone(), lines: Some(lines.clone()), ..Default::default() },
+            Block::EmbedCard { platform, title, excerpt, url } => FileBlock {
+                kind: "embedCard".into(),
+                platform: serde_json::to_value(platform).ok().and_then(|v| v.as_str().map(str::to_string)),
+                title: Some(title.clone()),
+                excerpt: Some(excerpt.clone()),
+                url: Some(url.clone()),
+                ..Default::default()
+            },
         }
     }
 
-    /// Tables, boxes and embeds become plain lines: the words are kept.
-    fn blocks(self) -> Vec<Block> {
+    /// A table without rows, an empty box or a post without an address is no block at all.
+    pub(crate) fn blocks(self) -> Vec<Block> {
         let text = |t: String| if t.trim().is_empty() { None } else { Some(t) };
         match self.kind.as_str() {
             "paragraph" => self.text.and_then(text).map(|text| Block::Paragraph { text }).into_iter().collect(),
@@ -217,23 +231,29 @@ impl FileBlock {
             "listItem" => self.text.and_then(text).map(|text| Block::ListItem { text }).into_iter().collect(),
             "image" => self.url.filter(|u| is_web(u)).map(|url| Block::Image { url, caption: self.caption }).into_iter().collect(),
             "table" => {
-                let rows = self.headers.into_iter().chain(self.rows.unwrap_or_default());
-                rows.map(|r| r.join(" | ")).filter_map(text).map(|text| Block::ListItem { text }).collect()
+                let mut rows = self.rows.unwrap_or_default();
+                let headers = self.headers.unwrap_or_default();
+                // Every row as wide as the widest: the Reader counts on it.
+                let width = rows.iter().map(Vec::len).chain([headers.len()]).max().unwrap_or(0);
+                rows.iter_mut().for_each(|r| r.resize(width, String::new()));
+                (width > 0 && !rows.is_empty()).then_some(Block::Table { headers, rows }).into_iter().collect()
             }
             "callout" => {
-                let title = self.title.and_then(text).map(|text| Block::Heading { text });
-                title.into_iter().chain(self.lines.unwrap_or_default().into_iter().filter_map(text).map(|text| Block::Paragraph { text })).collect()
+                let lines: Vec<String> = self.lines.unwrap_or_default().into_iter().filter_map(text).collect();
+                (!lines.is_empty()).then_some(Block::Callout { title: self.title.and_then(text), lines }).into_iter().collect()
             }
             "embedCard" => {
-                let words = [self.title, self.excerpt].into_iter().flatten().filter_map(text).collect::<Vec<_>>().join("\n");
-                text(words).map(|text| Block::Quote { text }).into_iter().collect()
+                let platform = self.platform.and_then(|p| serde_json::from_value(p.into()).ok());
+                let url = self.url.filter(|u| is_web(u));
+                let (title, excerpt) = (self.title.unwrap_or_default(), self.excerpt.unwrap_or_default());
+                platform.zip(url).map(|(platform, url)| Block::EmbedCard { platform, title, excerpt, url }).into_iter().collect()
             }
             _ => Vec::new(),
         }
     }
 }
 
-fn is_web(url: &str) -> bool {
+pub(crate) fn is_web(url: &str) -> bool {
     url::Url::parse(url).is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some_and(|h| !h.is_empty()))
 }
 
@@ -262,12 +282,12 @@ impl SavedArticle {
             category: Category::from_id(&self.category),
             is_noise: self.is_noise.unwrap_or(false),
             author: self.author.as_deref().and_then(normalize_author),
-            video: false,
+            video: crate::parse::has_video_hint(&self.url, &self.title),
             precision: Some(precision),
             previous_title: None,
             previous_summary: None,
             content_updated_at: None,
-            outlet_updated_at: None, has_video: None, video_duration: None,
+            outlet_updated_at: None, has_video: None, video_duration: None, tagged_person: None, archived_copy_url: None,
         })
     }
 
@@ -285,6 +305,8 @@ impl SavedArticle {
             gallery: self.gallery.clone().unwrap_or_default().into_iter().filter(|u| is_web(u)).collect(),
             video: None,
             method: ExtractionMethod::SourceRules,
+            published_precision: article.precision.filter(|_| self.has_verified_date),
+            archived_copy_url: None,
         })
     }
 }
@@ -439,7 +461,7 @@ impl Store {
                 has_verified_date: precision != Precision::Unknown,
                 date_precision: serde_json::to_value(precision)?.as_str().map(str::to_string),
                 saved_at: Date(at),
-                body_text: content.as_ref().map(|c| c.blocks.iter().filter_map(Block::text).collect::<Vec<_>>().join("\n")),
+                body_text: content.as_ref().map(|c| c.blocks.iter().flat_map(Block::text_parts).collect::<Vec<_>>().join("\n")),
                 blocks: content.as_ref().map(|c| c.blocks.iter().map(FileBlock::new).collect()),
                 lead_image_url: content.as_ref().and_then(|c| c.lead_image.clone()),
                 gallery: content.map(|c| c.gallery),
@@ -448,7 +470,7 @@ impl Store {
         }
         let read_history = {
             let conn = self.conn();
-            let mut stmt = conn.prepare("SELECT id, MAX(read_at) FROM (SELECT id, read_at FROM articles WHERE read_at IS NOT NULL UNION ALL SELECT id, read_at FROM read_marks) GROUP BY id ORDER BY 2 DESC LIMIT ?1")?;
+            let mut stmt = conn.prepare(&format!("{READS} ORDER BY 2 DESC LIMIT ?1"))?;
             let rows = stmt.query_map(params![READ_LIMIT as i64], |r| Ok(ReadMark { url: r.get(0)?, read_at: Date(r.get(1)?) }))?;
             rows.flatten().collect()
         };
@@ -493,7 +515,8 @@ impl Store {
         })
     }
 
-    /// Applies a checked file in one transaction: all of it or nothing.
+    /// Applies a checked file in one transaction: all of it or nothing. It is a change made by
+    /// the person, so it outlives deletions made before it on every synced computer.
     pub fn import_backup(&self, backup: &Backup, mode: Mode, now: i64) -> Result<Imported> {
         let (sites, folders, current) = (self.custom_sources()?, self.folders()?, self.alert_settings());
         let mut conn = self.conn();
@@ -507,12 +530,17 @@ impl Store {
             import_read(&tx, mark, now, &mut done)?;
         }
         import_folders(&tx, backup.smart_folders.as_deref().unwrap_or(&[]), folders, &ids, mode, now, &mut done)?;
-        let rules = merged_alerts(&backup.alerts, current, &ids, mode);
-        Self::write_setting(&tx, alerts::KEY, &serde_json::to_string(&rules)?)?;
+        let rules = merged_alerts(&backup.alerts, current.clone(), &ids, mode);
+        if rules != current {
+            Self::write_setting(&tx, alerts::KEY, &serde_json::to_string(&rules)?)?;
+            note_change(&tx, Kind::Alerts, ALERTS_ID, now)?;
+        }
         if mode == Mode::ReplaceSettings {
-            import_settings(&tx, &backup.settings)?;
+            import_settings(&tx, &backup.settings, now)?;
         }
         tx.commit()?;
+        drop(conn);
+        self.changed_by_person();
         Ok(done)
     }
 }
@@ -528,6 +556,7 @@ fn import_sites(tx: &Connection, sites: &[Site], mut local: Vec<CustomSource>, m
             if mode == Mode::ReplaceSettings {
                 (known.name, known.is_wordpress, known.is_enabled) = (name, s.is_word_press, s.is_enabled);
                 Store::write_custom_source(tx, known)?;
+                note_change(tx, Kind::Source, &known.id, now)?;
             }
             continue;
         }
@@ -546,6 +575,7 @@ fn import_sites(tx: &Connection, sites: &[Site], mut local: Vec<CustomSource>, m
         };
         ids.insert(s.id.clone(), site.id.clone());
         Store::write_custom_source(tx, &site)?;
+        note_change(tx, Kind::Source, &site.id, now)?;
         local.push(site);
         done.sources_added += 1;
     }
@@ -554,35 +584,19 @@ fn import_sites(tx: &Connection, sites: &[Site], mut local: Vec<CustomSource>, m
 
 fn import_saved(tx: &Connection, item: &SavedArticle, ids: &HashMap<String, String>, now: i64, done: &mut Imported) -> Result<()> {
     let Some(a) = item.article(ids) else { return Ok(()) };
-    let content = item.content(&a);
-    let json = content.as_ref().map(serde_json::to_string).transpose()?;
     let saved_at = item.saved_at.0.min(now);
-    let added = tx.execute(
-        "INSERT OR IGNORE INTO library (shelf, id, json, at, content) VALUES ('saved', ?1, ?2, ?3, ?4)",
-        params![a.id, serde_json::to_string(&a)?, saved_at, json],
-    )?;
-    if added == 1 { done.saved_added += 1 } else { done.saved_kept += 1 }
-    tx.execute("UPDATE library SET content = ?2 WHERE shelf = 'saved' AND id = ?1 AND content IS NULL", params![a.id, json])?;
-    tx.execute(
-        "INSERT OR IGNORE INTO articles (id, source, title, summary, url, image_url, published_at, category, is_noise, author, video, precision)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
-        params![a.id, a.source.id(), a.title, a.summary, a.url, a.image_url, a.published_at, a.category.id(), a.is_noise, a.author, a.video, precision_to_i(a.precision)],
-    )?;
-    tx.execute("UPDATE articles SET saved_at = COALESCE(saved_at, ?2) WHERE id = ?1", params![a.id, saved_at])?;
-    if let Some(author) = &a.author {
-        tx.execute(
-            "INSERT INTO enriched_authors (id, author, checked_at) VALUES (?1, ?2, ?3)
-             ON CONFLICT(id) DO UPDATE SET author = excluded.author WHERE enriched_authors.author IS NULL",
-            params![a.id, author, now],
-        )?;
+    let has_text: Option<bool> = tx.query_row("SELECT content IS NOT NULL FROM library WHERE shelf = 'saved' AND id = ?1", params![a.id], |r| r.get(0)).optional()?;
+    if has_text.is_none() {
+        Store::write_library(tx, Shelf::Saved, &a, saved_at)?;
+        note_change(tx, Kind::Saved, &a.id, saved_at)?;
+        done.saved_added += 1;
+    } else {
+        done.saved_kept += 1;
     }
-    if let Some(c) = &content {
-        let text = c.blocks.iter().filter_map(Block::text).collect::<Vec<_>>().join("\n");
-        tx.execute("UPDATE articles SET body_text = ?2, body_at = ?3 WHERE id = ?1 AND body_text IS NULL", params![a.id, text, now])?;
+    match item.content(&a) {
+        Some(content) if has_text != Some(true) => Store::write_offline_copy(tx, &a, &content, saved_at),
+        _ => Ok(()),
     }
-    let rowid: i64 = tx.query_row("SELECT rowid FROM articles WHERE id = ?1", params![a.id], |r| r.get(0))?;
-    Store::reindex(tx, rowid)?;
-    Ok(())
 }
 
 /// A mark for an article not in this archive waits aside, so it is already read when it arrives.
@@ -595,10 +609,14 @@ fn import_read(tx: &Connection, mark: &ReadMark, now: i64, done: &mut Imported) 
         id = article_id(&mark.url);
         row = known(&id)?;
     }
-    match row {
-        Some(Some(_)) => {}
-        Some(None) => done.reads_added += tx.execute("UPDATE articles SET read_at = ?2 WHERE id = ?1", params![id, at])?,
-        None => done.reads_added += tx.execute("INSERT OR IGNORE INTO read_marks (id, read_at) VALUES (?1, ?2)", params![id, at])?,
+    let added = match row {
+        Some(Some(_)) => 0,
+        Some(None) => tx.execute("UPDATE articles SET read_at = ?2 WHERE id = ?1", params![id, at])?,
+        None => tx.execute("INSERT OR IGNORE INTO read_marks (id, read_at) VALUES (?1, ?2)", params![id, at])?,
+    };
+    if added > 0 {
+        note_change(tx, Kind::Read, &id, at)?;
+        done.reads_added += added;
     }
     Ok(())
 }
@@ -638,6 +656,7 @@ fn import_folders(tx: &Connection, folders: &[SmartFolder], mut local: Vec<Folde
             done.folders_added += 1;
         }
         Store::write_folder(tx, &folder)?;
+        note_change(tx, Kind::Folder, &folder.id, now)?;
         local.push(folder);
     }
     Ok(())
@@ -651,7 +670,8 @@ fn merged_alerts(file: &Alerts, mut current: AlertSettings, ids: &HashMap<String
         current.sources = watched;
         current.mode = if file.match_mode == mode_id(AlertMode::KeywordInSources) { AlertMode::KeywordInSources } else { AlertMode::KeywordOrSource };
         current.quiet = file.quiet_hours.filter(|q| q.start_hour < 24 && q.end_hour < 24).map(|q| QuietHours { start: q.start_hour, end: q.end_hour });
-        current.background_minutes = file.background_check_minutes.unwrap_or(current.background_minutes);
+        // "La o oră" is written as 30, the longest the Mac app knows.
+        current.background_minutes = file.background_check_minutes.filter(|m| *m != 30 || current.background_minutes < 30).unwrap_or(current.background_minutes);
     } else {
         current.keywords.extend(file.keywords.iter().cloned());
         let known: HashSet<String> = current.sources.iter().cloned().collect();
@@ -663,9 +683,9 @@ fn merged_alerts(file: &Alerts, mut current: AlertSettings, ids: &HashMap<String
     current.cleaned(&previous, now_ms())
 }
 
-fn import_settings(tx: &Connection, s: &Settings) -> Result<()> {
+fn import_settings(tx: &Connection, s: &Settings, now: i64) -> Result<()> {
     if let Some(scale) = s.reader_font_scale.filter(|s| s.is_finite()) {
-        Store::write_setting(tx, "readerSize", &((scale * TEXT_SIZE).round().clamp(14.0, 28.0) as i64).to_string())?;
+        write_shared_setting(tx, "readerSize", &((scale * TEXT_SIZE).round().clamp(14.0, 28.0) as i64).to_string(), now)?;
     }
     if let Some(mb) = s.max_storage_mb {
         Store::write_setting(tx, "storageLimitMb", &StorageLimit::from_mb(mb).mb().to_string())?;
@@ -675,7 +695,7 @@ fn import_settings(tx: &Connection, s: &Settings) -> Result<()> {
     }
     if let Some(q) = s.quick_filters {
         let filters = serde_json::json!({ "hardNews": q.hard_news_only, "hideRead": q.hide_read, "clickbait": q.hide_clickbait.unwrap_or(false) });
-        Store::write_setting(tx, "quickFilters", &filters.to_string())?;
+        write_shared_setting(tx, "quickFilters", &filters.to_string(), now)?;
     }
     Ok(())
 }
@@ -716,7 +736,8 @@ mod tests {
         assert_eq!(saved.iter().map(|a| (a.id.as_str(), a.source.id())).collect::<Vec<_>>(), [("https://nytimes.com/x?id=1", "web:nytimes.com"), ("https://alt.ro/a", "custom:alt-ro")]);
         assert_eq!(saved[0].precision, Some(Precision::Unknown));
         let copy = store.offline_copy("https://alt.ro/a").unwrap().unwrap();
-        assert_eq!(copy.blocks.iter().filter_map(Block::text).collect::<Vec<_>>(), ["Un paragraf despre pensii.", "An | Sumă", "2026 | 10"]);
+        let row = |a: &str, b: &str| vec![a.to_string(), b.to_string()];
+        assert_eq!(copy.blocks, [Block::Paragraph { text: "Un paragraf despre pensii.".into() }, Block::Table { headers: row("An", "Sumă"), rows: vec![row("2026", "10")] }]);
         assert_eq!(store.search("departe rand", Default::default(), &[], 10, 0).unwrap().len(), 1);
         let folder = &store.folders().unwrap()[0];
         assert_eq!(folder.sources, ["custom:alt-ro"]);
@@ -751,6 +772,8 @@ mod tests {
             gallery: vec![],
             video: None,
             method: ExtractionMethod::SourceRules,
+            published_precision: article.precision,
+            archived_copy_url: None,
         };
         a.save_content(&article.id, &content).unwrap();
         a.put_folder(Folder { query: "buget".into(), ..Default::default() }, 5).unwrap();
