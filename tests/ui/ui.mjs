@@ -494,6 +494,127 @@ await check('A day typed in the search field', async (page) => {
   same(await page.locator('#page-retry').count(), 0, 'nothing to try again');
 });
 
+await check('Online search asks once per pause, on Enter and for another outlet', async (page) => {
+  await page.keyboard.press('Control+Shift+F');
+  same(await page.evaluate(() => [state.view, document.activeElement.id]), ['online', 'online-input'], 'page and field');
+  same((await asked(page, 'online_search')).length, 0, 'nothing is asked on its own');
+  await page.keyboard.type('bugetul  statului', { delay: 15 });
+  await page.waitForSelector('#online-local .row');
+  await page.waitForSelector('#online-stories .row');
+  same((await asked(page, 'online_search')).map(({ text, source, isExplicit }) => [text, source, isExplicit]), [['bugetul statului', null, false]], 'one request');
+  same(await page.evaluate(() => [document.querySelectorAll('#online-local .row').length, document.querySelectorAll('#online-stories .row').length]), [5, 30], 'rows');
+  same(await page.locator('#online-stories .from').nth(1).innerText(), 'Ziarul 1 & <fiii>', 'another outlet');
+  same(await page.evaluate(() => [...document.querySelectorAll('#online-stories .meta')].slice(0, 2).map((m) => /·/.test(m.textContent))), [true, false], 'an hour only where it is known');
+  await shot(page, 'cautare-online');
+  // The same search again, however it is asked, makes no request.
+  await page.keyboard.type(' ');
+  await page.keyboard.press('Enter');
+  await page.waitForTimeout(500);
+  same((await asked(page, 'online_search')).length, 1, 'the same search');
+  await page.click('#online-more');
+  await page.click('#online-more-local');
+  same(await page.evaluate(() => [document.querySelectorAll('#online-local .row').length, document.querySelectorAll('#online-stories .row').length]), [8, 40], 'more rows');
+  await page.selectOption('#online-source', 'protv');
+  await until(page, () => backend.asked('online_search').length === 2);
+  same((await asked(page, 'online_search')).at(-1), { token: await page.evaluate(() => onlineSearch.token), text: 'bugetul statului', source: 'protv', isExplicit: true }, 'the outlet');
+  // The page is as it was left.
+  await until(page, () => onlineSearch.shown?.source === 'protv');
+  await view(page, 'today');
+  await view(page, 'online');
+  same(await page.evaluate(() => [document.querySelector('#online-input').value, document.querySelector('#online-source').value, document.querySelectorAll('#online-stories .row').length]), ['bugetul  statului ', 'protv', 30], 'kept');
+  await page.click('#online-clear');
+  same(await page.locator('#page .row').count(), 0, 'cleared');
+});
+
+await check('An online answer that comes too late never shows', async (page) => {
+  await page.evaluate(() => {
+    const real = backend.answers.online_search;
+    backend.answers.online_search = (args) => (args.text === 'vechi' ? new Promise((done) => { backend.late = () => { backend.emit('online-local', { token: args.token, articles: backend.items.slice(0, 2) }); done({ stories: [], failure: 'Prea târziu.', browserUrl: '' }); }; }) : real(args));
+  });
+  await view(page, 'online');
+  await page.fill('#online-input', 'vechi');
+  await until(page, () => backend.late);
+  await page.fill('#online-input', 'nou');
+  await page.waitForSelector('#online-stories .row');
+  same((await asked(page, 'online_stop')).length, 1, 'the old one is called off');
+  await page.evaluate(() => backend.late());
+  await page.waitForTimeout(100);
+  same(await page.evaluate(() => [onlineSearch.shown.words, onlineSearch.failure, document.querySelectorAll('#online-local .row').length]), ['nou', null, 5], 'what is shown');
+});
+
+await check('Local results stay when the online search fails, and empty answers say what to try', async (page) => {
+  await page.evaluate(() => {
+    backend.working = backend.answers.online_search;
+    backend.answers.online_search = async (args) => ({ ...await backend.working(args), stories: [], failure: 'Google News nu acceptă acum căutări din aplicație. Încearcă peste câteva minute sau în browser.' });
+  });
+  await view(page, 'online');
+  await page.fill('#online-input', 'buget');
+  await page.waitForSelector('#online-retry');
+  same(await page.locator('#online-local .row').count(), 5, 'local rows');
+  same(await page.locator('#online-years').count(), 0, 'no search of all years after a failure');
+  await shot(page, 'cautare-online-refuz');
+  await page.click('#online-browser');
+  same(await asked(page, 'open_external'), [{ url: 'https://news.google.com/search?q=buget&hl=ro&gl=RO&ceid=RO:ro' }], 'browser');
+  await page.evaluate(() => { backend.answers.online_search = backend.working; });
+  await page.click('#online-retry');
+  await page.waitForSelector('#online-stories .row');
+  await page.selectOption('#online-source', 'digi24');
+  await page.fill('#online-input', 'nimic');
+  await page.waitForSelector('.empty >> text=Digi24 nu are nimic');
+  await page.click('#online-any');
+  await page.waitForSelector('.empty >> text=Încearcă mai puține cuvinte');
+  same((await asked(page, 'online_search')).at(-1).source, null, 'without the outlet');
+});
+
+await check('"Caută în toți anii" adds what it finds, newest first, and can be stopped', async (page) => {
+  await view(page, 'online');
+  await page.fill('#online-input', 'buget');
+  await page.click('#online-years');
+  await page.waitForSelector('#online-years-stop');
+  await until(page, () => onlineSearch.stories.length === 43);
+  same(await page.locator('#online-head .scan').innerText().then((t) => t.replace(/\s+/g, ' ')), 'Google News: 2 din 19 intervale · se caută și în textul știrilor Oprește', 'progress');
+  await shot(page, 'cautare-toti-anii');
+  await page.evaluate(() => backend.lastYears());
+  await page.waitForSelector('#online-years-stop', { state: 'detached' });
+  same(await page.evaluate(() => [onlineSearch.stories.length, onlineSearch.stories.every((s, i, all) => !i || all[i - 1].publishedAt >= s.publishedAt), onlineSearch.stories.at(-1).title.slice(-4)]), [45, true, '2009'], 'all of them');
+  same(await page.locator('#online-head .scan').innerText(), 'Google News: 19 din 19 intervale · 2 știri găsite după text', 'the end');
+  // Stopped: what was found stays, and what still arrives is not added.
+  await page.fill('#online-input', 'cutremur');
+  await until(page, () => onlineSearch.shown?.words === 'cutremur' && !onlineSearch.years);
+  await page.click('#online-years');
+  await page.click('#online-years-stop');
+  same((await asked(page, 'online_stop')).length, 1, 'stopped');
+  await page.evaluate(() => backend.lastYears());
+  same(await page.evaluate(() => onlineSearch.stories.length), 43, 'kept');
+});
+
+await check('An online result opens in the Reader once its page is known', async (page) => {
+  await view(page, 'online');
+  await page.fill('#online-input', 'buget');
+  await page.locator('#online-stories .row').nth(1).click();
+  const isOpen = () => !document.querySelector('#sheet').open && state.reader?.content && state.reader.article.id === backend.items[2].id;
+  await until(page, isOpen);
+  same(await asked(page, 'open_link'), [{ url: 'https://ziar1.ro/articol', save: false }], 'opened');
+  same(await asked(page, 'follow_link'), [{ url: 'https://news.google.com/rss/articles/CBMi-2026-1?oc=5' }], 'followed');
+  await page.keyboard.press('Escape');
+  await until(page, () => !state.reader);
+  await page.locator('#online-stories .row').nth(1).click();
+  await until(page, () => backend.asked('open_link').length === 2);
+  await until(page, isOpen);
+  same((await asked(page, 'follow_link')).length, 1, 'the page is remembered');
+  await page.keyboard.press('Escape');
+  // "Renunță" while the link is being followed.
+  await page.evaluate(() => { backend.answers.follow_link = () => new Promise(() => {}); });
+  await page.locator('#online-stories .row').nth(2).click();
+  await page.waitForSelector('#sheet[open] >> text=Se deschide articolul…');
+  await shot(page, 'cautare-online-deschidere');
+  await page.click('#sheet-cancel');
+  await until(page, () => backend.asked('close_link').length === 1);
+  await page.locator('#online-stories .row').nth(3).click({ button: 'right' });
+  await page.click('#menu button:has-text("Copiază linkul")');
+  same(await page.evaluate(() => navigator.clipboard.readText()), 'https://news.google.com/rss/articles/CBMi-2026-3?oc=5', 'link');
+});
+
 await check('A problem at launch stays on screen', async (page) => {
   await page.waitForSelector('#sheet[open] >> text=Baza de date a fost refăcută.');
 }, { before: () => { backend.answers.startup_notice = () => 'Baza de date a fost refăcută.'; } });
@@ -507,6 +628,11 @@ for (const dark of [false, true]) {
       poor.push(...await page.evaluate(worstContrast, v));
       if (dark) await shot(page, `intunecat-${v}`);
     }
+    await view(page, 'online');
+    await page.fill('#online-input', 'buget');
+    await page.waitForSelector('#online-stories .row');
+    poor.push(...await page.evaluate(worstContrast, 'online'));
+    if (dark) await shot(page, 'intunecat-online');
     await openStory(page, 0);
     poor.push(...await page.evaluate(worstContrast, 'reader'));
     same([...new Set(poor)], [], 'below 4.5:1');

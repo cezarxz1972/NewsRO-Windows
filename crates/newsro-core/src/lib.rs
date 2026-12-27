@@ -36,6 +36,7 @@ pub mod id_range;
 pub mod images;
 pub mod model;
 pub mod names;
+pub mod online;
 pub mod opml;
 pub mod net;
 pub mod parse;
