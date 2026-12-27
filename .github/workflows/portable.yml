@@ -1,0 +1,119 @@
+name: Proba portabila
+
+on:
+  push:
+    branches: [claude/project-thread-e4skh0]
+  workflow_dispatch:
+
+concurrency:
+  group: portabil-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  core:
+    name: Core tests (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test -p newsro-core --locked
+      - run: cargo clippy -p newsro-core --all-targets --locked -- -D warnings
+
+  build:
+    name: Build the portable folder
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-binstall
+      - shell: pwsh
+        run: cargo binstall -y --force "tauri-cli@^2"
+      - name: Shell unit tests
+        run: cargo test -p newsro --locked
+      - name: Build NewsRO.exe
+        working-directory: src-tauri
+        run: cargo tauri build --no-bundle -- --locked
+      - name: NewsRO.exe needs only what Windows already has
+        shell: pwsh
+        run: |
+          $imports = & "$env:ProgramFiles\LLVM\bin\llvm-readobj.exe" --coff-imports target/release/NewsRO.exe | Select-String 'Name: (\S+\.dll)' | ForEach-Object { $_.Matches[0].Groups[1].Value } | Sort-Object -Unique
+          $imports
+          if (-not $imports) { throw 'Could not read the imports' }
+          if ($imports -match 'vcruntime|msvcp|WebView2Loader|libgcc') { throw 'NewsRO.exe needs a DLL that may be missing' }
+      - name: Make NewsRO-Portabil.zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist/NewsRO | Out-Null
+          Copy-Item target/release/NewsRO.exe, portabil/CITESTE-MA.txt dist/NewsRO
+          Compress-Archive dist/NewsRO dist/NewsRO-Portabil.zip
+          Get-FileHash dist/NewsRO-Portabil.zip, dist/NewsRO/NewsRO.exe | Format-List
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zip
+          path: dist/NewsRO-Portabil.zip
+          retention-days: 7
+
+  # The finished zip on fresh machines, as an account without administrator rights.
+  try-it:
+    name: Try it (${{ matrix.part }})
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [person, company, features]
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: zip
+          path: zip
+      - name: Employee without administrator rights / company network
+        if: matrix.part != 'features'
+        shell: pwsh
+        run: ./tests/windows/${{ matrix.part }}.ps1 -Zip zip/NewsRO-Portabil.zip
+      - name: Use every feature
+        if: matrix.part == 'features'
+        shell: pwsh
+        run: |
+          Expand-Archive zip/NewsRO-Portabil.zip app
+          # GitHub runs everything elevated, and WebView2 ignores the environment variable for
+          # elevated apps: only a machine policy opens the debugging port (never in the app itself).
+          $policy = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments'
+          New-Item -Path $policy -Force | Out-Null
+          Set-ItemProperty -Path $policy -Name 'NewsRO.exe' -Value '--remote-debugging-port=9333'
+          npm install --no-save --no-package-lock --prefix tests/windows playwright-core@1
+          # Process Monitor writes down every change that NewsRO and WebView2 make meanwhile.
+          Invoke-WebRequest https://download.sysinternals.com/files/ProcessMonitor.zip -OutFile monitor.zip
+          Expand-Archive monitor.zip C:\monitor
+          python -m pip install -q procmon-parser==0.4.0
+          python tests/windows/isolation.py filter C:\monitor\filter.pmc
+          Start-Process C:\monitor\Procmon64.exe '/AcceptEula /Quiet /Minimized /LoadConfig C:\monitor\filter.pmc /BackingFile C:\monitor\log.pml'
+          & C:\monitor\Procmon64.exe /WaitForIdle | Out-Default
+          $folder = Resolve-Path app/NewsRO
+          node tests/windows/smoke.mjs "$folder\NewsRO.exe" report
+          $smoke = $LASTEXITCODE
+          Start-Process C:\monitor\Procmon64.exe /Terminate -Wait
+          python tests/windows/isolation.py report C:\monitor\log.pml $folder | Tee-Object report/izolare.txt
+          if ($LASTEXITCODE) { $smoke = 1 }
+          exit $smoke
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: report-${{ matrix.part }}
+          path: report/
+          retention-days: 7

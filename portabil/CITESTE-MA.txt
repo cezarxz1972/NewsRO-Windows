@@ -1,0 +1,12 @@
+﻿NewsRO portabil pentru Windows 10 și 11
+
+1. Dezarhivează tot folderul NewsRO într-un loc unde ai voie să salvezi fișiere
+   (Documente, Desktop sau un stick USB). Nu porni programul direct din arhivă.
+2. Deschide NewsRO.exe. Nu se instalează nimic și nu îți trebuie parolă de administrator.
+
+Articolele salvate, setările, imaginile și arhiva citită stau în folderul NewsRO-Date, lângă NewsRO.exe.
+Ca să muți NewsRO pe alt calculator, închide-l și copiază tot folderul.
+Ca să îl ștergi, închide-l și șterge folderul.
+
+Dacă Windows sau departamentul IT blochează programul, NewsRO nu are cum să pornească:
+doar IT îl poate permite.

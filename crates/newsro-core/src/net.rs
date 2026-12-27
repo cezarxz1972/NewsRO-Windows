@@ -60,7 +60,7 @@ impl Http {
             ACCEPT,
             HeaderValue::from_static("text/html,application/xhtml+xml,application/xml,application/rss+xml,application/json;q=0.9,*/*;q=0.8"),
         );
-        let client = reqwest::Client::builder()
+        let builder = reqwest::Client::builder()
             .user_agent(USER_AGENT)
             .default_headers(headers)
             .connect_timeout(Duration::from_secs(4))
@@ -74,9 +74,14 @@ impl Http {
                     return attempt.stop();
                 }
                 if attempt.previous().len() > 6 { attempt.error("prea multe redirecționări") } else { attempt.follow() }
-            }))
-            .build()
-            .expect("HTTP client");
+            }));
+        // Portable build on a company laptop: the proxy is found the way Windows programs find it.
+        #[cfg(windows)]
+        let builder = match crate::pac::proxy() {
+            Some(proxy) => builder.proxy(proxy),
+            None => builder,
+        };
+        let client = builder.build().expect("HTTP client");
         Http { client, timeout, gate: Arc::default() }
     }
 
@@ -108,6 +113,19 @@ impl Http {
                 tokio::time::sleep(wait).await;
             }
         }
+    }
+
+    /// Sends a request. When no connection can be made and the proxy may have changed since it was
+    /// asked for (a laptop taken from the office home), once more.
+    async fn go(request: reqwest::RequestBuilder) -> reqwest::Result<reqwest::Response> {
+        #[cfg(windows)]
+        if let Some(first) = request.try_clone() {
+            return match first.send().await {
+                Err(e) if e.is_connect() && crate::pac::forget() => request.send().await,
+                other => other,
+            };
+        }
+        request.send().await
     }
 
     async fn read_capped(mut response: reqwest::Response, max: usize) -> Result<Vec<u8>, NetError> {
@@ -178,7 +196,7 @@ impl Http {
                 request = request.header(name, value);
             }
         }
-        let response = request.send().await?;
+        let response = Self::go(request).await?;
         if is_browser_check(response.headers()) {
             self.gate.record_browser_check(url, now_ms());
             return Err(NetError::BrowserCheck);
@@ -203,7 +221,7 @@ impl Http {
         if let Some(value) = referer.and_then(|r| HeaderValue::from_str(r).ok()) {
             request = request.header(REFERER, value);
         }
-        let response = request.send().await?;
+        let response = Self::go(request).await?;
         if is_browser_check(response.headers()) {
             return Err(NetError::BrowserCheck);
         }
@@ -232,7 +250,7 @@ impl Http {
                 request = request.header(name, value);
             }
         }
-        let response = request.send().await?;
+        let response = Self::go(request).await?;
         let status = response.status().as_u16();
         let headers = response.headers().clone();
         let body = Self::read_capped(response, max).await?;

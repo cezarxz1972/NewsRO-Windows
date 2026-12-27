@@ -130,23 +130,30 @@ fn open(app: &AppHandle, target: &Target) {
     };
 }
 
-/// A native notification. Works for the portable exe too: the name and icon Windows shows are
-/// registered for the current user, without needing a Start menu shortcut.
+/// A native notification. The portable app shows it without the registry (see `balloon`).
 #[cfg(windows)]
 pub fn notify(app: &AppHandle, title: &str, body: &str, target: Target) -> Result<(), String> {
-    use tauri_winrt_notification::Toast;
-    let id = app.config().identifier.clone();
-    register_app_id(app, &id);
-    let handle = app.clone();
-    Toast::new(&id)
-        .title(title)
-        .text1(body)
-        .on_activated(move |_| {
-            open(&handle, &target);
-            Ok(())
-        })
-        .show()
-        .map_err(|e| format!("Windows nu a afișat notificarea ({e})."))
+    #[cfg(feature = "portable")]
+    {
+        let handle = app.clone();
+        crate::balloon::show(title, body, move || open(&handle, &target))
+    }
+    #[cfg(not(feature = "portable"))]
+    {
+        use tauri_winrt_notification::Toast;
+        let id = app.config().identifier.clone();
+        register_app_id(app, &id);
+        let handle = app.clone();
+        Toast::new(&id)
+            .title(title)
+            .text1(body)
+            .on_activated(move |_| {
+                open(&handle, &target);
+                Ok(())
+            })
+            .show()
+            .map_err(|e| format!("Windows nu a afișat notificarea ({e})."))
+    }
 }
 
 #[cfg(not(windows))]
@@ -156,7 +163,7 @@ pub fn notify(app: &AppHandle, title: &str, body: &str, target: Target) -> Resul
     Ok(())
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, not(feature = "portable")))]
 fn register_app_id(app: &AppHandle, id: &str) {
     use windows_sys::Win32::System::Registry::{RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ};
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -169,11 +176,25 @@ fn register_app_id(app: &AppHandle, id: &str) {
             unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), REG_SZ, value.as_ptr().cast(), (value.len() * 2) as u32) };
         };
         set("DisplayName", "NewsRO");
-        if let Ok(dir) = app.path().app_data_dir() {
-            let icon = dir.join("notification.png");
+        if let Ok(places) = crate::place::places(app) {
+            let icon = places.data.join("notification.png");
             if std::fs::write(&icon, include_bytes!("../icons/128x128.png")).is_ok() {
                 set("IconUri", &icon.display().to_string());
             }
         }
     });
+}
+
+/// Portable 1.1 registered a name for its notifications and removed it when closing. If Windows
+/// was shut down first, the name is still there: remove it. Nothing is ever written.
+pub fn forget_app_id(app: &AppHandle) {
+    #[cfg(windows)]
+    if crate::place::PORTABLE {
+        use windows_sys::Win32::System::Registry::{RegDeleteTreeW, HKEY_CURRENT_USER};
+        let key: Vec<u16> = format!("Software\\Classes\\AppUserModelId\\{}", app.config().identifier).encode_utf16().chain([0]).collect();
+        // SAFETY: the key is a NUL-terminated UTF-16 buffer that outlives the call.
+        unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, key.as_ptr()) };
+    }
+    #[cfg(not(windows))]
+    let _ = app;
 }

@@ -8,8 +8,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod alerts;
+#[cfg(feature = "portable")]
+mod balloon;
 mod commands;
 mod editorial;
+mod place;
 mod extras;
 mod personal;
 mod power;
@@ -24,7 +27,6 @@ use std::sync::Arc;
 use newsro_core::service::{Engine, EngineConfig, THUMBNAIL_FOLDER};
 use newsro_core::maintenance::{CacheMaintenanceService, Trigger};
 use newsro_core::research::Command;
-use newsro_core::store::Store;
 use tauri::{Emitter, Manager, WindowEvent};
 
 pub struct AppState {
@@ -118,6 +120,21 @@ fn commands() -> Commands {
 }
 
 fn main() {
+    place::watch_for_panics();
+    if !place::ready() {
+        return;
+    }
+    let mut context = tauri::generate_context!();
+    if place::PORTABLE {
+        // Its own identity, so it can run next to an installed NewsRO.
+        context.config_mut().identifier = "ro.newsro.portable".into();
+        // The portable app is meant for managed computers: SmartScreen stays on there.
+        for window in &mut context.config_mut().app.windows {
+            if let Some(args) = &mut window.additional_browser_args {
+                *args = args.replace("msSmartScreenProtection,", "");
+            }
+        }
+    }
     let commands = commands();
     tauri::Builder::default()
         // Launching NewsRO.exe again focuses the running window instead of a second WebView2.
@@ -129,38 +146,8 @@ fn main() {
         .register_asynchronous_uri_scheme_protocol("thumb", protocols::thumb)
         .register_asynchronous_uri_scheme_protocol("media", protocols::media)
         .setup(|app| {
-            let data = app.path().app_data_dir()?;
-            let cache = app.path().app_cache_dir()?;
-            std::fs::create_dir_all(&data)?;
-            let store = Arc::new(Store::open(&data.join("newsro.sqlite")).map_err(|e| e.to_string())?);
-            let engine = Arc::new(Engine::new(store.clone(), Some(&cache), EngineConfig::default()));
-            engine.reload_sources();
-            let alert_settings = store.alert_settings();
-            // WebView2 profile caches (HTTP, code, GPU shader): transient, trimmed by maintenance.
-            let ebwebview = app.path().app_local_data_dir()?.join("EBWebView").join("Default");
-            let web = ["Cache", "Code Cache", "GPUCache"].iter().map(|d| ebwebview.join(d)).collect();
-            let maintenance = Arc::new(CacheMaintenanceService::new(store.clone(), Some(cache.join(THUMBNAIL_FOLDER)), web, Some(cache)));
-            app.manage(extras::PendingBackup::default());
-            app.manage(AppState {
-                engine,
-                maintenance,
-                research: research::Research::default(),
-                extend_cancel: Arc::new(AtomicBool::new(false)),
-                hydration_epoch: AtomicU64::new(0),
-                video_active: AtomicBool::new(false),
-                last_alert_check: AtomicI64::new(0),
-            });
-            // Launch + 5 s, low priority: never competes with the first feed load.
-            let handle = app.handle().clone();
-            tauri::async_runtime::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-                run_maintenance(&handle, Trigger::Launch);
-            });
-            alerts::update_tray(app.handle(), &alert_settings)?;
-            alerts::spawn_background_checks(app.handle().clone());
-            if let Some(window) = app.get_webview_window("main") {
-                webview::configure(&window);
-                let _ = window.show();
+            if let Err(e) = start(app) {
+                place::give_up(&e.to_string());
             }
             Ok(())
         })
@@ -209,8 +196,52 @@ fn main() {
             }
             commands(invoke)
         })
-        .run(tauri::generate_context!())
-        .expect("NewsRO failed to start");
+        .build(context)
+        .expect("NewsRO failed to start")
+        .run(|_, _| {});
+}
+
+/// Opens the database, starts the services and shows the window.
+fn start(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+    let places = place::places(app.handle())?;
+    let (data, cache) = (places.data.clone(), places.cache.clone());
+    std::fs::create_dir_all(&data)?;
+    place::prepare_temp(&places)?;
+    alerts::forget_app_id(app.handle());
+    let store = Arc::new(place::open_store(&places)?);
+    let engine = Arc::new(Engine::new(store.clone(), Some(&cache), EngineConfig::default()));
+    engine.reload_sources();
+    let alert_settings = store.alert_settings();
+    // WebView2 profile caches (HTTP, code, GPU shader): transient, trimmed by maintenance.
+    let ebwebview = places.web.join("EBWebView").join("Default");
+    let web = ["Cache", "Code Cache", "GPUCache"].iter().map(|d| ebwebview.join(d)).collect();
+    let maintenance = Arc::new(CacheMaintenanceService::new(store.clone(), Some(cache.join(THUMBNAIL_FOLDER)), web, Some(cache)));
+    app.manage(extras::PendingBackup::default());
+    app.manage(AppState {
+        engine,
+        maintenance,
+        research: research::Research::default(),
+        extend_cancel: Arc::new(AtomicBool::new(false)),
+        hydration_epoch: AtomicU64::new(0),
+        video_active: AtomicBool::new(false),
+        last_alert_check: AtomicI64::new(0),
+    });
+    // Launch + 5 s, low priority: never competes with the first feed load.
+    let handle = app.handle().clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        run_maintenance(&handle, Trigger::Launch);
+    });
+    alerts::update_tray(app.handle(), &alert_settings)?;
+    alerts::spawn_background_checks(app.handle().clone());
+    let mut window = tauri::WebviewWindowBuilder::from_config(app.handle(), &app.config().app.windows[0])?;
+    if place::PORTABLE {
+        window = window.data_directory(places.web.clone());
+    }
+    let window = place::with_temp(places.temp.as_deref(), || window.build())?;
+    webview::configure(&window);
+    let _ = window.show();
+    Ok(())
 }
 
 /// Minimized ⇄ restored: suspend or resume background work and the WebView2 renderer.

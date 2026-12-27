@@ -2,8 +2,8 @@
 // DevTools protocol and checks each feature. Usage: node smoke.mjs <NewsRO.exe> <output dir>
 // Port 9333 is opened by a machine policy that build-windows.yml sets, not by the app.
 import { spawn, spawnSync } from 'node:child_process';
-import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { chromium } from 'playwright-core';
 
 const [exe, out] = process.argv.slice(2);
@@ -54,6 +54,9 @@ const powershell = (script) => { const r = spawnSync('powershell.exe', ['-NoProf
 const windowShown = () => powershell(`Add-Type -Namespace N -Name W -MemberDefinition '[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowW(IntPtr c, string t); [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);'; [N.W]::IsWindowVisible([N.W]::FindWindowW([IntPtr]::Zero, 'NewsRO'))`) === 'True';
 /** What the X button does. taskkill may pick another window of the process. */
 const closeWindow = () => powershell(`Add-Type -Namespace N -Name C -MemberDefinition '[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowW(IntPtr c, string t); [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr h, uint m, IntPtr w, IntPtr l);'; [N.C]::PostMessageW([N.C]::FindWindowW([IntPtr]::Zero, 'NewsRO'), 16, [IntPtr]::Zero, [IntPtr]::Zero)`);
+const registered = () => spawnSync('reg', ['query', 'HKCU\\Software\\Classes\\AppUserModelId\\ro.newsro.portable']).status === 0;
+/** Types a path into the open or save window that Windows shows for NewsRO, and confirms it. */
+const answerDialog = (path) => powershell(`Add-Type -AssemblyName System.Windows.Forms; Add-Type -Namespace N -Name D -MemberDefinition '[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowW(string c, IntPtr t); [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);'; for ($i = 0; $i -lt 50; $i++) { $h = [N.D]::FindWindowW('#32770', [IntPtr]::Zero); if ($h -ne [IntPtr]::Zero) { break }; Start-Sleep -Milliseconds 200 }; if ($h -eq [IntPtr]::Zero) { 'no window' } else { Start-Sleep 2; [void][N.D]::SetForegroundWindow($h); [Windows.Forms.SendKeys]::SendWait('${path}{ENTER}'); Start-Sleep 2; 'answered' }`);
 const invoke = (cmd, args = {}) => page.evaluate(([c, a]) => window.__TAURI__.core.invoke(c, a), [cmd, args]);
 function need(ok, message) { if (!ok) throw new Error(message); }
 
@@ -182,6 +185,27 @@ await check('Briefing', async () => {
   return `${await page.locator('.brief-item').count()} items`;
 });
 
+// Before the searches: after three deep ones in a minute ProTV asks test machines for its check.
+for (const [year, address] of [
+  [2019, 'https://stirileprotv.ro/show-buzz/entertainment/vedeta-care-a-furat-toate-privirile-la-festivalul-de-film-de-la-cannes.html'],
+  [2021, 'https://stirileprotv.ro/stiri/actualitate/tragedie-pe-drumul-european-584-in-apropiere-de-braila-doi-barbati-si-au-pierdut-viata.html'],
+]) {
+  await check(`ProTV report from ${year} plays`, async () => {
+    await page.keyboard.press('Control+Shift+O');
+    await page.fill('#link-address', address);
+    await page.click('#sheet .btn.primary');
+    await page.waitForFunction((u) => state.reader?.content && state.reader.article.url.includes(u), address.split('/').at(-1), { timeout: 30000 });
+    try {
+      need(await page.locator('#play-btn').count(), 'no video found on the page');
+      await page.click('#play-btn');
+      const ran = await page.waitForFunction(() => document.querySelector('#player video')?.currentTime > 1, null, { timeout: 25000 }).then(() => true, () => false);
+      await shot(`protv-${year}`);
+      need(ran, (await page.locator('#player iframe').count()) ? "outlet's player shown instead" : `did not start: ${await page.textContent('#video-note')}`);
+      return 'native player';
+    } finally { await closeReader(); }
+  }, { required: false });
+}
+
 /** Fills the search box and waits until the archives were read as far as this search goes. */
 async function searchFor(text) {
   await page.keyboard.press('Control+k');
@@ -228,34 +252,6 @@ await check('Everything a journalist signed', async () => {
   await shot('autor');
   need(r.found > 20, told(r));
   return told(r);
-}, { required: false });
-
-await check('Old ProTV reports play', async () => {
-  // The oldest reports of the journalist just searched.
-  await page.selectOption('#search-sort', 'oldest');
-  await page.waitForFunction(() => search.sort === 'oldest' && search.data?.articles.length, null, { timeout: 20000 });
-  await sleep(1500);
-  const old = await page.evaluate(() => search.data.articles.filter((a) => a.source === 'protv' && a.hasVideo).slice(0, 4));
-  need(old.length, 'no old report with video');
-  const why = [];
-  let played = 0;
-  for (const a of old) {
-    await page.evaluate((x) => { remember(x); openArticle(x.id); }, a);
-    await page.waitForFunction(() => state.reader?.content, null, { timeout: 20000 });
-    let how = 'no video found on the page';
-    if (await page.locator('#play-btn').count()) {
-      await page.click('#play-btn');
-      const ran = await page.waitForFunction(() => document.querySelector('#player video')?.currentTime > 1, null, { timeout: 20000 }).then(() => true, () => false);
-      how = ran ? 'plays' : (await page.locator('#player iframe').count()) ? "outlet's player shown" : `did not start: ${await page.textContent('#video-note')}`;
-      played += ran;
-    }
-    why.push(`${new Date(a.publishedAt).getUTCFullYear()} ${how}`);
-    await shot('protv-vechi');
-    await closeReader();
-    await sleep(400);
-  }
-  need(played, why.join('; '));
-  return why.join('; ');
 }, { required: false });
 
 await check('Leaving the search ends it', async () => {
@@ -320,6 +316,11 @@ await check('Statistics, source health and picking for the press review', async 
   await page.click('#page .row');
   need(await page.isEnabled('[data-review="csv"]'), 'nothing was picked');
   await shot('revista-presei');
+  const csv = join(resolve(out), 'revista-presei.csv');
+  await page.click('[data-review="csv"]');
+  const said = answerDialog(csv);
+  need(existsSync(csv), `the file was not saved: ${said}`);
+  need(readFileSync(csv).subarray(0, 3).equals(Buffer.from([0xef, 0xbb, 0xbf])), 'Excel would not see the diacritics');
   await page.click('#pick-done');
   return `${healthy} healthy outlets`;
 });
@@ -403,6 +404,21 @@ await check('Folder gathers matching stories', async () => {
   return page.textContent('#view-subtitle');
 });
 
+await check('Backup file is written and read back', async () => {
+  const file = join(resolve(out), 'copie-de-rezerva.json');
+  const begin = (cmd) => page.evaluate((c) => { window.answer = null; window.__TAURI__.core.invoke(c).then((r) => { window.answer = { r }; }, (e) => { window.answer = { e: String(e) }; }); }, cmd);
+  const end = () => page.waitForFunction(() => window.answer, null, { timeout: 15000 }).then((h) => h.jsonValue());
+  await begin('export_backup');
+  answerDialog(file);
+  const written = await end();
+  need(existsSync(file) && written.r, `not written: ${JSON.stringify(written)}`);
+  await begin('choose_backup');
+  answerDialog(file);
+  const read = await end();
+  need(read.r?.contents, `not read: ${JSON.stringify(read)}`);
+  return read.r.contents;
+});
+
 await check('Notification reaches Windows', async () => {
   await view('settings');
   await page.click('#al-on');
@@ -410,10 +426,12 @@ await check('Notification reaches Windows', async () => {
   await page.keyboard.press('Enter');
   await page.waitForSelector('[data-al-remove="guvern"]');
   await page.click('#al-test');
-  await sleep(3000);
+  await sleep(1500);
   await shot('alerte');
-  const list = powershell(`[void][Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]; [Windows.UI.Notifications.ToastNotificationManager]::History.GetHistory('ro.newsro.windows') | ForEach-Object { $_.Content.GetXml() }`);
-  need(list.includes('Alertele NewsRO'), list.slice(0, 200) || 'the notification list is empty');
+  // Test machines draw no banner (Do not disturb): the interface says whether Windows took it.
+  const said = await page.evaluate(() => document.body.innerText);
+  need(said.includes('Alerta de probă a fost trimisă'), 'Windows refused the notification');
+  need(!registered(), 'the notification needed a name in the registry');
 });
 
 await check('With background alerts, closing hides the window and opening brings it back', async () => {
@@ -444,6 +462,14 @@ await check('Saved article and settings survive a restart', async () => {
 
 await check('No errors inside the interface', async () => { need(!errors.length, errors.slice(0, 5).join(' | ')); });
 await quit().catch(() => {});
+
+await check('Nothing is left outside the portable folder', () => {
+  for (const part of ['newsro.sqlite', 'cache/thumbs', 'cache/sitemaps', 'web/EBWebView', 'temp']) need(existsSync(join(dirname(exe), 'data', part)), `${part} is not next to NewsRO.exe`);
+  for (const base of [process.env.APPDATA, process.env.LOCALAPPDATA]) {
+    for (const id of ['ro.newsro.portable', 'ro.newsro.windows']) need(!existsSync(join(base, id)), `${base}\\${id} exists`);
+  }
+  need(!registered(), 'a name is in the registry');
+});
 finish();
 
 function finish() {

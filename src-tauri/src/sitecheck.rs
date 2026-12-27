@@ -49,7 +49,7 @@ pub async fn open_site_check(app: AppHandle, source: String) -> Result<(), Strin
     let url = url::Url::parse(source.home()).map_err(|e| e.to_string())?;
     // WebView2 shares one browser process per profile, so both windows need the same arguments.
     let args = app.config().app.windows.first().and_then(|w| w.additional_browser_args.clone()).unwrap_or_default();
-    WebviewWindowBuilder::new(&app, LABEL, WebviewUrl::External(url))
+    let mut builder = WebviewWindowBuilder::new(&app, LABEL, WebviewUrl::External(url))
         .title(format!("{}: treci verificarea dacă apare. Știrile se preiau când se încarcă pagina principală.", source.display_name()))
         .inner_size(1040.0, 780.0)
         .center()
@@ -58,8 +58,14 @@ pub async fn open_site_check(app: AppHandle, source: String) -> Result<(), Strin
             if payload.event() == PageLoadEvent::Finished && is_homepage(payload.url(), source) {
                 read_headlines(&window, source);
             }
-        })
-        .build()
+        });
+    // Portable build: this second window shares the main window's profile inside NewsRO-Date, so
+    // nothing is written to %LOCALAPPDATA% and both windows run in one WebView2 process.
+    let places = crate::place::places(&app).map_err(|e| e.to_string())?;
+    if crate::place::PORTABLE {
+        builder = builder.data_directory(places.web);
+    }
+    crate::place::with_temp(places.temp.as_deref(), || builder.build())
         .map(|_| ())
         .map_err(|e| format!("Fereastra nu s-a putut deschide ({e})."))
 }

@@ -10,6 +10,13 @@ authors.workspace = true
 name = "NewsRO"
 path = "src/main.rs"
 
+[features]
+default = ["portable"]
+# Everything (database, pictures, WebView2 profile) stays in a folder next to NewsRO.exe.
+portable = []
+# The installed app's notifications: `--no-default-features --features installed`.
+installed = ["dep:tauri-winrt-notification"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
@@ -27,7 +34,7 @@ percent-encoding = "2"
 chrono = { version = "0.4", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
-tauri-winrt-notification = "0.8.1"
+tauri-winrt-notification = { version = "0.8.1", optional = true }
 webview2-com = "0.39"
 windows-core = "0.62"
-windows-sys = { version = "0.61", features = ["Win32_System_Power", "Win32_System_Registry", "Win32_Foundation", "Win32_System_SystemInformation", "Wdk_System_SystemServices"] }
+windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_System_Power", "Win32_System_Registry", "Win32_Foundation", "Win32_System_SystemInformation", "Wdk_System_SystemServices"] }
