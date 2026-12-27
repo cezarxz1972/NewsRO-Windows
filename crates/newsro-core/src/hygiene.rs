@@ -145,12 +145,12 @@ pub fn clean_listing_title(raw: &str) -> String {
 
 const PROMO_FRAGMENTS: &[&str] = &[
     "google-play", "googleplay", "google_play", "play-store", "playstore", "play_store", "app-store", "app_store", "appstore",
-    "apple-store", "applestore", "get-it-on", "getiton", "get_it_on", "appgallery", "app-gallery", "badge", "placeholder", "sprite",
+    "apple-store", "applestore", "get-it-on", "getiton", "get_it_on", "appgallery", "app-gallery", "badge", "sprite",
     "favicon", "store-btn", "download-app", "descarca-aplicatia", "no-image", "noimage", "no_image", "default-image", "default_image",
-    // HotNews's cards for a story without a picture: a file named only after its size, and its logo.
-    "/1200x630.",
-    "/hotnews.jpg",
 ];
+/// What an outlet shares for a story without a picture of its own: Știrile ProTV's card, HotNews's (a
+/// file named only after its size or after the site) and Digi24's, which stands behind its gateway.
+const OUTLET_CARDS: &[&str] = &["placeholder", "stirileprotv-og", "/1200x630.", "/hotnews.jpg", "/bin/images/digi24"];
 const PROMO_TOKENS: &[&str] = &["logo", "logos", "avatar", "avatars", "icon", "icons", "ico", "huawei", "spacer"];
 const STORE_STEMS: &[&str] = &["google", "apple", "huawei", "android", "ios"];
 
@@ -161,7 +161,10 @@ pub fn is_promo_image(value: &str) -> bool {
         return true;
     }
     let path = url::Url::parse(value).map(|u| u.path().to_lowercase()).unwrap_or_else(|_| lower.clone());
-    if PROMO_FRAGMENTS.iter().any(|f| path.contains(f)) {
+    if PROMO_FRAGMENTS.iter().chain(OUTLET_CARDS).any(|f| path.contains(f)) {
+        return true;
+    }
+    if crate::image_identity::original_path(value).is_some_and(|original| OUTLET_CARDS.iter().any(|f| original.contains(f))) {
         return true;
     }
     if path.split(|c: char| !c.is_alphanumeric()).any(|w| PROMO_TOKENS.contains(&w)) {

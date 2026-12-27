@@ -67,6 +67,7 @@ pub mod service;
 pub mod side_index;
 pub mod signoff;
 pub mod sitemap_cache;
+pub mod staff_line;
 pub mod stats;
 pub mod stemmer;
 pub mod store;

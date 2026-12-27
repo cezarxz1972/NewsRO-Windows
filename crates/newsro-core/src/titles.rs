@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use rusqlite::params;
 use serde::Serialize;
 
+use crate::archive::is_digi24_show;
 use crate::dates::now_ms;
 use crate::model::{Article, Precision, Source};
 use crate::parse::{make_article, ArticleInput};
@@ -138,7 +139,8 @@ impl TitleArchive {
                 let found = rows.flatten().filter_map(|(number, published, precise, address, title)| {
                     let source = *SOURCES.get(usize::try_from(number).ok()?)?;
                     let url = if address.starts_with('/') { site(source).1 + &address } else { address };
-                    (query.subsites.is_empty() || subsites::contains(&url, &query.subsites)).then(|| {
+                    let is_wanted = !is_digi24_show(&url) && (query.subsites.is_empty() || subsites::contains(&url, &query.subsites));
+                    is_wanted.then(|| {
                         let title = if title.is_empty() { title_from_slug(&url) } else { title };
                         let mut a = make_article(ArticleInput { url: &url, title, summary: String::new(), image_url: None, published_at: published * 1000, source, raw_category: None, author: None });
                         a.precision = Some(match precise {

@@ -5,11 +5,11 @@
 //! | Outlet     | First                                    | Then                                               |
 //! |------------|------------------------------------------|----------------------------------------------------|
 //! | HotNews    | WordPress REST, the day's window         | the day's own sitemap                              |
-//! | Digi24     | news sitemap (last two days)             | monthly sitemap and ids                            |
+//! | Digi24     | news sitemap (last two days)             | monthly sitemap                                    |
 //! | ProTV      | "Ultimele știri", opened at the day      | monthly sitemap (2017 on), then saved copies       |
-//! | Observator | news sitemap (last 36 hours)             | numbered sitemaps, found by binary search, and ids |
+//! | Observator | news sitemap (last 36 hours)             | numbered sitemaps, binary search, then story pages |
 //! | Agerpres   | weekday digest `/stirile-zilei/<n>`      | its sections, opened at the day                    |
-//! | Kanal D    | news sitemap (last 36 hours)             | yearly or per-section sitemaps and ids             |
+//! | Kanal D    | news sitemap (last 36 hours)             | yearly or per-section sitemaps, then story pages   |
 //!
 //! A past day an outlet gave whole is remembered (`Store::archived_day`): opened again, it comes
 //! from the index, without a request.
@@ -17,7 +17,7 @@
 //! Every other answer, also a refusal, holds for ten minutes, as do at most four parsed sitemaps:
 //! changing the outlets, the time of day or the day asks for nothing twice.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -27,16 +27,18 @@ use tokio::sync::watch;
 
 use crate::archive::{self, ArchiveStatus, SitemapEntry};
 use crate::dates::CalendarDay;
+use crate::extract::extract_page_meta;
 use crate::feed::{feed_articles, parse_feed};
 use crate::gate::clock;
 use crate::id_range;
-use crate::model::{Article, Source};
+use crate::model::{Article, Precision, Source};
 use crate::net::{telling_waits, OnWait};
 use crate::parse::wordpress_articles;
 use crate::plan::AGERPRES_SECTIONS;
 use crate::protv;
 use crate::protv_archive::{ProTvArchive, Wanted};
 use crate::reader::{Fetch, Refusal};
+use crate::resolver::canonical_link;
 use crate::sitemap_cache::Validators;
 use crate::store::Store;
 use crate::text::counted;
@@ -49,9 +51,14 @@ const KEPT_SITEMAPS: usize = 4;
 const KEPT_ANSWERS: usize = 18;
 /// Stepping quickly from day to day asks nobody until it settles.
 const SETTLE: Duration = Duration::from_millis(250);
-/// Știrile ProTV may ask for a pause in the middle of a day; Agerpres wants a second between pages.
+/// Știrile ProTV may ask for a pause in the middle of a day.
 const PROTV_LIMIT: Duration = Duration::from_secs(480);
-const AGERPRES_LIMIT: Duration = Duration::from_secs(75);
+/// Agerpres wants a second between pages, and the files of Observator and Kanal D leave stories
+/// whose own page has to be opened (`DayArchive::confirm`).
+const PAGES_LIMIT: Duration = Duration::from_secs(75);
+/// Most pages opened to date one outlet's stories of a day, and how many at once.
+const CONFIRMED_LIMIT: usize = 60;
+const CONFIRMED_AT_ONCE: usize = 4;
 
 /// One outlet's progress: every batch it finds, then its final status.
 #[derive(Debug, Clone)]
@@ -140,6 +147,10 @@ impl DayBox {
         if !batch.is_empty() {
             self.tell(batch, None);
         }
+    }
+
+    fn ids(&self) -> HashSet<String> {
+        lock(&self.found).position.keys().cloned().collect()
     }
 
     /// Everything the outlet has for the day, in place of what was found before: a story can turn
@@ -248,7 +259,7 @@ impl DayArchive {
     fn limit_of(&self, source: Source) -> Duration {
         match source {
             Source::Protv => PROTV_LIMIT.max(self.limit),
-            Source::Agerpres => AGERPRES_LIMIT.max(self.limit),
+            Source::Agerpres | Source::Observator | Source::Kanald => PAGES_LIMIT.max(self.limit),
             _ => self.limit,
         }
     }
@@ -294,7 +305,7 @@ impl DayArchive {
     async fn read_outlet(&self, source: Source, day: CalendarDay, now: i64, stop: &Stop, on_update: OnUpdate) -> DayAnswer {
         select(Box::pin(tokio::time::sleep(SETTLE)), Box::pin(stop.wait())).await;
         if stop.is_asked() {
-            return DayAnswer { source, articles: Vec::new(), status: ArchiveStatus::Partial { count: 0 } };
+            return DayAnswer { source, articles: Vec::new(), status: ArchiveStatus::Stopped { count: 0 } };
         }
         let found = Arc::new(DayBox { day, source, on_update: on_update.clone(), found: Mutex::default() });
         let waits: OnWait = {
@@ -305,7 +316,7 @@ impl DayArchive {
         let ending = match select(Box::pin(work), Box::pin(stop.wait())).await {
             Either::Left((Ok(ending), _)) => Some(ending),
             Either::Left((Err(_), _)) => None,
-            Either::Right(_) => Some(Some(ArchiveStatus::Partial { count: 0 })),
+            Either::Right(_) => Some(Some(ArchiveStatus::Stopped { count: 0 })),
         };
         let (articles, is_listed) = {
             let mut found = lock(&found.found);
@@ -313,8 +324,7 @@ impl DayArchive {
         };
         let count = articles.len();
         let status = match ending {
-            // Stopped.
-            Some(Some(ArchiveStatus::Partial { .. })) => ArchiveStatus::Partial { count },
+            Some(Some(ArchiveStatus::Stopped { .. })) => ArchiveStatus::Stopped { count },
             Some(Some(explained)) if articles.is_empty() => explained,
             Some(None) if articles.is_empty() => ArchiveStatus::Empty,
             Some(Some(ArchiveStatus::Failed)) => ArchiveStatus::Partial { count },
@@ -346,7 +356,7 @@ impl DayArchive {
         let starts = |first: CalendarDay, text: &str| (day < first).then(|| ArchiveStatus::Unavailable { reason: format!("arhiva publică începe în {text}") });
         match source {
             Source::Hotnews => self.hotnews(day, now, found).await,
-            Source::Digi24 => match starts(archive::digi24_first_day(), "iunie 2012") {
+            Source::Digi24 => match starts(archive::digi24_first_day(), "septembrie 2012") {
                 None => {
                     let mut files = vec![archive::digi24_sitemap_url(day)];
                     if archive::is_recent(day, now) {
@@ -436,15 +446,80 @@ impl DayArchive {
     /// news sitemap as well, so there any file will do.
     async fn files(&self, urls: Vec<String>, day: CalendarDay, now: i64, source: Source, found: &DayBox) -> Ending {
         let needed = if archive::is_recent(day, now) { 1 } else { urls.len() };
-        let mut loaded = 0;
+        let (mut loaded, mut doubtful) = (0, Vec::new());
         let files: Vec<_> = urls.iter().map(|url| self.sitemap(url).boxed()).collect();
         let mut files = futures::stream::iter(files).buffer_unordered(4);
         while let Some(file) = files.next().await {
             let Some(entries) = file else { continue };
             loaded += 1;
-            found.add(tokio::task::spawn_blocking(move || id_range::stories_of(&entries, day, source)).await.unwrap_or_default());
+            let listed = tokio::task::spawn_blocking(move || id_range::listed(&entries, day, source)).await.unwrap_or_default();
+            found.add(listed.sure);
+            doubtful.extend(listed.doubtful);
         }
-        (loaded < needed).then_some(ArchiveStatus::Failed)
+        if loaded == 0 {
+            return Some(ArchiveStatus::Failed);
+        }
+        let is_settled = self.confirm(doubtful, day, source, now, found).await;
+        (loaded < needed || !is_settled).then_some(ArchiveStatus::Failed)
+    }
+
+    /// Stories an outlet's files leave in doubt (`id_range::listed`): each is dated by its own page,
+    /// and shown only when that says this day. The others are filed under their own day, and those
+    /// the site no longer has under none. Returns whether every one of them is settled.
+    async fn confirm(&self, doubtful: Vec<Article>, day: CalendarDay, source: Source, now: i64, found: &DayBox) -> bool {
+        let mut seen = found.ids();
+        // Earlier versions indexed such stories under the estimated day.
+        let mut estimated = self.store.articles_on(day, source).unwrap_or_default();
+        estimated.retain(|a| a.precision == Some(Precision::Day));
+        let mut open: Vec<Article> = doubtful.into_iter().chain(estimated).filter(|a| seen.insert(a.id.clone())).collect();
+        for stranger in open.extract_if(.., |a| !archive::is_article_url(&a.url, source)) {
+            let _ = self.store.forget_day(&stranger.id);
+        }
+        // Pages read before.
+        let _ = self.store.apply_known(&mut open);
+        found.add(open.extract_if(.., |a| a.has_exact_time()).collect());
+        if open.is_empty() {
+            return true;
+        }
+        // Advertising last.
+        open.sort_by_key(|a| a.is_noise);
+        let mut is_settled = open.len() <= CONFIRMED_LIMIT;
+        open.truncate(CONFIRMED_LIMIT);
+        found.tell(Vec::new(), Some(if open.len() == 1 { "data exactă a unei știri".into() } else { format!("data exactă a {}", counted(open.len(), "știre", "știri")) }));
+        let looks: Vec<_> = open.into_iter().map(|story| self.dated_by_its_page(story, now).boxed()).collect();
+        let mut looks = futures::stream::iter(looks).buffer_unordered(CONFIRMED_AT_ONCE);
+        while let Some(look) = looks.next().await {
+            match look {
+                Ok(story) => found.add(story.into_iter().collect()),
+                Err(_) => is_settled = false,
+            }
+        }
+        is_settled
+    }
+
+    /// The story with the date its page gives, on whatever day it falls; None when the site no longer
+    /// has it, or its address leads to a page without a date (a section, another story).
+    async fn dated_by_its_page(&self, mut story: Article, now: i64) -> Result<Option<Article>, Refusal> {
+        let page = match self.fetch.page(&story.url).await {
+            Ok(data) => {
+                let url = story.url.clone();
+                let read = move || {
+                    let html = String::from_utf8_lossy(&data);
+                    let is_other = canonical_link(&html).and_then(|own| id_range::story_id(&own)).is_some_and(|id| Some(id) != id_range::story_id(&url));
+                    Some(extract_page_meta(&html, &url)).filter(|page| page.published.is_some() && !is_other)
+                };
+                tokio::task::spawn_blocking(read).await.ok().flatten()
+            }
+            Err(Refusal::Status(404 | 410)) => None,
+            Err(refusal) => return Err(refusal),
+        };
+        // The estimate says nothing any more.
+        let _ = self.store.forget_day(&story.id);
+        let Some(page) = page else { return Ok(None) };
+        story.precision = Some(Precision::Unknown);
+        let mut story = [story];
+        let _ = self.store.upsert_articles_at(&mut story, now);
+        Ok(self.store.record_page(&story[0].id, &page.into(), now).ok().flatten())
     }
 
     /// A file read less than ten minutes ago is still good; after that only a change is asked for.
@@ -514,8 +589,10 @@ impl DayArchive {
                 None => is_whole = false,
             }
         }
-        found.add(tokio::task::spawn_blocking(move || id_range::stories_of(&entries, day, Source::Observator)).await.unwrap_or_default());
-        failed(is_whole)
+        let listed = tokio::task::spawn_blocking(move || id_range::listed(&entries, day, Source::Observator)).await.unwrap_or_default();
+        found.add(listed.sure);
+        let is_settled = self.confirm(listed.doubtful, day, Source::Observator, now, found).await;
+        failed(is_whole && is_settled)
     }
 
     /// A new file starts every few weeks; the app may stay open for that long.

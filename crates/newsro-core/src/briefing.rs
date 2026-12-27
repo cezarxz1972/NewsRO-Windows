@@ -399,6 +399,8 @@ pub struct DailyBriefing {
     pub story_count: usize,
     /// Outlets that did not answer: an empty Briefing says nothing about them.
     pub silent: Vec<Source>,
+    /// Those of them that the person stopped.
+    pub stopped: Vec<Source>,
     /// The chosen outlets by name; None for all of them.
     pub scope: Option<String>,
     /// Stories of this window in each part of the Știrile ProTV site.
@@ -560,6 +562,7 @@ impl DailyBriefingBuilder {
             generated_at: now,
             story_count,
             silent: Vec::new(),
+            stopped: Vec::new(),
             scope: scope.title(),
             subsite_counts: subsites::counts(in_window),
             is_loading: false,

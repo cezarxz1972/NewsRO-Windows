@@ -1053,9 +1053,7 @@ impl Engine {
         self.last_read.lock().unwrap_or_else(|e| e.into_inner()).insert(a.id.clone(), now_ms());
         let url = a.url.clone();
         let meta = tokio::task::spawn_blocking(move || extract_page_meta(&html, &url)).await.ok()?;
-        let author = meta.author.as_deref().and_then(crate::author::normalize_author);
-        let page = crate::store::Hydrated { author, published: meta.published, modified: meta.modified, title: meta.title, summary: meta.summary, image: meta.image, has_video: Some(meta.has_video), video_duration: meta.video_duration };
-        let updated = self.store.record_page(&a.id, &page, now_ms()).ok().flatten();
+        let updated = self.store.record_page(&a.id, &meta.into(), now_ms()).ok().flatten();
         Some(updated.unwrap_or_else(|| a.clone()))
     }
 

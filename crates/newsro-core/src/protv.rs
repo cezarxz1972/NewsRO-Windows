@@ -342,7 +342,7 @@ impl Volume {
                     raw_category: None,
                     author: None,
                 });
-                a.precision = Some(if known.is_some() { Precision::Day } else { Precision::Unknown });
+                a.precision = Some(if known.is_some() { e.precision(source) } else { Precision::Unknown });
                 a
             })
             .collect()

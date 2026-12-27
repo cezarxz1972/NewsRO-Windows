@@ -1,9 +1,10 @@
 //! Which stories of a sitemap belong to a day when its dates are those of the last edit.
 //!
 //! The outlets' story ids grow with time (Digi24 `-2633479`, Observator `-670311.html`, Kanal D
-//! `-20552473`, HotNews `-1537427`; Știrile ProTV has none). The ids of the stories dated on a day
-//! bracket those edited later, which are kept with a day instead of a time; an old story saved again
-//! on that day stands far from the others and is left out.
+//! `-20552473`, HotNews `-1537427`; Știrile ProTV has none), but they are given when writing begins:
+//! of 336 stories edited later whose id falls among a day's, a third had appeared on another day
+//! (Dec 2026). So ids only tell which stories are in doubt; their own page decides
+//! (`DayArchive::confirm`).
 
 use std::collections::HashSet;
 use std::sync::LazyLock;
@@ -90,32 +91,71 @@ fn article(entry: &SitemapEntry, published: i64, precision: Precision, source: S
     a
 }
 
+/// What a file says about one day.
+#[derive(Debug, Default)]
+pub struct Listed {
+    /// Dated by the file itself.
+    pub sure: Vec<Article>,
+    /// Maybe of the day: their own page tells. Until then they carry an estimated time.
+    pub doubtful: Vec<Article>,
+}
+
 /// The stories of `day` in a file of many days.
-pub fn stories_of(entries: &[SitemapEntry], day: CalendarDay, source: Source) -> Vec<Article> {
-    let candidates: Vec<(&SitemapEntry, Option<i64>)> = entries.iter().filter(|e| is_article_url(&e.url, source)).map(|e| (e, story_id(&e.url))).collect();
-    let mut known: Vec<(i64, i64)> = candidates.iter().filter_map(|(e, id)| Some(((*id)?, e.date.filter(|d| day.contains(*d))?))).collect();
-    let Some((low, high)) = band(&known.iter().map(|k| k.0).collect::<Vec<_>>()) else {
-        return articles_from_entries(entries, day, source);
+///
+/// Digi24's files give the time of publication, so their dates are all there is to it. (Stories
+/// written days ahead, one in 25, carry far lower ids than the day's; checked Dec 2026.)
+///
+/// Observator and Kanal D give the last edit. The day's own ids (`band`) show which stories edited
+/// later may belong to it, and which ones dated on it are old and were only saved again.
+pub fn listed(entries: &[SitemapEntry], day: CalendarDay, source: Source) -> Listed {
+    let dated = articles_from_entries(entries, day, source);
+    if source == Source::Digi24 {
+        return Listed { sure: dated, doubtful: Vec::new() };
+    }
+    let mut own: Vec<(i64, i64)> = dated.iter().filter_map(|a| Some((story_id(&a.url)?, a.published_at))).collect();
+    own.sort_unstable();
+    let Some((low, high)) = band(&own.iter().map(|k| k.0).collect::<Vec<_>>()) else {
+        // Kanal D's own dates were weighed against their neighbours already (`settle_last_edits`).
+        return if source == Source::Kanald { Listed { sure: dated, doubtful: Vec::new() } } else { Listed { sure: Vec::new(), doubtful: dated } };
     };
-    known.retain(|(id, _)| (low..=high).contains(id));
-    known.sort_unstable();
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    for (entry, id) in candidates {
-        let on_day = entry.date.filter(|d| day.contains(*d));
-        let dated = match (id, on_day) {
-            (Some(id), _) if !(low..=high).contains(&id) => None,
-            (_, Some(at)) => Some((at, entry.precision())),
-            // Dated before the day: it belongs to an earlier one.
-            (Some(_), None) if entry.date.is_some_and(|d| d < day.start()) => None,
-            (Some(id), None) => Some((between(id, &known, day), Precision::Day)),
-            (None, None) => None,
-        };
-        if let Some((at, precision)) = dated.filter(|_| seen.insert(canonical(&entry.url))) {
-            out.push(article(entry, at, precision, source));
+    own.retain(|(id, _)| (low..=high).contains(id));
+    let late = if source == Source::Kanald { HashSet::new() } else { edited_late(&own, day) };
+    let mut seen: HashSet<String> = dated.iter().map(|a| a.id.clone()).collect();
+    let mut found = Listed::default();
+    for mut story in dated {
+        match story_id(&story.url).filter(|id| !(low..=high).contains(id) || late.contains(id)) {
+            Some(id) if !story.has_exact_time() => {
+                (story.published_at, story.precision) = (between(id, &own, day), Some(Precision::Day));
+                found.doubtful.push(story);
+            }
+            _ => found.sure.push(story),
         }
     }
-    out
+    for entry in entries {
+        let Some(id) = story_id(&entry.url).filter(|id| (low..=high).contains(id)) else { continue };
+        // Dated before the day: it had appeared by then.
+        if !entry.is_publication && entry.date.is_none_or(|d| d >= day.next_start()) && is_article_url(&entry.url, source) && seen.insert(canonical(&entry.url)) {
+            found.doubtful.push(article(entry, between(id, &own, day), Precision::Day, source));
+        }
+    }
+    found
+}
+
+/// Stories dated over an hour after a higher id, one from before nine in the morning: they were
+/// edited then, and may have appeared the evening before. So may those edited in the night (14 of 24
+/// checked had). `known` is sorted by id.
+fn edited_late(known: &[(i64, i64)], day: CalendarDay) -> HashSet<i64> {
+    const HOUR: i64 = 3_600_000;
+    let (night, morning) = (day.at_hour(3), day.at_hour(9));
+    let mut late = HashSet::new();
+    let mut earliest = i64::MAX;
+    for &(id, at) in known.iter().rev() {
+        if at < night || (earliest < morning && at - earliest > HOUR) {
+            late.insert(id);
+        }
+        earliest = earliest.min(at);
+    }
+    late
 }
 
 /// A file that holds one day only (HotNews): every story belongs to it, whatever its last edit.
@@ -127,7 +167,7 @@ pub fn stories_of_day_file(entries: &[SitemapEntry], day: CalendarDay, source: S
         .iter()
         .filter(|e| is_article_url(&e.url, source) && seen.insert(canonical(&e.url)))
         .map(|e| match (e.date.filter(|d| day.contains(*d)), story_id(&e.url)) {
-            (Some(at), _) => article(e, at, e.precision(), source),
+            (Some(at), _) => article(e, at, e.precision(source), source),
             (None, Some(id)) => article(e, between(id, &known, day), Precision::Day, source),
             (None, None) => article(e, day.noon(), Precision::Day, source),
         })
@@ -171,6 +211,33 @@ mod tests {
         assert_eq!(again, &file[..]);
         assert!(lists_last_edits("https://cdn.knd.ro/media/sitemaps/kanald.ro/sitemap_2022.xml.gz"));
         assert!(!lists_last_edits("https://www.digi24.ro/sitemaps/sitemap-articles-2014-05.xml"));
+    }
+
+    /// Observator: eight stories two hours apart, and the given others.
+    fn listed_with(others: &[(i64, i64)]) -> Listed {
+        let day = CalendarDay::new(2023, 12, 5).unwrap();
+        let own = (0..8).map(|n| (542_000 + n * 10, day.at_hour(8 + n as u32 * 2)));
+        let entries: Vec<SitemapEntry> = own
+            .chain(others.iter().copied())
+            .map(|(id, at)| SitemapEntry { url: format!("https://observatornews.ro/social/o-stire-din-arhiva-{id}.html"), date: Some(at), is_publication: false, title: None, image_url: None })
+            .collect();
+        listed(&entries, day, Source::Observator)
+    }
+
+    #[test]
+    fn a_morning_edit_after_higher_ids_may_be_from_the_evening_before() {
+        let day = CalendarDay::new(2023, 12, 5).unwrap();
+        let minutes = |hour: u32, minutes: i64| day.at_hour(hour) + minutes * 60_000;
+        let doubtful = |others: &[(i64, i64)]| {
+            let found = listed_with(others);
+            assert_eq!(found.sure.len() + found.doubtful.len(), 8 + others.len());
+            assert!(found.doubtful.iter().all(|a| a.precision == Some(Precision::Day)));
+            found.doubtful.iter().filter_map(|a| story_id(&a.url)).collect::<Vec<_>>()
+        };
+        assert_eq!(doubtful(&[(541_990, minutes(10, 46)), (541_995, minutes(15, 50))]), [541_990, 541_995]);
+        // An edit in the afternoon of a story numbered among the afternoon's says nothing of the kind.
+        assert_eq!(doubtful(&[(542_045, minutes(21, 50))]), [0; 0]);
+        assert_eq!(doubtful(&[(541_990, minutes(0, 28))]), [541_990]);
     }
 
     #[test]

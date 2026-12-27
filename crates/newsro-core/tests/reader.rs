@@ -116,3 +116,90 @@ fn page_dates_without_a_zone_or_seconds() {
         assert_eq!(story.published_at, Some(expected), "{stamp}");
     }
 }
+
+// ---------- Old pages ----------
+
+fn digi24(body: &str, head: &str) -> ExtractedArticle {
+    let body = format!(
+        "<div class=\"entry data-app-meta-article\"><p>Echipa din Oradea s-a impus pe terenul adversarilor prin golurile marcate în prima repriză și în prelungiri, din penalti.</p>\
+         <p>În urma victoriei, echipa a urcat pe locul zece în clasament, la egalitate de puncte cu formația din Cluj, și se pregătește acum să primească vizita celor de la Mediaș.</p>{body}</div>"
+    );
+    read("https://www.digi24.ro/regional/digi24-oradea/fotbal-victorie-in-deplasare-453226", head, "", &body)
+}
+
+fn paragraphs(story: &ExtractedArticle) -> Vec<&str> {
+    story.blocks.iter().filter_map(|b| if let Block::Paragraph { text } = b { Some(text.as_str()) } else { None }).collect()
+}
+
+#[test]
+fn digi24s_local_desks_sign_in_the_last_line() {
+    for (line, author) in [
+        ("<p>Redactor: Nicolae Mihalcea<br>Editor web: Adrian Laboș</p>", "Nicolae Mihalcea"),
+        ("<p>Reporter: Anca Deac<br>Operator: Constantin Gheorghiţă<br>Editor web: Adrian Laboş</p>", "Anca Deac"),
+        ("<p><em>Reporter: Claudiu Loghin / Operator: Mihai Stan</em></p>", "Claudiu Loghin"),
+        ("<p>Reporter: Marius Ţuca</p><p>Operator: Liviu Hagiu</p><p>Editor web: Dana Costache</p>", "Marius Ţuca"),
+        ("<p>Reporteri: Ana-Maria Pop, Ion Ene</p>", "Ana-Maria Pop, Ion Ene"),
+        ("<p>Reporter: Ionuţ Preda<br>Editor web: Călin Moga<br>Car Digi Oradea</p>", "Ionuţ Preda"),
+        ("<p>Editor web: Dana Costache</p>", "Dana Costache"),
+    ] {
+        let story = digi24(line, "");
+        assert_eq!(story.author.as_deref(), Some(author), "{line}");
+        assert_eq!(paragraphs(&story).len(), 2, "{line}: {:?}", paragraphs(&story));
+        assert!(!paragraphs(&story).concat().contains(author));
+        assert_eq!(newsro_core::extract::extract_author(&format!("<html><body>{line}</body></html>"), "https://www.digi24.ro/regional/x-453226").as_deref(), Some(author));
+    }
+}
+
+#[test]
+fn an_interviews_questions_name_nobody_and_stay() {
+    for line in [
+        "Reporter: Unde ai lucrat?", "Reporter: Praf, căldură, salopetă, bocanci. Nu e greu?", "Reporter: A fost o coproducție?", "Reporter: Da.",
+        "Reprezentant firmă: Nu pot să vă spun.", "Autor: angie (Angela Burza)",
+    ] {
+        let story = digi24(&format!("<p>{line}</p>"), "");
+        assert_eq!(story.author, None, "{line}");
+        assert_eq!(paragraphs(&story).last(), Some(&line));
+    }
+    assert!(newsro_core::staff_line::staff("Video: Balada pescarului").is_none());
+}
+
+#[test]
+fn the_editors_initials_under_a_signed_story_do_not_replace_its_reporter() {
+    let story = digi24(
+        "<div class=\"author-meta\"><a href=\"/autor/toma-petcu\">Toma Petcu</a></div><p>Editor : <a href=\"/autor/georgiana-marina\">G.M.</a></p>",
+        "<script type=\"application/ld+json\">{\"@type\":\"NewsArticle\",\"author\":{\"@type\":\"Person\",\"name\":\"Toma Petcu\"}}</script>",
+    );
+    assert_eq!(story.author.as_deref(), Some("Toma Petcu"));
+}
+
+#[test]
+fn headlines_of_other_stories_are_not_the_storys_text() {
+    let link = "<a href=\"/stiri/actualitate/o-alta-stire-453100\">Declarația martorului care a anunțat primul Departamentul de Urgență</a>";
+    let story = digi24(
+        &format!("<h3>{link}</h3><h2>Ce urmează pentru echipă</h2><p>Următorul meci se joacă peste o săptămână.</p><p><strong>Citeşte şi:</strong></p><p><strong>{link}</strong></p><p>{link}</p><p>Biletele se pun în vânzare luni.</p>"),
+        "",
+    );
+    let headings: Vec<&str> = story.blocks.iter().filter_map(|b| if let Block::Heading { text } = b { Some(text.as_str()) } else { None }).collect();
+    assert_eq!(headings, ["Ce urmează pentru echipă"]);
+    assert_eq!(paragraphs(&story)[2..], ["Următorul meci se joacă peste o săptămână.", "Biletele se pun în vânzare luni."]);
+    // Without that line, a paragraph that is only a link is a sentence of the story.
+    assert_eq!(paragraphs(&digi24(&format!("<p>{link}</p>"), "")).last(), Some(&"Declarația martorului care a anunțat primul Departamentul de Urgență"));
+}
+
+#[test]
+fn an_outlets_own_card_is_not_the_storys_picture() {
+    let gateway = "https://s.iw.ro/gateway/g/ZmlsZVNvdXJjZT1odHRwcyUzQSUyRiUy/Rnd3dy5kaWdpMjQucm8lMkZzdGF0aWMl/MkZ0aGVtZS1yZXBvJTJGYmluJTJGaW1h/Z2VzJTJGZGlnaTI0LXJvLnBuZyZ3PTEy/MDAmaD02MzAmemM9MSZoYXNoPTMyOTg3/N2FkNmU5OGJkNmM2YzhhMWUyMzlmOWNkMDYw.thumb.jpg";
+    for card in [gateway, "https://hotnews.ro/wp-content/uploads/2024/04/hotnews.jpg"] {
+        assert!(newsro_core::hygiene::is_promo_image(card), "{card}");
+        assert_eq!(digi24("", &format!("<meta property=\"og:image\" content=\"{card}\">")).lead_image, None);
+    }
+    assert!(!newsro_core::hygiene::is_promo_image("https://hotnews.ro/wp-content/uploads/2024/04/protest-hotnews.jpg"));
+}
+
+#[test]
+fn a_story_of_one_sentence_is_shown_whole() {
+    let text = "Iata ca si stalpii se pot odihni din cand in cand. Multumim primariei, vecinilor cu scara si, mai ales, vantului de marti, care a avut rabdare pana cand ultimul cablu a fost legat la loc.";
+    let html = format!("<html><head><meta property=\"og:title\" content=\"Stalpii de pe strada\"></head><body><div class=\"article-single-content\"><p id=\"1\"><strong>{text}</strong></p></div></body></html>");
+    let story = extract_article(&html, "https://hotnews.ro/stalpii-de-pe-strada-noastra-1642007", "", "Iata ca si stalpii se pot odihni din cand in cand. Multumim primariei…");
+    assert_eq!(story.blocks, [p(text)]);
+}

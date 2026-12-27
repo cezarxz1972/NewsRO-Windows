@@ -204,6 +204,8 @@ async function connectionReturned() {
   if (state.wasOffline) return;
   await invoke('network_returned').catch(() => {});
   atRest(() => { for (const p of lostPictures.splice(0)) if (p.at.isConnected) p.again(); });
+  dayPages().forEach(retryMissing);
+  retryOutlets();
   if (!state.failed.size && !state.latest?.failed.length) return;
   loadFeed(true);
   if (state.latest) loadLatest();

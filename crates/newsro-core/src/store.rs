@@ -14,6 +14,7 @@ use std::sync::Mutex;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 use serde::Serialize;
 
+use crate::extract::PageMeta;
 use crate::dates::{now_ms, CalendarDay};
 use crate::period::Period;
 use crate::model::{Article, Block, Category, ExtractedArticle, ExtractionMethod, Precision, Source};
@@ -98,6 +99,14 @@ pub struct Hydrated {
     /// Whether the page carries the story's own video (None: not looked at), and its seconds.
     pub has_video: Option<bool>,
     pub video_duration: Option<u32>,
+}
+
+impl From<PageMeta> for Hydrated {
+    fn from(page: PageMeta) -> Hydrated {
+        let author = page.author.as_deref().and_then(crate::author::normalize_author);
+        let PageMeta { published, modified, title, summary, image, has_video, video_duration, .. } = page;
+        Hydrated { author, published, modified, title, summary, image, has_video: Some(has_video), video_duration }
+    }
 }
 
 /// What a search of the local index is limited to.

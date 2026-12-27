@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use futures::future::BoxFuture;
 use newsro_core::dates::CalendarDay;
 use newsro_core::day_archive::Stop;
+use newsro_core::edition::Again;
 use newsro_core::gate::PACED_BURST;
 use newsro_core::model::{Article, Precision, Source};
 use newsro_core::net::Http;
@@ -121,7 +122,7 @@ async fn main() {
         let query = Engine::detect_date(&day).expect("a day such as 2012-07-29");
         watched.asked.lock().unwrap().clear();
         let started = Instant::now();
-        let found = engine.date_archive(&query, &[source], &[], &Stop::never(), |_| ()).await;
+        let found = engine.date_archive(&query, &[source], &Again::default(), &Stop::never(), |_| ()).await;
         let seconds = started.elapsed().as_secs();
         let asked = std::mem::take(&mut *watched.asked.lock().unwrap());
         let count = |part: &str| asked.iter().filter(|u| u.contains(part)).count();

@@ -97,9 +97,11 @@ function openPartsMenu(anchor, ids, countsNow, onChange, group = null) {
 
 let lastReading = 0;
 const readings = new Map();
-const isFailure = (status) => ['failed', 'partial', 'refused'].includes(status?.state);
+const isFailure = (status) => ['failed', 'partial', 'stopped', 'refused'].includes(status?.state);
 /** Outlets to ask again: those that did not answer, or not to the end. */
 const unfinished = (p) => p.data?.briefing?.silent ?? Object.keys(p.data?.statuses ?? {}).filter((s) => isFailure(p.data.statuses[s]));
+/** Those of them that "Oprește" ended: only "Reîncearcă" asks them again. */
+const stoppedIn = (p) => p.data?.briefing?.stopped ?? Object.keys(p.data?.statuses ?? {}).filter((s) => p.data.statuses[s].state === 'stopped');
 
 function stopReading(p) {
   if (!p.reading) return;
@@ -133,24 +135,43 @@ async function readDay(p, command, args, draw) {
   p.reading = null;
   // The computer went to sleep in the meantime: the day goes on where it was left.
   p.mustGoOn = !!found.data?.isInterrupted;
+  if (!p.mustGoOn) p.stopped = stoppedIn(p);
+  if (p.mustRetry) retryMissing(p);
 }
 
 const onDay = ({ token, data }) => readings.get(token)?.(data);
 
-function goOn(p) {
-  if (!p.mustGoOn) return;
-  p.mustGoOn = false;
-  p.ask?.(unfinished(p));
+/** What is asked of Rust about a day already on screen. */
+const again = (p, fresh) => ({ fresh, stopped: p.stopped ?? [] });
+
+function askMissing(p) {
+  p.mustGoOn = p.mustRetry = false;
+  const missing = unfinished(p).filter((s) => !p.stopped?.includes(s));
+  if (missing.length) p.ask(missing);
 }
 
+/** "Reîncearcă" and F5: also what was stopped. */
+function askFresh(p, sources) {
+  p.stopped = [];
+  p.ask(sources);
+}
+
+/** Online again: outlets that did not answer are asked once more, after the day is read if it still is. */
+function retryMissing(p) {
+  p.mustRetry = !!p.reading || !!p.mustGoOn;
+  // Today's Briefing is made of the feed, which is read again on its own.
+  if (!p.mustRetry && !(p === state.briefing && briefingDay() === isoDay(Date.now()))) askMissing(p);
+}
+
+const dayPages = () => [state.briefing, state.edition, search.day];
 /** The computer is awake again. */
-const goOnReading = () => [state.briefing, state.edition, search.day].forEach(goOn);
+const goOnReading = () => dayPages().filter((p) => p.mustGoOn).forEach(askMissing);
 
 /** What was read no longer answers the question: the answer still on its way is dropped too. */
 function forget(p) {
   stopReading(p);
   clearTimeout(p.timer);
-  Object.assign(p, { reading: null, data: null, error: null, isAsked: false, mustGoOn: false });
+  Object.assign(p, { reading: null, data: null, error: null, isAsked: false, mustGoOn: false, mustRetry: false, stopped: [] });
 }
 
 /** Asks once, a moment later when several outlets are picked in a row. */
@@ -203,7 +224,7 @@ const briefingDay = () => state.briefing.day ?? isoDay(Date.now());
 
 function askBriefing(fresh) {
   const b = state.briefing;
-  const question = { day: b.day, period: b.period, sources: [...b.sources], subsites: [...b.parts], fresh };
+  const question = { day: b.day, period: b.period, sources: [...b.sources], subsites: [...b.parts], again: again(b, fresh) };
   return readDay(b, 'get_briefing', { question }, () => { if (state.view === 'briefing') render(); });
 }
 
@@ -252,7 +273,7 @@ const firstShown = 120;
 function askEdition(fresh) {
   const e = state.edition;
   resetHydration();
-  return readDay(e, 'date_archive', { query: e.day, sources: [...e.sources], fresh }, () => {
+  return readDay(e, 'date_archive', { query: e.day, sources: [...e.sources], again: again(e, fresh) }, () => {
     const all = (e.data?.stories ?? []).flatMap((s) => [s.lead, ...s.related]);
     const draw = () => { if (state.view === 'date') render(); };
     draw();
@@ -273,7 +294,7 @@ const editionArticles = () => (state.edition.data?.articles ?? []).filter((a) =>
 /** What outlets still say about a day that was read. */
 function dayNotes(statuses) {
   const of = (state) => Object.keys(statuses).filter((s) => statuses[s].state === state);
-  const failed = of('failed'), partial = of('partial');
+  const failed = of('failed'), partial = [...of('partial'), ...of('stopped')];
   const said = [
     failed.length ? `${failed.length === 1 ? 'Nu a răspuns' : 'Nu au răspuns'}: ${names(failed)}.` : '',
     partial.length ? `${partial.length === 1 ? 'Citită doar în parte' : 'Citite doar în parte'}: ${names(partial)}.` : '',
@@ -337,7 +358,7 @@ const dayOnScreen = () => ({ briefing: state.briefing, date: state.edition, sear
 /** F5: every outlet is asked again. */
 function reloadDay() {
   const p = dayOnScreen();
-  if (p) p.ask(p.sources.size ? [...p.sources] : SOURCE_IDS);
+  if (p) askFresh(p, p.sources.size ? [...p.sources] : SOURCE_IDS);
 }
 
 function bindDays() {
@@ -358,7 +379,7 @@ function bindDays() {
       case 'edition-next': setEdition(shiftDay(e.day, 1)); break;
       case 'edition-more': e.shown += 200; render(); break;
       case 'day-stop': stopReading(dayOnScreen()); break;
-      case 'page-retry': { const p = dayOnScreen(); p.ask(unfinished(p)); break; }
+      case 'page-retry': { const p = dayOnScreen(); askFresh(p, unfinished(p)); break; }
       default: break;
     }
   });

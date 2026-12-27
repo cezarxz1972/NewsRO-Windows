@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use newsro_core::briefing::{BriefingPeriod, BriefingScope, DailyBriefing};
 use newsro_core::dates::{now_ms, CalendarDay};
 use newsro_core::day_archive::{Stop, Stopper};
-use newsro_core::edition::DateArchiveResult;
+use newsro_core::edition::{Again, DateArchiveResult};
 use newsro_core::service::Engine;
 use newsro_core::subsites::{self, ProTvSubsite};
 use serde::Serialize;
@@ -136,13 +136,27 @@ fn tell<T: Clone + Serialize>(app: &AppHandle, token: u64, data: T) {
     let _ = app.emit("day", Progress { token, data: Found { data, is_interrupted: false } });
 }
 
-/// `fresh`: outlets asked again even though the day is known ("Reîncearcă").
 #[tauri::command]
-pub async fn date_archive(app: AppHandle, state: State<'_, AppState>, token: u64, query: String, sources: Option<Vec<String>>, fresh: Option<Vec<String>>) -> CmdResult<Found<DateArchiveResult>> {
+pub async fn date_archive(app: AppHandle, state: State<'_, AppState>, token: u64, query: String, sources: Option<Vec<String>>, again: Option<AskedAgain>) -> CmdResult<Found<DateArchiveResult>> {
     let query = Engine::detect_date(&query).ok_or("Data nu a fost recunoscută.")?;
     let turn = state.days.begin(token);
-    let data = state.engine.date_archive(&query, &self::sources(sources), &self::sources(fresh), &turn.stop, |found| tell(&app, token, found)).await;
+    let data = state.engine.date_archive(&query, &self::sources(sources), &again.unwrap_or_default().into(), &turn.stop, |found| tell(&app, token, found)).await;
     Ok(Found { data, is_interrupted: turn.end(&app) })
+}
+
+/// `fresh`: outlets asked again even though the day is known ("Reîncearcă"). `stopped`: those that
+/// "Oprește" ended, left as they are.
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
+pub struct AskedAgain {
+    fresh: Vec<String>,
+    stopped: Vec<String>,
+}
+
+impl From<AskedAgain> for Again {
+    fn from(again: AskedAgain) -> Again {
+        Again { fresh: sources(Some(again.fresh)), stopped: sources(Some(again.stopped)) }
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -163,12 +177,12 @@ pub struct BriefingQuestion {
     #[serde(default)]
     subsites: Vec<String>,
     #[serde(default)]
-    fresh: Vec<String>,
+    again: AskedAgain,
 }
 
 #[tauri::command]
 pub async fn get_briefing(app: AppHandle, state: State<'_, AppState>, token: u64, question: BriefingQuestion) -> CmdResult<Found<BriefingView>> {
-    let BriefingQuestion { day, period, sources, subsites, fresh } = question;
+    let BriefingQuestion { day, period, sources, subsites, again } = question;
     let day = match day {
         Some(text) => Engine::detect_date(&text).map(|q| q.day).ok_or("Data nu a fost recunoscută.")?,
         None => CalendarDay::containing(now_ms()),
@@ -180,7 +194,7 @@ pub async fn get_briefing(app: AppHandle, state: State<'_, AppState>, token: u64
         state.days.show(token, &briefing);
         BriefingView { markdown: briefing.markdown(), briefing }
     };
-    let data = state.engine.briefing(day, period, &scope, &self::sources(Some(fresh)), &turn.stop, |b| tell(&app, token, view(b))).await;
+    let data = state.engine.briefing(day, period, &scope, &again.into(), &turn.stop, |b| tell(&app, token, view(b))).await;
     Ok(Found { data: view(data), is_interrupted: turn.end(&app) })
 }
 

@@ -27,6 +27,11 @@ const selectedSources = () => [...search.sources];
 const searchArgs = () => ({ text: search.words, mode: search.mode, period: search.when.period, sort: search.sort, sources: selectedSources(), videoOnly: search.videoOnly, subsites: [...search.parts] });
 const steer = (command) => invoke('research_command', { token: search.token, command }).catch((e) => toast(String(e)));
 
+/** Online again: outlets that could not be read go on from where they were. */
+function retryOutlets() {
+  for (const { source, state: said } of search.data?.outlets ?? []) if (said === 'failed') steer({ kind: 'retry', source });
+}
+
 async function runSearch() {
   clearTimeout(searchDebounce);
   const query = $('#search-input').value.trim();
@@ -69,7 +74,7 @@ function takeText(read) {
 /** A typed day ("14 august 2023") opens the archives of that day. */
 function askTypedDay(fresh) {
   const { day } = search;
-  return readDay(day, 'date_archive', { query: search.query, sources: selectedSources(), fresh }, () => {
+  return readDay(day, 'date_archive', { query: search.query, sources: selectedSources(), again: again(day, fresh) }, () => {
     search.date = day.data ?? { ...search.date, error: day.error };
     if (state.view === 'search') render();
   });

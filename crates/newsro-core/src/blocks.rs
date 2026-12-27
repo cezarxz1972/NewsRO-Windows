@@ -201,6 +201,17 @@ fn is_bare_link(paragraph: ElementRef) -> bool {
     linked > 0 && text_of(paragraph).chars().count() <= linked + 3
 }
 
+/// A subheading that is only a link names another story.
+fn is_headline_link(heading: ElementRef, base: &str) -> bool {
+    static LINK: LazyLock<Selector> = LazyLock::new(|| selector("a[href]"));
+    let Some(link) = heading.select(&LINK).next() else { return false };
+    let (own, whole) = (text_of(link), text_of(heading));
+    let path = |url: &url::Url| url.path().to_string();
+    let Some(page) = url::Url::parse(base).ok() else { return false };
+    let leads_elsewhere = page.join(link.attr("href").unwrap_or_default()).is_ok_and(|target| target.has_host() && path(&target) != path(&page));
+    own.split_whitespace().count() >= 4 && own.chars().count() + 3 >= whole.chars().count() && leads_elsewhere
+}
+
 fn is_noise(text: &str) -> bool {
     is_boilerplate(text) || is_orphan_filler(text)
 }
@@ -261,6 +272,8 @@ impl Walk<'_> {
                 self.out.extend(text_blocks(&lines));
                 self.posts_in(child);
             }
+            // Up to eleven headlines of other stories in a row (Digi24, 2015).
+            "h2" | "h3" | "h4" if is_headline_link(child, self.base) => {}
             "h2" | "h3" | "h4" => self.push(text_of(child), |text| Block::Heading { text }),
             "blockquote" => {
                 self.push(text_of(child), |text| Block::Quote { text });
@@ -404,7 +417,11 @@ fn text_blocks(lines: &[String]) -> Vec<Block> {
     static BULLET: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[*•●▪■➤]\s*").unwrap());
     static BULLET_OR_DASH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[*•●▪■➤–-]\s*").unwrap());
     fn close(paragraph: &mut Vec<&str>, out: &mut Vec<Block>) {
-        let text = std::mem::take(paragraph).join(" ");
+        let lines = std::mem::take(paragraph);
+        if crate::staff_line::staff_of(&lines).is_some() {
+            return;
+        }
+        let text = lines.join(" ");
         if text.chars().count() > 1 && (is_related_label(&text) || !is_noise(&text)) {
             out.push(Block::Paragraph { text });
         }

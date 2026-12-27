@@ -4,7 +4,7 @@
 //! - HotNews: WordPress REST `wp-json/wp/v2/posts?after=…&before=…` (exact `date_gmt`, authors, images),
 //!   and one sitemap per day (`sitemap.xml?yyyy=2023&mm=12&dd=05`).
 //! - Digi24: a news sitemap (last two days) and monthly ones `/sitemaps/sitemap-articles-YYYY-MM.xml`
-//!   (June 2012 → now).
+//!   (September 2012 → now), whose `lastmod` is the time of publication.
 //! - Știrile ProTV: monthly sitemaps `/sitemap/YYYY.MM.xml` (2017 → now), `loc` + `lastmod` only.
 //! - Observator: `sitemap-news.php` (last 36 hours) and numbered `/o_cache/sitemap/sitemap_articole_N.xml`,
 //!   in the order of the stories' ids, found by binary search.
@@ -41,9 +41,9 @@ pub struct SitemapEntry {
 
 impl SitemapEntry {
     /// What `date` tells about the publication: a last edit only tells the day (the time comes
-    /// from the story's own page).
-    pub fn precision(&self) -> Precision {
-        if self.is_publication { Precision::Second } else { Precision::Day }
+    /// from the story's own page). Digi24 writes the time of publication there.
+    pub fn precision(&self, source: Source) -> Precision {
+        if self.is_publication || source == Source::Digi24 { Precision::Second } else { Precision::Day }
     }
 }
 
@@ -155,9 +155,17 @@ pub fn is_recent(day: CalendarDay, now: i64) -> bool {
     CalendarDay::containing(now).adding(-2) <= day
 }
 
-/// The first month Digi24 has a sitemap for (2012-03 answers 404).
+/// Its first files (June to mid-September 2012) name programmes, and a story a week.
 pub fn digi24_first_day() -> CalendarDay {
-    CalendarDay::new(2012, 6, 1).unwrap()
+    CalendarDay::new(2012, 9, 16).unwrap()
+}
+
+/// Digi24's month files of 2012–2018 also name every part of its programmes, national and regional:
+/// a quarter of the addresses, nearly all of them until September 2012. They now lead to the
+/// programme's own page, which has neither the part nor its date (Dec 2026).
+pub fn is_digi24_show(url: &str) -> bool {
+    Source::of_url(url) == Some(Source::Digi24)
+        && url::Url::parse(url).is_ok_and(|u| ["/emisiuni/", "/emisiuni-regionale/"].iter().any(|section| u.path().starts_with(section)))
 }
 
 pub fn kanald_first_day() -> CalendarDay {
@@ -380,7 +388,8 @@ pub fn is_article_url(url: &str, source: Source) -> bool {
     }
     match source {
         Source::Observator => path.ends_with(".html"),
-        Source::Digi24 | Source::Kanald => NUM_TAIL.is_match(path),
+        Source::Digi24 => NUM_TAIL.is_match(path) && !is_digi24_show(url),
+        Source::Kanald => NUM_TAIL.is_match(path),
         Source::Protv | Source::Agerpres | Source::Hotnews | Source::Custom(_) | Source::Web(_) => true,
     }
 }
@@ -397,7 +406,7 @@ pub fn articles_from_entries(entries: &[SitemapEntry], day: CalendarDay, source:
             }
             let title = e.title.clone().unwrap_or_else(|| title_from_slug(&e.url));
             let mut article = day_article(&e.url, title, e.image_url.clone(), date, source);
-            article.precision = Some(e.precision());
+            article.precision = Some(e.precision(source));
             Some(article)
         })
         .collect()
@@ -417,6 +426,7 @@ pub fn filter_to_day(articles: Vec<Article>, day: CalendarDay) -> Vec<Article> {
     articles
         .into_iter()
         .filter(|a| match url_day(&a.url) {
+            _ if is_digi24_show(&a.url) => false,
             Some(d) => d == day,
             // An unknown date is only when the story was found, not when it was published.
             None => a.has_verified_date() && day.contains(a.published_at),
@@ -431,8 +441,10 @@ pub enum ArchiveStatus {
     /// Still being read.
     Loading,
     Found { count: usize },
-    /// Some stories arrived, then the outlet ran out of time or was stopped ("Reîncearcă" goes on).
+    /// Some stories arrived, then the outlet ran out of time ("Reîncearcă" goes on).
     Partial { count: usize },
+    /// "Oprește" was pressed while it was read: only "Reîncearcă" asks it again.
+    Stopped { count: usize },
     Empty,
     /// Unreachable, out of time or unreadable.
     Failed,
@@ -445,7 +457,7 @@ pub enum ArchiveStatus {
 impl ArchiveStatus {
     /// Asking again may bring more.
     pub fn is_failure(&self) -> bool {
-        matches!(self, ArchiveStatus::Failed | ArchiveStatus::Partial { .. } | ArchiveStatus::Refused { .. })
+        matches!(self, ArchiveStatus::Failed | ArchiveStatus::Partial { .. } | ArchiveStatus::Stopped { .. } | ArchiveStatus::Refused { .. })
     }
 }
 
@@ -488,6 +500,18 @@ mod tests {
             HashSet::from(["ciolacu-lockheed-martin-f16-2633479", "rujeola-epidemie-nationala-2633400", "stire-in-utc-2633500"].map(String::from))
         );
         assert_eq!(articles.iter().find(|a| a.url.ends_with("2633500")).unwrap().title, "Stire in utc");
+    }
+
+    #[test]
+    fn parts_of_digi24s_programmes_never_stand_in_a_day() {
+        let d = day(2015, 5, 14);
+        let (show, story) = ("https://www.digi24.ro/emisiuni/pasaport-diplomatic/pasaport-diplomatic-cu-invitati-122960", "https://www.digi24.ro/stiri/actualitate/un-pasaport-diplomatic-pierdut-122970");
+        assert!(is_digi24_show(show) && is_digi24_show("https://www.digi24.ro/emisiuni-regionale/brasov/vocile-brasovului-393002"));
+        assert!(!is_article_url(show, Source::Digi24) && is_article_url(story, Source::Digi24));
+        let both = [show, story].map(|url| day_article(url, "Pașaport diplomatic".into(), None, d.noon(), Source::Digi24)).into();
+        assert_eq!(filter_to_day(both, d).iter().map(|a| a.url.as_str()).collect::<Vec<_>>(), [story]);
+        // Another outlet's section of that name is its own matter.
+        assert!(!is_digi24_show("https://stirileprotv.ro/emisiuni/romania-te-iubesc/x.html"));
     }
 
     #[test]

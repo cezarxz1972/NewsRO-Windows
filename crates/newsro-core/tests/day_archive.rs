@@ -7,12 +7,16 @@ use std::time::Duration;
 
 use futures::future::BoxFuture;
 use newsro_core::archive::{self, ArchiveStatus};
+use newsro_core::briefing::{BriefingPeriod, BriefingScope};
 use newsro_core::dates::{to_local, CalendarDay};
 use newsro_core::day_archive::{progress_line, slowest, DayAnswer, DayArchive, DayUpdate, Stop, Stopper};
+use newsro_core::edition::Again;
 use newsro_core::id_range::story_id;
-use newsro_core::model::{Article, Category, Source};
+use newsro_core::model::{Article, Category, Precision, Source};
+use newsro_core::net::Http;
 use newsro_core::protv_archive::ProTvArchive;
 use newsro_core::reader::{ArchiveReader, Fetch, Refusal};
+use newsro_core::service::{Engine, EngineConfig, Fetchers};
 use newsro_core::store::Store;
 
 fn day(year: i32, month: u32, day: u32) -> CalendarDay {
@@ -50,17 +54,19 @@ fn hotnews_day() -> String {
     ])
 }
 
-/// One later edit inside the day's run of ids, and an old story saved again that day.
+/// Publication times; ids are given when writing begins. Two parts of programmes.
 fn digi24_month() -> String {
     urlset(&[
         ("https://www.digi24.ro/stiri/actualitate/stire-de-luni-2600090", "2023-12-04T22:10:00+02:00"),
         ("https://www.digi24.ro/stiri/actualitate/guvernul-a-adoptat-bugetul-2600100", "2023-12-05T08:00:00+02:00"),
         ("https://www.digi24.ro/stiri/externe/summit-la-bruxelles-2600110", "2023-12-05T10:00:00+02:00"),
-        ("https://www.digi24.ro/stiri/actualitate/articol-editat-ulterior-2600115", "2024-01-10T09:00:00+02:00"),
+        ("https://www.digi24.ro/stiri/actualitate/scris-marti-aparut-joi-2600115", "2023-12-07T09:00:00+02:00"),
         ("https://www.digi24.ro/stiri/actualitate/sanatate/ministerul-sanatatii-campanie-2600120", "2023-12-05T12:00:00+02:00"),
         ("https://www.digi24.ro/stiri/actualitate/educatie/bacalaureat-2024-calendar-2600130", "2023-12-05T15:00:00+02:00"),
         ("https://www.digi24.ro/stiri/sport/fotbal-meci-2600140", "2023-12-05T21:00:00+02:00"),
-        ("https://www.digi24.ro/stiri/actualitate/articol-vechi-resalvat-1200000", "2023-12-05T11:00:00+02:00"),
+        ("https://www.digi24.ro/stiri/actualitate/scris-cu-zile-inainte-2590000", "2023-12-05T11:00:00+02:00"),
+        ("https://www.digi24.ro/emisiuni/pasaport-diplomatic/pasaport-diplomatic-5-decembrie-2600125", "2023-12-05T13:00:00+02:00"),
+        ("https://www.digi24.ro/emisiuni-regionale/brasov/vocile-brasovului/vocile-brasovului-5-decembrie-2600126", "2023-12-05T13:05:00+02:00"),
         ("https://www.digi24.ro/stiri/actualitate/stire-de-miercuri-2600150", "2023-12-06T07:00:00+02:00"),
     ])
 }
@@ -117,6 +123,14 @@ fn observator_december() -> String {
     ])
 }
 
+/// A story's page, with the time it appeared.
+fn page(published: &str) -> String {
+    format!(
+        "<html><head><title>Titlul de pe pagina știrii</title><meta property=\"og:title\" content=\"Titlul de pe pagina știrii\">\
+         <script type=\"application/ld+json\">{{\"@type\":\"NewsArticle\",\"datePublished\":\"{published}\"}}</script></head><body><h1>Titlul de pe pagina știrii</h1></body></html>"
+    )
+}
+
 fn path_of(day: CalendarDay) -> String {
     format!("/{:04}/{:02}/{:02}/", day.year, day.month, day.day)
 }
@@ -158,6 +172,8 @@ struct Web {
     also: Option<(&'static str, Answer)>,
     asked: Arc<Mutex<Vec<String>>>,
     is_offline: Arc<AtomicBool>,
+    /// Answers "too busy" to addresses that hold this.
+    busy: Option<&'static str>,
 }
 
 impl Web {
@@ -169,7 +185,7 @@ impl Web {
         if self.refusal.is_some() {
             return Err(Refusal::BrowserCheck);
         }
-        if self.is_offline.load(Ordering::SeqCst) {
+        if self.is_offline.load(Ordering::SeqCst) || self.busy.is_some_and(|part| url.contains(part)) {
             return Err(Refusal::Status(503));
         }
         if let Some((_, answer)) = self.also.filter(|(start, _)| url.starts_with(start)) {
@@ -192,6 +208,8 @@ impl Web {
             "https://cdn.knd.ro/media/sitemaps/kanald.ro/sitemap_2023.xml.gz" => {
                 return Ok(std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/sitemap_kanald_2023.xml.gz")).unwrap());
             }
+            "https://observatornews.ro/sanatate/gripa-epidemie-542015.html" => page("2023-12-05T10:45:00+02:00"),
+            "https://observatornews.ro/social/a-doua-zi-542050.html" => page("2023-12-06T07:30:00+02:00"),
             _ if url.starts_with("https://hotnews.ro/wp-json") => return Err(Refusal::Status(400)),
             _ => {
                 if let Some(page) = url.strip_prefix("https://agerpres.ro/politic/").and_then(|p| p.parse().ok()) {
@@ -273,16 +291,119 @@ async fn hotnews_posts_win_over_the_addresses_of_the_day_and_later_edits_stay() 
 }
 
 #[tokio::test]
-async fn ids_tell_later_edits_from_old_stories_saved_again() {
-    let answers = read(&Web::default(), historical(), &[Source::Digi24, Source::Observator]).await;
-    let digi = &of(&answers, Source::Digi24).articles;
-    assert_eq!(ids(digi), [2_600_100, 2_600_110, 2_600_115, 2_600_120, 2_600_130, 2_600_140]);
-    let edited = digi.iter().find(|a| a.url.ends_with("2600115")).unwrap();
-    // Between 10:00 (2600110) and 12:00 (2600120), and never shown as an exact time.
-    assert_eq!(edited.published_at, historical().at_hour(11));
-    assert!(!edited.has_exact_time());
+async fn digi24s_files_give_the_time_of_publication_whatever_the_id() {
+    let web = Web::default();
+    let answers = read(&web, historical(), &[Source::Digi24]).await;
+    let digi = &answers[0].articles;
+    assert_eq!(ids(digi), [2_590_000, 2_600_100, 2_600_110, 2_600_120, 2_600_130, 2_600_140]);
+    assert!(digi.iter().all(|a| a.has_exact_time()));
     assert_eq!(digi.iter().find(|a| a.url.ends_with("2600120")).unwrap().category, Category::Sanatate);
-    assert_eq!(ids(&of(&answers, Source::Observator).articles), [542_000, 542_010, 542_015, 542_020, 542_030, 542_040]);
+    assert_eq!(web.asked("").len(), 1, "no page is opened to date a story");
+}
+
+#[tokio::test]
+async fn observators_later_edits_are_dated_by_their_page() {
+    let answers = read(&Web::default(), historical(), &[Source::Observator]).await;
+    assert_eq!(ids(&answers[0].articles), [542_000, 542_010, 542_015, 542_020, 542_030, 542_040]);
+    let edited = answers[0].articles.iter().find(|a| a.url.contains("542015")).unwrap();
+    assert!(edited.has_exact_time());
+    assert_eq!(edited.title, "Titlul de pe pagina știrii");
+    assert_eq!(answers[0].status, ArchiveStatus::Found { count: 6 });
+}
+
+// ---------- Stories an outlet's files leave in doubt ----------
+
+fn observator_story(id: i64) -> String {
+    format!("https://observatornews.ro/social/o-stire-din-arhiva-{id}.html")
+}
+
+/// Eight stories of the day, two hours apart, and the given others.
+fn observator_day(others: &[(i64, &str)]) -> String {
+    let own = (0..8).map(|n| (542_000 + n * 10, format!("2023-12-05T{:02}:00:00+02:00", 8 + n * 2)));
+    let all: Vec<(String, String)> = own.chain(others.iter().map(|(id, at)| (*id, at.to_string()))).map(|(id, at)| (observator_story(id), at)).collect();
+    urlset(&all.iter().map(|(url, at)| (url.as_str(), at.as_str())).collect::<Vec<_>>())
+}
+
+/// Observator with one file, and the pages of some stories; the others are gone.
+fn observator_site(file: String, pages: &[(i64, &str)]) -> Web {
+    let index = "<sitemapindex><sitemap><loc>https://observatornews.ro/o_cache/sitemap/sitemap_articole_1.xml</loc></sitemap></sitemapindex>";
+    let mut only = HashMap::from([(archive::OBSERVATOR_INDEX.to_string(), index.to_string()), ("https://observatornews.ro/o_cache/sitemap/sitemap_articole_1.xml".to_string(), file)]);
+    only.extend(pages.iter().map(|(id, published)| (observator_story(*id), page(published))));
+    Web { only: Some(only), ..Web::default() }
+}
+
+fn own_ids(others: &[i64]) -> Vec<i64> {
+    let mut all: Vec<i64> = (0..8).map(|n| 542_000 + n * 10).chain(others.iter().copied()).collect();
+    all.sort_unstable();
+    all
+}
+
+#[tokio::test]
+async fn an_id_among_the_days_is_not_a_date() {
+    let file = observator_day(&[
+        (542_015, "2023-12-08T10:00:00+02:00"),
+        (542_025, "2023-12-07T12:00:00+02:00"),
+        (542_035, "2024-01-01T12:00:00+02:00"),
+        (530_000, "2023-12-05T11:00:00+02:00"),
+        (529_000, "2023-12-05T12:00:00+02:00"),
+    ]);
+    let pages = [
+        (542_015, "2023-12-05T10:30:00+02:00"),
+        (542_025, "2023-12-07T11:59:00+02:00"),
+        (530_000, "2023-12-02T09:00:00+02:00"),
+        (529_000, "2023-12-05T12:00:00+02:00"),
+    ];
+    let (web, kept) = (observator_site(file, &pages), store());
+    // An earlier version had put two of them, and one the file no longer names, under this day.
+    let mut estimated: Vec<Article> = [542_025, 542_035, 542_045]
+        .map(|id| {
+            let url = observator_story(id);
+            let input = newsro_core::parse::ArticleInput { url: &url, title: "O știre din arhivă".into(), summary: String::new(), image_url: None, published_at: historical().at_hour(11), source: Source::Observator, raw_category: None, author: None };
+            Article { precision: Some(Precision::Day), ..newsro_core::parse::make_article(input) }
+        })
+        .into();
+    kept.upsert_articles_at(&mut estimated, now()).unwrap();
+    let archive = archive_of(&web, &kept, Duration::from_secs(20));
+    let updates: Arc<Mutex<Vec<DayUpdate>>> = Arc::default();
+    let sink = updates.clone();
+    let answers = archive.read(historical(), &[Source::Observator], &[], now(), &Stop::never(), Arc::new(move |u| sink.lock().unwrap().push(u))).await;
+    // Written ahead (529000) and edited later (542015): both appeared that day.
+    assert_eq!(ids(&answers[0].articles), own_ids(&[529_000, 542_015]));
+    assert_eq!(answers[0].status, ArchiveStatus::Found { count: 10 });
+    {
+        let updates = updates.lock().unwrap();
+        assert_eq!(ids(&updates[0].articles), own_ids(&[]), "the certain ones do not wait for the pages");
+        assert!(updates.iter().any(|u| u.note.as_deref() == Some("data exactă a 6 știri")));
+    }
+    // What a page said is kept: the others are filed under their own day, or under none.
+    let on = |day| ids(&kept.articles_on(day, Source::Observator).unwrap());
+    assert_eq!(on(historical()), own_ids(&[529_000, 542_015]));
+    assert_eq!(on(day(2023, 12, 7)), [542_025]);
+    // The whole day comes from the index now, and "Reîncearcă" opens only what had no page.
+    let asked = web.asked("").len();
+    let (archive, web) = (&archive, &web);
+    let again = |fresh: &'static [Source]| async move { archive.read(historical(), &[Source::Observator], fresh, now(), &Stop::never(), Arc::new(|_| {})).await.remove(0).articles.len() };
+    assert_eq!((again(&[]).await, web.asked("").len()), (10, asked));
+    assert_eq!((again(&[Source::Observator]).await, web.asked("").len()), (10, asked + 1));
+}
+
+#[tokio::test]
+async fn a_page_that_does_not_answer_leaves_the_day_unfinished() {
+    let busy = Web { busy: Some("542015"), ..observator_site(observator_day(&[(542_015, "2023-12-08T10:00:00+02:00")]), &[]) };
+    let kept = store();
+    let answers = archive_of(&busy, &kept, Duration::from_secs(20)).read(historical(), &[Source::Observator], &[], now(), &Stop::never(), Arc::new(|_| {})).await;
+    assert_eq!(ids(&answers[0].articles), own_ids(&[]));
+    assert_eq!(answers[0].status, ArchiveStatus::Partial { count: 8 });
+    assert!(kept.archived_day(historical(), Source::Observator, now()).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_story_whose_address_leads_to_another_is_gone() {
+    let mut web = observator_site(observator_day(&[(542_015, "2023-12-08T10:00:00+02:00")]), &[]);
+    let other = page("2023-12-05T10:30:00+02:00").replace("<title>", "<link rel=\"canonical\" href=\"https://observatornews.ro/social/cu-totul-alta-540001.html\"><title>");
+    web.only.as_mut().unwrap().insert(observator_story(542_015), other);
+    let answers = read(&web, historical(), &[Source::Observator]).await;
+    assert_eq!(answers[0].status, ArchiveStatus::Found { count: 8 });
 }
 
 #[tokio::test]
@@ -292,9 +413,11 @@ async fn stepping_from_day_to_day_asks_for_no_file_twice() {
     let sources = [Source::Observator, Source::Digi24];
     archive.read(historical(), &sources, &[], now(), &Stop::never(), Arc::new(|_| {})).await;
     assert!(web.asked("sitemap-news.php").is_empty(), "not a recent day");
-    let before = web.asked("").len();
-    archive.read(historical().adding(1), &sources, &[], now(), &Stop::never(), Arc::new(|_| {})).await;
-    assert_eq!(web.asked("").len(), before);
+    let before = web.asked("sitemap").len();
+    let next = archive.read(historical().adding(1), &sources, &[], now(), &Stop::never(), Arc::new(|_| {})).await;
+    assert_eq!(web.asked("sitemap").len(), before);
+    // The only story the file has for that day is dated by its page.
+    assert_eq!(ids(&next[0].articles), [542_050]);
 }
 
 #[tokio::test]
@@ -386,6 +509,9 @@ async fn a_day_with_a_file_missing_is_not_whole() {
         ("https://observatornews.ro/social/b-540010.html", "2023-12-05T01:30:00+02:00"),
         ("https://observatornews.ro/social/c-540020.html", "2023-12-05T09:30:00+02:00"),
     ]);
+    for (story, at) in [("a-540000", "00:30"), ("b-540010", "01:30"), ("c-540020", "09:30")] {
+        only.insert(format!("https://observatornews.ro/social/{story}.html"), page(&format!("2023-12-05T{at}:00+02:00")));
+    }
     only.insert("https://observatornews.ro/o_cache/sitemap/sitemap_articole_2.xml".into(), second);
     only.insert("https://observatornews.ro/o_cache/sitemap/sitemap_articole_3.xml".into(), observator_file(560_000, "2024-02-01T10:00:00+02:00"));
     let answers = read(&Web { only: Some(only), ..Web::default() }, historical(), &[Source::Observator]).await;
@@ -413,7 +539,7 @@ async fn stopping_keeps_what_was_found_and_asking_again_goes_on() {
         }
     });
     let answers = archive.read(historical(), &[Source::Hotnews], &[], now(), &stop, on_update).await;
-    assert_eq!(answers[0].status, ArchiveStatus::Partial { count: 2 });
+    assert_eq!(answers[0].status, ArchiveStatus::Stopped { count: 2 });
     assert!(answers[0].status.is_failure());
     assert!(kept.archived_day(historical(), Source::Hotnews, now()).unwrap().is_none(), "an unfinished day is asked for again");
     let again = archive_of(&Web::default(), &kept, Duration::from_secs(20));
@@ -436,6 +562,29 @@ async fn a_day_that_failed_offline_is_asked_again_once_online() {
     archive.forget_failures();
     assert_eq!(read().await.articles.len(), 5);
     assert_eq!(web.asked("").len(), asked, "what was found is kept");
+}
+
+/// The connection returns: the outlet that did not answer is read, the one stopped keeps its stories.
+#[tokio::test]
+async fn an_outlet_that_was_stopped_is_left_alone_while_another_is_asked_again() {
+    let (web, kept) = (Web { slow: vec![archive::hotnews_day_sitemap_url(historical())], ..Web::default() }, store());
+    let (stopper, stop) = Stopper::new();
+    let on_update = Arc::new(move |update: DayUpdate| if !update.articles.is_empty() { stopper.stop() });
+    archive_of(&web, &kept, Duration::from_secs(600)).read(historical(), &[Source::Hotnews], &[], now(), &stop, on_update).await;
+    let asked = web.asked("hotnews.ro").len();
+
+    let config = EngineConfig::default();
+    let http = Http::new(config.source_budget);
+    let engine = Engine::with_fetch(kept, None, config, http, Fetchers::only(Arc::new(web.clone())));
+    let (sources, scope) = ([Source::Hotnews, Source::Digi24], BriefingScope::new(vec![Source::Hotnews, Source::Digi24], Default::default()));
+    let again = Again { fresh: vec![Source::Digi24], stopped: vec![Source::Hotnews] };
+    let found = engine.date_archive(&Engine::detect_date("2023-12-05").unwrap(), &sources, &again, &Stop::never(), |_| ()).await;
+    assert_eq!(found.statuses[&Source::Digi24], ArchiveStatus::Found { count: 6 });
+    assert_eq!(found.statuses[&Source::Hotnews], ArchiveStatus::Stopped { count: 2 });
+    assert_eq!(found.articles.iter().filter(|a| a.source == Source::Hotnews).count(), 2);
+    let briefing = engine.briefing(historical(), BriefingPeriod::AllDay, &scope, &again, &Stop::never(), |_| ()).await;
+    assert_eq!((briefing.silent, briefing.stopped), (vec![Source::Hotnews], vec![Source::Hotnews]));
+    assert_eq!(web.asked("hotnews.ro").len(), asked);
 }
 
 #[tokio::test]
@@ -491,7 +640,7 @@ async fn days_before_an_archive_say_when_it_begins() {
     let web = Web::default();
     let answers = read(&web, day(2008, 1, 1), &[Source::Protv, Source::Digi24, Source::Kanald, Source::Observator]).await;
     let reasons: Vec<String> = answers.iter().map(|a| if let ArchiveStatus::Unavailable { reason } = &a.status { reason.clone() } else { format!("{:?}", a.status) }).collect();
-    assert_eq!(reasons, ["arhiva publică începe în iulie 2008", "arhiva publică începe în iunie 2012", "arhiva publică începe în 2017", "arhiva publică începe în 2020"]);
+    assert_eq!(reasons, ["arhiva publică începe în iulie 2008", "arhiva publică începe în septembrie 2012", "arhiva publică începe în 2017", "arhiva publică începe în 2020"]);
     assert!(web.asked("").is_empty());
 }
 

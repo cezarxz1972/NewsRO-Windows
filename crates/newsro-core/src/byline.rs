@@ -4,7 +4,8 @@
 //! 2. meta tags (`author`, `article:author`, `parsely-author`, `cXenseParse:author`, …);
 //! 3. the page's own link to an author's archive: its `title`, its text or, when that is only
 //!    initials ("M.I."), the name in the address;
-//! 4. the Agerpres credit line "AGERPRES/(AS - autor: Ion Pop, editor: Maria Nica)";
+//! 4. the Agerpres credit line "AGERPRES/(AS - autor: Ion Pop, editor: Maria Nica)", and Digi24's
+//!    until 2020 (`staff_line`);
 //! 5. the outlet's own elements, then the common ones;
 //! 6. when all of that names only the desk: the journalist the story itself names (`signoff`).
 //!
@@ -37,6 +38,7 @@ pub(crate) fn of_page(doc: &Html, ld: &[Value], structured: Option<&Value>, body
     candidates.extend(metas(doc));
     candidates.extend(link(doc));
     candidates.extend(agerpres_credit(doc, url));
+    candidates.extend(crate::staff_line::byline(doc));
     candidates.extend(printed(doc, own));
     let byline = best_author(agreeing(&candidates).map(|c| Some(c.as_str())));
     if byline.as_deref().is_some_and(is_named) {

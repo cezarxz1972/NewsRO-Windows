@@ -63,10 +63,12 @@
     halfway.progress = 'Arhivă Știrile ProTV · 14 mai 2012 · pagina 10118 · 18 articole găsite';
     halfway.statuses.protv = { state: 'loading' };
     setTimeout(() => backend.emit('day', { token: args.token, data: halfway }), 20);
+    const ended = (state, more) => ({ ...halfway, isLoading: false, progress: null, statuses: { ...halfway.statuses, protv: { state, count: 5 } }, ...more });
     return new Promise((done) => {
       backend.finish = () => done(found);
-      backend.interrupt = () => done({ ...halfway, isLoading: false, progress: null, isInterrupted: true, statuses: { ...halfway.statuses, protv: { state: 'partial', count: 5 } } });
-      answers.day_stop = ({ token }) => { if (token === args.token) done({ ...halfway, isLoading: false, progress: null, statuses: { ...halfway.statuses, protv: { state: 'partial', count: 5 } } }); };
+      backend.fail = () => done(ended('failed'));
+      backend.interrupt = () => done(ended('stopped', { isInterrupted: true }));
+      answers.day_stop = ({ token }) => { if (token === args.token) done(ended('stopped')); };
     });
   };
 

@@ -49,7 +49,8 @@ const FILLER_WORDS: &[&str] = &[
     "reclama", "sondaj", "comentarii", "comenteaza", "tweet", "print", "printeaza", "trimite", "email", "e mail", "abonare",
     "aboneaza te", "citeste", "citeste si", "vezi", "vezi si", "update", "loading", "se incarca", "advertorial", "continut sponsorizat",
     "foto galerie", "playlist", "urmatorul articol", "articolul anterior", "inapoi", "mai mult", "mai multe", "detalii", "facebook",
-    "twitter", "whatsapp", "telegram", "x", "linkedin", "copiaza link", "copiaza linkul",
+    "twitter", "whatsapp", "telegram", "x", "linkedin", "copiaza link", "copiaza linkul", "profimedia", "shutterstock", "inquam photos", "getty images",
+    "hepta",
 ];
 
 static LABEL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*(?:(?i:foto|video|galerie foto)\s*[:|/]|(?:FOTO|VIDEO)(?:\s|$))").unwrap());
@@ -128,7 +129,8 @@ pub fn clean_text(text: &str) -> Option<String> {
     let trimmed = collapse_whitespace(text);
     // Trim a promo tail first, so "…a declarat el. Urmărește-ne pe Google News" keeps its sentence.
     let stripped = strip_promo_tail(&trimmed);
-    (stripped.chars().count() > 1 && !is_boilerplate(&stripped) && !is_orphan_filler(&stripped)).then_some(stripped)
+    let is_text = stripped.chars().count() > 1 && !is_boilerplate(&stripped) && !is_orphan_filler(&stripped) && crate::staff_line::staff(&stripped).is_none();
+    is_text.then_some(stripped)
 }
 
 /// Caption without "[Sursa: …]" / "Sursa foto: …" duplicate credits; None when nothing remains.

@@ -8,6 +8,7 @@ use futures::future::BoxFuture;
 use newsro_core::archive::ArchiveStatus;
 use newsro_core::dates::{parse_romanian_date, to_local, CalendarDay};
 use newsro_core::day_archive::Stop;
+use newsro_core::edition::Again;
 use newsro_core::model::{Article, Precision, Source};
 use newsro_core::net::Http;
 use newsro_core::protv;
@@ -358,7 +359,7 @@ async fn an_edition_drops_the_stories_the_months_file_dated_by_an_edit() {
     let query = Engine::detect_date("2023-05-14").unwrap();
     let expected = Site::default().all(on, on).len();
     for _ in 0..2 {
-        let found = engine.date_archive(&query, &[Source::Protv], &[Source::Protv], &Stop::never(), |_| ()).await;
+        let found = engine.date_archive(&query, &[Source::Protv], &Again { fresh: vec![Source::Protv], ..Again::default() }, &Stop::never(), |_| ()).await;
         assert!(!found.articles.iter().any(|a| names.iter().any(|n| a.url.contains(n))), "{:?}", found.articles.iter().map(|a| &a.url).filter(|u| u.contains("social")).collect::<Vec<_>>());
         assert_eq!(found.statuses[&Source::Protv], ArchiveStatus::Found { count: expected });
     }

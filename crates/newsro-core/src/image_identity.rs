@@ -42,6 +42,11 @@ fn key(address: &str) -> Option<String> {
     Some(path)
 }
 
+/// The path of the original file, also behind a proxy, in lower case.
+pub fn original_path(address: &str) -> Option<String> {
+    Some(original(Url::parse(address).ok()?, 0).path().to_lowercase())
+}
+
 /// The original address carried inside a proxy's, or the address itself.
 fn original(url: Url, depth: u8) -> Url {
     if depth >= 3 {

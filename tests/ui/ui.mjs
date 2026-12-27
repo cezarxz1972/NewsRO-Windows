@@ -93,7 +93,7 @@ await check('A Briefing of any day, from any outlets', async (page) => {
   await page.click('[data-bsrc="protv"]');
   await page.click('[data-bsrc="hotnews"]');
   await until(page, () => document.querySelector('.brief-item') && backend.asked('get_briefing').at(-1).question.sources.length === 2);
-  same((await asked(page, 'get_briefing')).at(-1).question, { day: '2014-05-03', period: 'allDay', sources: ['protv', 'hotnews'], subsites: [], fresh: [] }, 'question');
+  same((await asked(page, 'get_briefing')).at(-1).question, { day: '2014-05-03', period: 'allDay', sources: ['protv', 'hotnews'], subsites: [], again: { fresh: [], stopped: [] } }, 'question');
   same((await asked(page, 'get_briefing')).filter(({ question }) => question.sources.length === 1).length, 0, 'questions while still choosing');
   await shot(page, 'briefing');
   await choose(page, '#view-more', 'Exportă pentru Excel');
@@ -160,7 +160,7 @@ await check('A day is shown while it is read, and "Oprește" keeps what was foun
   same([await page.locator('#day-stop').count(), await page.textContent('#day-status .notice')], [0, 'Citită doar în parte: Știrile ProTV. Reîncearcă'], 'after the stop');
   await page.click('#page-retry');
   await until(page, () => backend.asked('date_archive').length === 3);
-  same((await asked(page, 'date_archive')).at(-1).fresh, ['protv'], 'asked again');
+  same((await asked(page, 'date_archive')).at(-1).again, { fresh: ['protv'], stopped: [] }, 'asked again');
 });
 
 await check('A day is read behind a hidden window, and goes on after the computer slept', async (page) => {
@@ -179,7 +179,7 @@ await check('A day is read behind a hidden window, and goes on after the compute
   same((await asked(page, 'date_archive')).length, 2, 'requests while asleep');
   await page.evaluate(() => backend.emit('awake', null));
   await until(page, () => backend.asked('date_archive').length === 3);
-  same((await asked(page, 'date_archive')).at(-1).fresh, ['protv'], 'only what is missing');
+  same((await asked(page, 'date_archive')).at(-1).again, { fresh: ['protv'], stopped: [] }, 'only what is missing');
 });
 
 await check('An outlet that refuses says why, and is asked again', async (page) => {
@@ -192,7 +192,70 @@ await check('An outlet that refuses says why, and is asked again', async (page) 
   same(await page.textContent('#day-status .notice'), 'Știrile ProTV: site-ul cere o verificare în browser; NewsRO revine după 05:53. Reîncearcă', 'the reason');
   await page.click('#page-retry');
   await until(page, () => backend.asked('date_archive').length === 2);
-  same((await asked(page, 'date_archive')).at(-1).fresh, ['protv'], 'asked again');
+  same((await asked(page, 'date_archive')).at(-1).again.fresh, ['protv'], 'asked again');
+});
+
+await check('Outlets that did not answer are asked again once the network is back, not those that were stopped', async (page) => {
+  const online = () => page.evaluate(() => { window.dispatchEvent(new Event('online')); });
+  await page.evaluate(() => {
+    const whole = backend.answers.date_archive;
+    const saying = (states) => (args) => ({ ...whole(args), statuses: Object.fromEntries(Object.entries(states).map(([source, state]) => [source, { state, count: 2 }])) });
+    backend.says = (states) => { backend.answers.date_archive = saying(states); };
+    backend.says({ digi24: 'failed', agerpres: 'partial', hotnews: 'found', protv: 'stopped' });
+    // The Briefing of a past day.
+    const today = backend.answers.get_briefing;
+    backend.answers.get_briefing = async (args) => { const b = await today(args); return { ...b, briefing: { ...b.briefing, silent: ['kanald', 'protv'], stopped: ['protv'] } }; };
+  });
+  await view(page, 'date');
+  await page.waitForSelector('#page-retry');
+  same(await page.textContent('#day-status .notice'), 'Nu a răspuns: Digi24. Citite doar în parte: Agerpres, Știrile ProTV. Reîncearcă', 'after the first reading');
+  await page.evaluate(() => backend.says({ digi24: 'found', agerpres: 'found', hotnews: 'found', protv: 'stopped' }));
+  await online();
+  await until(page, () => backend.asked('date_archive').length === 2);
+  same((await asked(page, 'date_archive')).at(-1).again, { fresh: ['digi24', 'agerpres'], stopped: ['protv'] }, 'asked on its own');
+  await until(page, () => !state.edition.reading);
+  await online();
+  await until(page, () => backend.asked('network_returned').length === 2);
+  same((await asked(page, 'date_archive')).length, 2, 'nothing is missing');
+
+  // Back while the day is still read: once more after its end.
+  await page.evaluate(() => { backend.answers.date_archive = backend.slowDay; });
+  await page.click('#edition-prev');
+  await until(page, () => state.edition.data?.isLoading);
+  await online();
+  await until(page, () => state.edition.mustRetry);
+  same((await asked(page, 'date_archive')).length, 3, 'while it is read');
+  await page.evaluate(() => { backend.says({ digi24: 'found', protv: 'failed' }); backend.fail(); });
+  await until(page, () => backend.asked('date_archive').length === 4);
+  same((await asked(page, 'date_archive')).at(-1).again, { fresh: ['protv'], stopped: [] }, 'after its end');
+  await until(page, () => !state.edition.reading);
+  same((await asked(page, 'date_archive')).length, 4, 'only once');
+
+  await view(page, 'briefing');
+  await page.click('#brief-prev');
+  await page.waitForSelector('#page-retry');
+  const before = (await asked(page, 'get_briefing')).length;
+  await online();
+  await until(page, (n) => backend.asked('get_briefing').length === n + 1, before);
+  same((await asked(page, 'get_briefing')).at(-1).question.again, { fresh: ['kanald'], stopped: ['protv'] }, 'briefing');
+});
+
+await check('Outlets a search could not read are asked again once the network is back', async (page) => {
+  await page.evaluate(() => {
+    const start = backend.answers.research_start;
+    backend.answers.research_start = (args) => {
+      const { emit } = backend;
+      backend.emit = (event, payload) => emit(event, event === 'research' ? { ...payload, outlets: payload.outlets.map((o, i) => (i ? o : { ...o, state: 'failed', text: 'nu a răspuns' })) } : payload);
+      return start(args);
+    };
+  });
+  await page.keyboard.press('Control+k');
+  await page.keyboard.type('buget');
+  await until(page, () => search.data?.outlets[0].state === 'failed');
+  await page.evaluate(() => { window.dispatchEvent(new Event('online')); });
+  await until(page, () => backend.asked('research_command').some((c) => c.command.kind === 'retry'));
+  const retried = (await asked(page, 'research_command')).filter((c) => c.command.kind === 'retry').map((c) => c.command.source);
+  same(retried, [await page.evaluate(() => search.data.outlets[0].source)], 'only the one that failed');
 });
 
 await check('Pictures that failed are tried again once the network is back', async (page) => {

@@ -19,6 +19,7 @@ const DATE_LABELS: &[&str] = &["data publicarii", "data actualizarii", "data art
 /// What follows a name: "publicat la 12:00", "Data actualizării: …", or a date alone.
 static TAIL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?is)\s(?:publicat\b|actualizat\b|data (?:public|actualiz)[aă]rii).*$|[,\s]+\d{1,2}[./ ]\S+[./ ]\d{4}.*$").unwrap());
+static ACCOUNT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\p{Ll}{3,}\.\p{Ll}{3,}$").unwrap());
 /// "R.V" and "A. M", what is left of dotted initials once the edges are trimmed.
 static DOTTED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(?:\p{Lu}\. ?){1,3}\p{Lu}$").unwrap());
 
@@ -56,6 +57,10 @@ pub fn normalize_author(raw: &str) -> Option<String> {
         name.truncate(tail.start());
     }
     let mut name = collapse_whitespace(name.trim_matches(EDGE));
+    // The name of an account: "adelin.dumitru" (Digi24, 2012).
+    if ACCOUNT.is_match(&name) && ![".com", ".net", ".org"].iter().any(|end| name.ends_with(end)) {
+        name = name.split('.').map(crate::resolver::capitalized).collect::<Vec<_>>().join(" ");
+    }
     // "R.V." keeps its last point.
     if DOTTED.is_match(&name) {
         name.push('.');
@@ -171,6 +176,8 @@ mod tests {
         assert_eq!(normalize_author("de Maria Ionescu").as_deref(), Some("Maria Ionescu"));
         assert_eq!(normalize_author("Autor: Ana Pop • Publicat 10:00").as_deref(), Some("Ana Pop"));
         assert_eq!(normalize_author("<a href='/autor/x'>Iulia Pop</a>").as_deref(), Some("Iulia Pop"));
+        assert_eq!(normalize_author("adelin.dumitru").as_deref(), Some("Adelin Dumitru"));
+        assert_eq!(normalize_author("ziarul.com").as_deref(), Some("ziarul.com"));
         assert_eq!(normalize_author("By John Smith").as_deref(), Some("John Smith"));
         assert_eq!(normalize_author("Redactor online: Andreea Preda").as_deref(), Some("Andreea Preda"));
         assert_eq!(normalize_author("Editor : Maria Isopescu").as_deref(), Some("Maria Isopescu"));

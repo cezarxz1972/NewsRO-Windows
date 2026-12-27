@@ -55,6 +55,15 @@ struct Answers {
     notes: HashMap<Source, String>,
 }
 
+/// A day already on screen, asked for once more.
+#[derive(Debug, Clone, Default)]
+pub struct Again {
+    /// Outlets to read even if the day is known.
+    pub fresh: Vec<Source>,
+    /// Outlets the person stopped: what they gave until then is their answer.
+    pub stopped: Vec<Source>,
+}
+
 /// A day asked for, with what the index already holds of it.
 struct Asked {
     query: DateQuery,
@@ -129,13 +138,16 @@ async fn showing<T, W: Future<Output = ()>>(work: impl Future<Output = T>, chang
 
 impl Engine {
     /// Every story of one day. What this computer has is shown at once, then each outlet's as it
-    /// arrives (`on_snapshot`). No outlet named means all of them; those in `fresh` are asked
-    /// again even when the day is already known.
-    pub async fn date_archive(&self, query: &DateQuery, sources: &[Source], fresh: &[Source], stop: &Stop, on_snapshot: impl Fn(DateArchiveResult)) -> DateArchiveResult {
+    /// arrives (`on_snapshot`). No outlet named means all of them.
+    pub async fn date_archive(&self, query: &DateQuery, sources: &[Source], again: &Again, stop: &Stop, on_snapshot: impl Fn(DateArchiveResult)) -> DateArchiveResult {
         let sources = if sources.is_empty() { Source::active() } else { sources.to_vec() };
         let day = query.day;
         let local = on_day(&self.store, day, &sources);
-        let answers = Arc::new(Mutex::new(Answers { statuses: sources.iter().map(|s| (*s, ArchiveStatus::Loading)).collect(), ..Answers::default() }));
+        let (left_alone, to_read): (Vec<Source>, Vec<Source>) = sources.iter().partition(|s| again.stopped.contains(s));
+        let count = |source: Source| local.iter().filter(|a| a.source == source && !a.is_noise).count();
+        let mut statuses: HashMap<Source, ArchiveStatus> = to_read.iter().map(|s| (*s, ArchiveStatus::Loading)).collect();
+        statuses.extend(left_alone.into_iter().map(|s| (s, ArchiveStatus::Stopped { count: count(s) })));
+        let answers = Arc::new(Mutex::new(Answers { statuses, ..Answers::default() }));
         let changed = Arc::new(Notify::new());
         let on_update = {
             let (answers, changed) = (answers.clone(), changed.clone());
@@ -159,7 +171,7 @@ impl Engine {
         if !asked.local.is_empty() {
             on_snapshot(result(false).await);
         }
-        let reading = self.days.read(day, &asked.sources, fresh, asked.now, stop, on_update);
+        let reading = self.days.read(day, &to_read, &again.fresh, asked.now, stop, on_update);
         let read = showing(reading, &changed, || async { on_snapshot(result(false).await) }).await;
         // The last word on every outlet, also on a day not asked for at all (tomorrow).
         for answer in read {
@@ -173,7 +185,7 @@ impl Engine {
 
     /// The local digest of a day: today's from the last feed, any other day's from the outlets'
     /// archives, rebuilt as they answer.
-    pub async fn briefing(&self, day: CalendarDay, period: BriefingPeriod, scope: &BriefingScope, fresh: &[Source], stop: &Stop, on_update: impl Fn(DailyBriefing)) -> DailyBriefing {
+    pub async fn briefing(&self, day: CalendarDay, period: BriefingPeriod, scope: &BriefingScope, again: &Again, stop: &Stop, on_update: impl Fn(DailyBriefing)) -> DailyBriefing {
         let now = now_ms();
         let build = |stories: &[RankedStory]| DailyBriefingBuilder::default().build(stories, day, period, scope, now);
         if day == CalendarDay::containing(now) {
@@ -190,14 +202,19 @@ impl Engine {
         }
         let of_day = |found: DateArchiveResult| {
             let mut briefing = build(&found.stories);
-            briefing.silent = found.statuses.iter().filter(|(_, status)| status.is_failure()).map(|(source, _)| *source).collect();
-            briefing.silent.sort_by_key(|s| s.display_name());
+            let having = |is_so: fn(&ArchiveStatus) -> bool| {
+                let mut sources: Vec<Source> = found.statuses.iter().filter(|(_, status)| is_so(status)).map(|(source, _)| *source).collect();
+                sources.sort_by_key(|s| s.display_name());
+                sources
+            };
+            briefing.silent = having(ArchiveStatus::is_failure);
+            briefing.stopped = having(|status| matches!(status, ArchiveStatus::Stopped { .. }));
             briefing.is_loading = found.is_loading;
             briefing.progress = found.progress;
             briefing
         };
         let query = DateQuery { day, keywords: String::new() };
-        of_day(self.date_archive(&query, &scope.sources, fresh, stop, |found| on_update(of_day(found))).await)
+        of_day(self.date_archive(&query, &scope.sources, again, stop, |found| on_update(of_day(found))).await)
     }
 
     /// "Extinde indexul local": keeps the headlines of the last `days` days of every outlet's
@@ -228,8 +245,8 @@ mod tests {
     #[allow(dead_code)]
     fn run_on_any_thread(engine: &Engine, query: &DateQuery, scope: &BriefingScope, stop: &Stop) {
         fn is_send(_: impl Send) {}
-        is_send(engine.date_archive(query, &[], &[], stop, |_| {}));
-        is_send(engine.briefing(query.day, BriefingPeriod::AllDay, scope, &[], stop, |_| {}));
+        is_send(engine.date_archive(query, &[], &Again::default(), stop, |_| {}));
+        is_send(engine.briefing(query.day, BriefingPeriod::AllDay, scope, &Again::default(), stop, |_| {}));
         is_send(engine.extend_index(1, stop, |_, _, _| {}));
     }
 
@@ -237,7 +254,7 @@ mod tests {
     async fn future_days_are_refused_without_network() {
         let engine = Engine::new(Arc::new(Store::in_memory().unwrap()), None, EngineConfig::default());
         let query = DateQuery { day: CalendarDay::new(2099, 1, 1).unwrap(), keywords: String::new() };
-        let found = engine.date_archive(&query, &Source::ALL, &[], &Stop::never(), |_| panic!("nothing to show yet")).await;
+        let found = engine.date_archive(&query, &Source::ALL, &Again::default(), &Stop::never(), |_| panic!("nothing to show yet")).await;
         assert!(found.articles.is_empty() && !found.is_loading && found.progress.is_none());
         assert_eq!(found.statuses.len(), 6);
         assert!(found.statuses.values().all(|s| matches!(s, ArchiveStatus::Unavailable { .. })));

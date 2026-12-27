@@ -203,16 +203,7 @@ pub fn progress_line(statuses: &HashMap<Source, Status>, order: &[Source], is_de
 /// The facts of a result's own page, and whether the story itself mentions the query.
 pub(crate) fn judge(a: &Article, html: &str, query: &Query) -> (Hydrated, bool) {
     let meta = extract_page_meta(html, &a.url);
-    let mut page = Hydrated {
-        author: meta.author,
-        published: meta.published,
-        modified: meta.modified,
-        title: meta.title,
-        summary: meta.summary,
-        image: meta.image,
-        has_video: Some(meta.has_video),
-        video_duration: meta.video_duration,
-    };
+    let mut page = Hydrated::from(meta);
     // Everything the period holds is wanted.
     if query.is_browsing {
         return (page, true);

@@ -178,7 +178,8 @@ fn stories_of_file(data: Vec<u8>, file: &str, volume: &Volume, source: Source) -
     let story = |entry: SitemapEntry| {
         // Outside the file's own days the date is a later edit.
         let known = entry.date.filter(|at| (volume.first..=volume.last).contains(&CalendarDay::containing(*at)));
-        Story { published: known.unwrap_or(now), precision: if known.is_some() { Precision::Day } else { Precision::Unknown }, url: entry.url, title: entry.title }
+        let precision = if known.is_some() { entry.precision(source) } else { Precision::Unknown };
+        Story { published: known.unwrap_or(now), precision, url: entry.url, title: entry.title }
     };
     Some(entries.into_iter().filter(|e| is_story(&e.url, source)).map(story).collect())
 }
@@ -529,6 +530,8 @@ mod tests {
         let archive = silent();
         let url = "https://www.digi24.ro/stiri/actualitate/cutremur-mare-in-romania-385178";
         archive.add(&[Story { url: url.into(), title: None, published: day(2016, 9, 24).noon(), precision: Precision::Day }], Source::Digi24, None);
+        // A part of a programme, kept by an earlier version: its headline says nothing of a story.
+        archive.add(&[Story { url: "https://www.digi24.ro/emisiuni/jurnalul-de-la-13/cutremur-17-octombrie-partea-1-455555".into(), title: None, published: day(2015, 10, 17).noon(), precision: Precision::Day }], Source::Digi24, None);
         let found = archive.search(&query("cutremur"), 500);
         assert_eq!(found.iter().map(|a| (a.url.as_str(), a.source)).collect::<Vec<_>>(), [(url, Source::Digi24)]);
     }
