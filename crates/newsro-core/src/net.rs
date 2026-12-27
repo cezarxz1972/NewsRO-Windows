@@ -323,6 +323,10 @@ impl Http {
             return Err(NetError::Paused);
         }
         self.gate.record_request(url, now_ms());
+        let turn = self.gate.reserve_page(url, now_ms());
+        if !turn.is_zero() {
+            tokio::time::sleep(turn).await;
+        }
         let mut request = self.client.get(url);
         if let Some(timeout) = timeout {
             request = request.timeout(timeout);
