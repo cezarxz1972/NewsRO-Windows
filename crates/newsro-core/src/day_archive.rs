@@ -26,8 +26,9 @@ use futures::{FutureExt, StreamExt};
 use tokio::sync::watch;
 
 use crate::archive::{self, ArchiveStatus, SitemapEntry};
-use crate::dates::{to_local, CalendarDay};
+use crate::dates::CalendarDay;
 use crate::feed::{feed_articles, parse_feed};
+use crate::gate::clock;
 use crate::id_range;
 use crate::model::{Article, Source};
 use crate::net::{telling_waits, OnWait};
@@ -35,7 +36,7 @@ use crate::parse::wordpress_articles;
 use crate::plan::AGERPRES_SECTIONS;
 use crate::protv;
 use crate::protv_archive::{ProTvArchive, Wanted};
-use crate::reader::Fetch;
+use crate::reader::{Fetch, Refusal};
 use crate::sitemap_cache::Validators;
 use crate::store::Store;
 use crate::text::counted;
@@ -164,7 +165,7 @@ impl DayBox {
 
 /// "site-ul cere o pauză, continuă la 05:53"
 pub fn waiting(until: i64) -> String {
-    format!("site-ul cere o pauză, continuă la {}", to_local(until + 59_000).format("%H:%M"))
+    format!("site-ul cere o pauză, continuă la {}", clock(until))
 }
 
 /// One outlet's archive of one day: "Arhivă Știrile ProTV · 14 mai 2012 · pagina 10118 · 18 articole găsite".
@@ -204,8 +205,16 @@ pub struct DayArchive {
     observator_files: tokio::sync::Mutex<Option<(Instant, Files)>>,
     observator_starts: Mutex<HashMap<String, i64>>,
     answers: Mutex<Vec<(CalendarDay, Instant, DayAnswer)>>,
-    /// Pages of Agerpres' sections seen, with the day each stands for.
-    agerpres_pages: Mutex<HashMap<&'static str, Vec<(i64, CalendarDay)>>>,
+    agerpres_pages: Mutex<HashMap<&'static str, Section>>,
+}
+
+/// What is known of a section of Agerpres.
+#[derive(Default, Clone)]
+struct Section {
+    /// Pages seen, with the day each stands for.
+    seen: Vec<(i64, CalendarDay)>,
+    /// The first page known to be past the end.
+    end: Option<i64>,
 }
 
 /// None: read to the end. A status explains an empty or incomplete answer.
@@ -305,6 +314,11 @@ impl DayArchive {
             None if is_listed => ArchiveStatus::Found { count },
             None => ArchiveStatus::Partial { count },
         };
+        // A site that wants its check passed is not slow: it is left alone, and the person hears until when.
+        let status = match self.fetch.refusal(source.home()) {
+            Some(reason) if status.is_failure() && !stop.is_asked() => ArchiveStatus::Refused { reason, count },
+            _ => status,
+        };
         on_update(DayUpdate { source, articles: articles.clone(), status: status.clone(), note: None });
         if count > 0 {
             let mut rows: Vec<Article> = articles.iter().filter(|a| !a.is_noise).cloned().collect();
@@ -328,7 +342,7 @@ impl DayArchive {
                     if archive::is_recent(day, now) {
                         files.insert(0, archive::DIGI24_NEWS_SITEMAP.into());
                     }
-                    self.files(files, day, source, found).await
+                    self.files(files, day, now, source, found).await
                 }
                 before => before,
             },
@@ -341,14 +355,17 @@ impl DayArchive {
                 before => before,
             },
             Source::Kanald => match starts(archive::kanald_first_day(), "2017") {
-                None => self.files(archive::kanald_sitemap_urls(day, now), day, source, found).await,
+                None => self.files(archive::kanald_sitemap_urls(day, now), day, now, source, found).await,
                 before => before,
             },
             Source::Observator => match starts(archive::observator_first_day(), "2020") {
                 None => self.observator(day, now, found).await,
                 before => before,
             },
-            Source::Agerpres => self.agerpres(day, now, found).await,
+            Source::Agerpres => match starts(archive::agerpres_first_day(), "decembrie 2017") {
+                None => self.agerpres(day, now, found).await,
+                before => before,
+            },
             Source::Custom(_) => self.custom(source, day, now, found).await,
             // The page of an address opened by hand: what the index has is all there is.
             Source::Web(_) => Some(ArchiveStatus::Unavailable { reason: "doar știrile deja adunate".into() }),
@@ -405,16 +422,19 @@ impl DayArchive {
 
     // ---------- Sitemaps: Digi24, Kanal D ----------
 
-    async fn files(&self, urls: Vec<String>, day: CalendarDay, source: Source, found: &DayBox) -> Ending {
-        let mut is_loaded = false;
+    /// A day with a file missing is not whole ("Reîncearcă" completes it). The last days are in the
+    /// news sitemap as well, so there any file will do.
+    async fn files(&self, urls: Vec<String>, day: CalendarDay, now: i64, source: Source, found: &DayBox) -> Ending {
+        let needed = if archive::is_recent(day, now) { 1 } else { urls.len() };
+        let mut loaded = 0;
         let files: Vec<_> = urls.iter().map(|url| self.sitemap(url).boxed()).collect();
         let mut files = futures::stream::iter(files).buffer_unordered(4);
         while let Some(file) = files.next().await {
             let Some(entries) = file else { continue };
-            is_loaded = true;
+            loaded += 1;
             found.add(tokio::task::spawn_blocking(move || id_range::stories_of(&entries, day, source)).await.unwrap_or_default());
         }
-        (!is_loaded).then_some(ArchiveStatus::Failed)
+        (loaded < needed).then_some(ArchiveStatus::Failed)
     }
 
     /// A file read less than ten minutes ago is still good; after that only a change is asked for.
@@ -472,14 +492,15 @@ impl DayArchive {
             wanted.insert(0, chosen - 1);
         }
         let mut entries = Vec::new();
+        let mut is_whole = true;
         for index in wanted {
-            if let Some(file) = self.sitemap(&files[index].1).await {
-                is_loaded = true;
-                entries.extend(file.iter().cloned());
+            match self.sitemap(&files[index].1).await {
+                Some(file) => entries.extend(file.iter().cloned()),
+                None => is_whole = false,
             }
         }
         found.add(tokio::task::spawn_blocking(move || id_range::stories_of(&entries, day, Source::Observator)).await.unwrap_or_default());
-        failed(is_loaded)
+        failed(is_whole)
     }
 
     /// A new file starts every few weeks; the app may stay open for that long.
@@ -507,30 +528,39 @@ impl DayArchive {
     // ---------- Agerpres: the weekday digest, then its sections ----------
 
     async fn agerpres(&self, day: CalendarDay, now: i64, found: &DayBox) -> Ending {
+        // Weekends have none.
         let digest = async {
-            // Weekends have none.
-            let stories = if day.is_weekend() { None } else { self.agerpres_digest(day).await };
-            stories.map(|s| found.add(s)).is_some()
+            if !day.is_weekend() {
+                found.add(self.agerpres_digest(day).await);
+            }
         };
         let today = CalendarDay::containing(now);
         let sections = join_all(AGERPRES_SECTIONS.map(|(section, pace)| async move {
             let stories = self.agerpres_section(section, pace, day, today).await;
             stories.map(|s| found.add(s)).is_some()
         }));
-        let (has_digest, has_sections) = tokio::join!(digest, sections);
-        (!has_digest && !has_sections.contains(&true)).then_some(ArchiveStatus::Failed)
+        let ((), sections) = tokio::join!(digest, sections);
+        // A section that did not answer leaves the day incomplete.
+        sections.contains(&false).then_some(ArchiveStatus::Failed)
     }
 
-    /// None: unreachable. Empty: no digest that day.
-    async fn agerpres_digest(&self, day: CalendarDay) -> Option<Vec<Article>> {
+    /// Empty when there is none that day, or it did not answer: the sections hold its stories too.
+    async fn agerpres_digest(&self, day: CalendarDay) -> Vec<Article> {
         let mut number = archive::agerpres_estimate(day);
         let mut tried = Vec::new();
-        while tried.len() < 5 && !tried.contains(&number) {
+        while tried.len() < 6 && !tried.contains(&number) {
             tried.push(number);
-            let html = self.text(&archive::agerpres_digest_url(number)).await?;
-            let covered = archive::agerpres_digest_day(&html)?;
+            let Some(html) = self.text(&archive::agerpres_digest_url(number)).await else { break };
+            let Some(covered) = archive::agerpres_digest_day(&html) else {
+                // A number that was never used (601): the next one, then the one before.
+                match [number + 1, number - 1, number + 2].into_iter().find(|n| *n > 0 && !tried.contains(n)).filter(|_| tried.len() < 4) {
+                    Some(next) => number = next,
+                    None => break,
+                }
+                continue;
+            };
             if covered == day {
-                return Some(archive::agerpres_articles(&html, day));
+                return archive::agerpres_articles(&html, day);
             }
             let correction = archive::weekdays_between(covered, day);
             // Holidays have no digest: neighbours on both sides mean there is none for this day.
@@ -539,16 +569,17 @@ impl DayArchive {
             }
             number = (number + correction).max(1);
         }
-        Some(Vec::new())
+        Vec::new()
     }
 
     /// Looks for the pages of `/<section>/<page>` (newest first) that show the day, then reads their
-    /// neighbours while they still do: twelve pages at most. None: unreachable.
+    /// neighbours while they still do: sixteen pages at most. None: the day's place was not found
+    /// (no answer, or too many tries).
     async fn agerpres_section(&self, section: &'static str, pace: f64, day: CalendarDay, today: CalendarDay) -> Option<Vec<Article>> {
-        let mut seen = lock(&self.agerpres_pages).get(section).cloned().unwrap_or_default();
+        let Section { mut seen, mut end } = lock(&self.agerpres_pages).get(section).cloned().unwrap_or_default();
+        let (mut low, mut high) = (1i64, end.unwrap_or(20_001) - 1);
         // What was read for other days narrows the search. The pages move back as new stories come,
         // so the bounds leave a little room.
-        let (mut low, mut high) = (1i64, 20_000i64);
         for (page, on) in &seen {
             if *on > day {
                 low = low.max(page + 1);
@@ -557,18 +588,28 @@ impl DayArchive {
             }
         }
         let mut hit = None;
-        let mut is_reached = false;
-        for _ in 0..6 {
+        let mut is_settled = false;
+        for _ in 0..10 {
             if low > high {
+                is_settled = true;
                 break;
             }
-            let page = next_page(day, today, &seen, pace).clamp(low, high);
-            let Some(stories) = self.agerpres_page(section, page).await else { break };
-            is_reached = true;
+            let mut page = next_page(day, today, &seen, pace).clamp(low, high);
+            // Up against the end of the list, which holds no dates to go by: halfway.
+            if end == Some(page + 1) && page == high && low < high {
+                page = (low + high + 1) / 2;
+            }
+            let stories = match self.agerpres_page(section, page).await {
+                Ok(stories) => stories,
+                // The site has no such section, and asking again will not bring it.
+                Err(Refusal::Status(404 | 410)) => return Some(Vec::new()),
+                Err(_) => break,
+            };
             let mut days: Vec<CalendarDay> = stories.iter().filter_map(|a| archive::url_day(&a.url)).collect();
             days.sort();
-            // Past the last page.
-            let Some(middle) = days.get(days.len() / 2).copied() else {
+            // Past the last page there is nothing, and just before it stand-in dates of 2001.
+            let Some(middle) = days.get(days.len() / 2).copied().filter(|middle| *middle >= archive::agerpres_first_day()) else {
+                end = Some(page);
                 high = page - 1;
                 continue;
             };
@@ -581,8 +622,8 @@ impl DayArchive {
         }
         let extra = seen.len().saturating_sub(24);
         seen.drain(..extra);
-        lock(&self.agerpres_pages).insert(section, seen);
-        let Some((page, mut found)) = hit else { return is_reached.then(Vec::new) };
+        lock(&self.agerpres_pages).insert(section, Section { seen, end });
+        let Some((page, mut found)) = hit else { return (is_settled || low > high).then(Vec::new) };
         found.retain(|a| archive::url_day(&a.url) == Some(day));
         for step in [-1, 1] {
             for distance in 1..=3 {
@@ -590,7 +631,7 @@ impl DayArchive {
                 if page < 1 {
                     break;
                 }
-                let Some(mut stories) = self.agerpres_page(section, page).await else { break };
+                let Ok(mut stories) = self.agerpres_page(section, page).await else { break };
                 stories.retain(|a| archive::url_day(&a.url) == Some(day));
                 if stories.is_empty() {
                     break;
@@ -601,9 +642,9 @@ impl DayArchive {
         Some(found)
     }
 
-    async fn agerpres_page(&self, section: &'static str, page: i64) -> Option<Vec<Article>> {
-        let html = self.text(&format!("https://agerpres.ro/{section}/{page}")).await?;
-        Some(archive::agerpres_listing(&html, section))
+    async fn agerpres_page(&self, section: &'static str, page: i64) -> Result<Vec<Article>, Refusal> {
+        let data = self.fetch.page(&format!("https://agerpres.ro/{section}/{page}")).await?;
+        Ok(archive::agerpres_listing(&String::from_utf8_lossy(&data), section))
     }
 
     /// Forgets what is kept for stepping from day to day.
@@ -614,10 +655,55 @@ impl DayArchive {
     }
 }
 
-/// The page to look at next for a day, from the pages already seen: the one closest to it says how
-/// many pages a day takes.
+/// The page to look at next for a day, from the pages already seen.
 fn next_page(day: CalendarDay, today: CalendarDay, seen: &[(i64, CalendarDay)], pace: f64) -> i64 {
-    let closest = seen.iter().filter(|(_, on)| *on < today).min_by_key(|(_, on)| on.days_until(day).abs());
-    let rate = closest.map_or(pace, |(page, on)| ((page - 1) as f64 / on.days_until(today) as f64).max(0.05));
-    1 + (day.days_until(today) as f64 * rate).round() as i64
+    let mut seen: Vec<(i64, CalendarDay)> = seen.iter().copied().filter(|(_, on)| *on != day).collect();
+    seen.sort();
+    let (newer, older): (Vec<_>, Vec<_>) = seen.into_iter().partition(|(_, on)| *on > day);
+    // Between the closest page on each side: in proportion.
+    if let (Some(before), Some(after)) = (newer.last(), older.first()) {
+        if before.0 < after.0 {
+            let part = day.days_until(before.1) as f64 / after.1.days_until(before.1) as f64;
+            return before.0 + ((after.0 - before.0) as f64 * part).round() as i64;
+        }
+    }
+    // On one side only: on from the closest page at the pace measured last (a section can be three
+    // times as full one year as another), a little further than that, to have both sides.
+    let rate = |a: (i64, CalendarDay), b: (i64, CalendarDay)| {
+        let days = b.1.days_until(a.1);
+        (days > 0 && b.0 > a.0).then(|| ((b.0 - a.0) as f64 / days as f64).max(0.05))
+    };
+    let newest = (1, today);
+    let page = if let Some(&closest) = newer.last() {
+        let previous = newer.len().checked_sub(2).map_or(newest, |i| newer[i]);
+        closest.0 as f64 + day.days_until(closest.1) as f64 * rate(previous, closest).unwrap_or(pace) * 1.5
+    } else if let Some(&closest) = older.first() {
+        let measured = older.get(1).and_then(|&next| rate(closest, next)).or(rate(newest, closest));
+        closest.0 as f64 - closest.1.days_until(day) as f64 * measured.unwrap_or(pace) * 1.5
+    } else {
+        1.0 + day.days_until(today) as f64 * pace
+    };
+    page.round() as i64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_next_page_is_found_in_proportion() {
+        let day = |y, m, d| CalendarDay::new(y, m, d).unwrap();
+        let (target, today) = (day(2023, 12, 5), day(2026, 12, 13));
+        let first = next_page(target, today, &[], 1.4);
+        assert!((1_500..=1_600).contains(&first), "{first}");
+        // Twice as many pages a day as thought: the day is at 2,200, and the next try goes a little past it.
+        let on = |page: i64| (page, today.adding(-(page - 1) / 2));
+        let second = next_page(target, today, &[on(first)], 1.4);
+        assert!((2_300..=2_700).contains(&second), "{second}");
+        // With a page on each side, the third lands on it.
+        let third = next_page(target, today, &[on(second), on(first)], 1.4);
+        assert!((2_195..=2_225).contains(&third), "{third}");
+        let from_behind = next_page(target, today, &[on(second)], 1.4);
+        assert!(from_behind < 2_200, "{from_behind}");
+    }
 }

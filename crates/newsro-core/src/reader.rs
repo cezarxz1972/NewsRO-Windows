@@ -76,6 +76,10 @@ pub trait Fetch: Send + Sync {
     fn if_changed<'a>(&'a self, url: &'a str, _known: &'a Validators) -> Answer<'a, Option<(Vec<u8>, Validators)>> {
         Box::pin(async move { Ok(Some((self.page(url).await?, Validators::default()))) })
     }
+    /// Why this site is not asked at all for now, and until when; None when it is.
+    fn refusal(&self, _url: &str) -> Option<String> {
+        None
+    }
     /// About how long before a request for this address may start.
     fn expected_wait(&self, _url: &str) -> Duration {
         Duration::ZERO
@@ -132,6 +136,10 @@ impl Fetch for Paced {
 
     fn if_changed<'a>(&'a self, url: &'a str, known: &'a Validators) -> Answer<'a, Option<(Vec<u8>, Validators)>> {
         Box::pin(self.ask(url, Duration::from_secs(31), move || self.http.get_if_changed(url, known, MAX_SITEMAP)))
+    }
+
+    fn refusal(&self, url: &str) -> Option<String> {
+        self.http.gate().refusal(url, crate::dates::now_ms())
     }
 
     fn expected_wait(&self, url: &str) -> Duration {
@@ -238,7 +246,7 @@ impl ArchiveReader {
         let failed = |cursor: Cursor, reason: String| Step { articles: None, cursor, state: State::Failed(reason), note: None, did_read: true };
         let plan = match self.plan(source, query, signed, now).await {
             Ok(plan) => plan,
-            Err(refusal) => return failed(cursor, reason(refusal)),
+            Err(refusal) => return failed(cursor, self.reason(refusal, source)),
         };
         if cursor.positions.len() < plan.routes.len() {
             cursor.positions.resize(plan.routes.len(), Position::default());
@@ -271,6 +279,14 @@ impl ArchiveReader {
         let waits = (listing.endpoints)(1).first().is_some_and(|e| self.fetch.expected_wait(&e.url) > NOTICEABLE_WAIT);
         let is_ready = |i: &usize| !cursor.positions[*i].is_done && (deep || !plan.routes[*i].is_deep) && matches!(plan.routes[*i].kind, Kind::Sitemaps { .. });
         if waits { (0..plan.routes.len()).find(is_ready).unwrap_or(next) } else { next }
+    }
+
+    /// A site that wants a person to pass a check is left alone, and says until when.
+    fn reason(&self, refusal: Refusal, source: Source) -> String {
+        match refusal {
+            Refusal::BrowserCheck => self.fetch.refusal(source.home()).unwrap_or_else(|| NetError::BrowserCheck.to_string()),
+            _ => NO_ANSWER.to_string(),
+        }
     }
 
     async fn read(&self, route: &ArchiveRoute, source: Source, period: Period, position: &mut Position, now: i64) -> Result<Reading, String> {
@@ -403,7 +419,7 @@ impl ArchiveReader {
         }
         match failure {
             None if is_missing => Outcome::Missing,
-            failure => Outcome::Failed(reason(failure.unwrap_or(Refusal::NoAnswer))),
+            failure => Outcome::Failed(self.reason(failure.unwrap_or(Refusal::NoAnswer), source)),
         }
     }
 
@@ -475,7 +491,7 @@ impl ArchiveReader {
         .await;
         let failed: Vec<usize> = batch.iter().copied().filter(|i| results.iter().any(|(r, answer)| r == i && answer.is_err())).collect();
         if results.iter().all(|(_, answer)| answer.is_err()) {
-            return Err(reason(results.into_iter().find_map(|(_, answer)| answer.err()).unwrap_or(Refusal::NoAnswer)));
+            return Err(self.reason(results.into_iter().find_map(|(_, answer)| answer.err()).unwrap_or(Refusal::NoAnswer), source));
         }
         // A file that did not answer is a hole in the results: it is read again at the end, and
         // the outlet is not "read to the end" before that.
@@ -494,7 +510,7 @@ impl ArchiveReader {
         if let Some((_, volumes)) = known.as_ref().filter(|k| k.0.elapsed() < VOLUMES_FRESH) {
             return Ok(volumes.clone());
         }
-        let index = self.fetch.page(archive::OBSERVATOR_INDEX).await.map_err(reason)?;
+        let index = self.fetch.page(archive::OBSERVATOR_INDEX).await.map_err(|refusal| self.reason(refusal, Source::Observator))?;
         let files = archive::observator_article_sitemaps(&index);
         let starts: Vec<Option<i64>> = futures::stream::iter(files.clone().into_iter().map(|(_, url)| async move {
             let head = self.fetch.prefix(&url, 16_384).await.ok()?;
@@ -592,14 +608,6 @@ impl ArchiveReader {
             _ => {}
         }
         Ok(lookups)
-    }
-}
-
-/// A site that wants a person to pass a check is left alone, and says so.
-fn reason(refusal: Refusal) -> String {
-    match refusal {
-        Refusal::BrowserCheck => NetError::BrowserCheck.to_string(),
-        _ => NO_ANSWER.to_string(),
     }
 }
 

@@ -149,6 +149,10 @@ fn agerpres_politic(page: i64) -> String {
 struct Web {
     slow: Vec<String>,
     only: Option<HashMap<String, String>>,
+    /// What the site says while it wants its browser check passed.
+    refusal: Option<String>,
+    /// Answers to addresses that start so.
+    also: Option<(&'static str, fn(&str) -> String)>,
     asked: Arc<Mutex<Vec<String>>>,
 }
 
@@ -158,6 +162,12 @@ impl Web {
     }
 
     fn answer(&self, url: &str) -> Result<Vec<u8>, Refusal> {
+        if self.refusal.is_some() {
+            return Err(Refusal::BrowserCheck);
+        }
+        if let Some((_, answer)) = self.also.filter(|(start, _)| url.starts_with(start)) {
+            return Ok(answer(url).into_bytes());
+        }
         if let Some(only) = &self.only {
             return only.get(url).map(|text| text.clone().into_bytes()).ok_or(Refusal::Status(404));
         }
@@ -200,6 +210,10 @@ impl Fetch for Web {
             tokio::task::yield_now().await;
             self.answer(url)
         })
+    }
+
+    fn refusal(&self, _url: &str) -> Option<String> {
+        self.refusal.clone()
     }
 }
 
@@ -292,6 +306,83 @@ async fn agerpres_has_no_digest_at_the_weekend_but_its_sections_answer() {
     let answers = read(&web, day(2025, 5, 17), &[Source::Agerpres]).await;
     assert_eq!(answers[0].articles.len(), 30);
     assert!(web.asked("stirile-zilei").is_empty());
+}
+
+/// Ten stories a day and thirty a page, back to 12 December 2017; then pages of 2001, then none.
+/// Today's stories stand around every page.
+fn agerpres_to_the_end(url: &str) -> String {
+    let today = CalendarDay::containing(now());
+    let days = day(2017, 12, 12).days_until(today);
+    let Some(page) = url.rsplit('/').next().and_then(|p| p.parse::<i64>().ok()) else { return String::new() };
+    let links = |day: CalendarDay, count: i64| -> String {
+        (0..count).map(|n| format!("<a href=\"/politic{}o-stire-politica-{page}-{n}--{}\">O știre politică din arhivă, numărul {n}</a>", path_of(day), page * 100 + n)).collect()
+    };
+    let main: String = (0..3)
+        .map(|offset| match (page - 1) * 3 + offset {
+            back if back <= days => links(today.adding(-back), 10),
+            back if back < days + 600 => links(day(2001, 1, 1), 10),
+            _ => String::new(),
+        })
+        .collect();
+    format!("{}<div class=\"zone-category_left_top\">{main}</div><div class=\"zone-category_right_top\">{}", links(today, 5), links(today, 5))
+}
+
+#[tokio::test]
+async fn agerpres_lists_end_with_stand_in_dates_of_2001() {
+    let web = Web { also: Some(("https://agerpres.ro/politic/", agerpres_to_the_end)), ..Web::default() };
+    let archive = archive_of(&web, &store(), Duration::from_secs(20));
+    for wanted in [day(2018, 3, 18), day(2017, 12, 12), day(2019, 5, 26)] {
+        let answers = archive.read(wanted, &[Source::Agerpres], &[], now(), &Stop::never(), Arc::new(|_| {})).await;
+        assert_eq!(answers[0].status, ArchiveStatus::Found { count: 10 }, "{wanted:?}");
+    }
+    let before = archive.read(day(2017, 11, 14), &[Source::Agerpres], &[], now(), &Stop::never(), Arc::new(|_| {})).await;
+    assert_eq!(before[0].status, ArchiveStatus::Unavailable { reason: "arhiva publică începe în decembrie 2017".into() });
+    // Three days, one section that answers: far fewer pages than going back one by one.
+    assert!(web.asked("agerpres.ro/politic/").len() < 45, "{}", web.asked("agerpres.ro/politic/").len());
+}
+
+#[tokio::test]
+async fn a_digest_number_that_was_never_used_is_stepped_over() {
+    // 601: a page without a date. The digest of 3 April 2020 is number 602.
+    let digest = |url: &str| match url.rsplit('/').next() {
+        Some("602") => agerpres_digest(day(2020, 4, 3)),
+        _ => "<html><h1>Agenția Națională de Presă</h1></html>".to_string(),
+    };
+    let web = Web { also: Some(("https://agerpres.ro/stirile-zilei/", digest)), ..Web::default() };
+    let answers = read(&web, day(2020, 4, 3), &[Source::Agerpres]).await;
+    assert!(answers[0].articles.iter().any(|a| a.url.contains("/2020/04/03/guvernul-a-aprobat")));
+    assert_eq!(web.asked("stirile-zilei").len(), 2);
+}
+
+#[tokio::test]
+async fn a_site_that_wants_its_check_passed_says_until_when() {
+    let said = "site-ul cere o verificare în browser; NewsRO revine după 07:20".to_string();
+    let web = Web { refusal: Some(said.clone()), ..Web::default() };
+    let kept = store();
+    let archive = archive_of(&web, &kept, Duration::from_secs(20));
+    let answers = archive.read(historical(), &Source::ALL, &[], now(), &Stop::never(), Arc::new(|_| {})).await;
+    for answer in answers {
+        assert_eq!(answer.status, ArchiveStatus::Refused { reason: said.clone(), count: 0 }, "{:?}", answer.source);
+        assert!(answer.status.is_failure());
+        assert!(kept.archived_day(historical(), answer.source, now()).unwrap().is_none());
+    }
+}
+
+#[tokio::test]
+async fn a_day_with_a_file_missing_is_not_whole() {
+    // The stories of 5 December 2023 stand in the second file; the day before began in the first,
+    // which does not answer.
+    let mut only: HashMap<String, String> = HashMap::new();
+    only.insert(archive::OBSERVATOR_INDEX.into(), OBSERVATOR_FILES.into());
+    let second = urlset(&[
+        ("https://observatornews.ro/social/a-540000.html", "2023-12-05T00:30:00+02:00"),
+        ("https://observatornews.ro/social/b-540010.html", "2023-12-05T01:30:00+02:00"),
+        ("https://observatornews.ro/social/c-540020.html", "2023-12-05T09:30:00+02:00"),
+    ]);
+    only.insert("https://observatornews.ro/o_cache/sitemap/sitemap_articole_2.xml".into(), second);
+    only.insert("https://observatornews.ro/o_cache/sitemap/sitemap_articole_3.xml".into(), observator_file(560_000, "2024-02-01T10:00:00+02:00"));
+    let answers = read(&Web { only: Some(only), ..Web::default() }, historical(), &[Source::Observator]).await;
+    assert_eq!(answers[0].status, ArchiveStatus::Partial { count: 3 });
 }
 
 #[tokio::test(start_paused = true)]

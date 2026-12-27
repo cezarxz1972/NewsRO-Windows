@@ -248,9 +248,19 @@ pub fn sitemap_index(day: CalendarDay, starts: &[i64]) -> Option<usize> {
     Some(answer.unwrap_or(0))
 }
 
-/// Known digest: number 2274 is "Ştirile zilei - 11 decembrie 2026".
-pub fn agerpres_anchor() -> (i64, CalendarDay) {
-    (2274, CalendarDay::new(2026, 12, 11).unwrap())
+/// Known digests: number 2274 is "Ştirile zilei - 11 decembrie 2026". Weekdays without one add up to
+/// more than a hundred over the years, so there is an anchor every few months.
+const AGERPRES_ANCHORS: [(i64, (i32, u32, u32)); 19] = [
+    (20, (2017, 11, 14)), (200, (2018, 8, 20)), (300, (2019, 1, 16)), (400, (2019, 6, 12)), (500, (2019, 11, 4)),
+    (600, (2020, 4, 2)), (700, (2020, 8, 26)), (800, (2021, 1, 18)), (900, (2021, 6, 9)), (1000, (2021, 10, 28)),
+    (1100, (2022, 3, 23)), (1200, (2022, 8, 17)), (1400, (2023, 6, 9)), (1600, (2024, 3, 28)), (1800, (2025, 1, 20)),
+    (2000, (2025, 11, 5)), (2100, (2026, 4, 3)), (2200, (2026, 8, 27)), (2274, (2026, 12, 11)),
+];
+
+/// The oldest day of the section lists (page 4959 of "politic"): under it they hold stand-in dates
+/// of 2001, and the digests of that autumn are plain text, with no links.
+pub fn agerpres_first_day() -> CalendarDay {
+    CalendarDay::new(2017, 12, 12).unwrap()
 }
 
 pub fn agerpres_digest_url(number: i64) -> String {
@@ -281,8 +291,9 @@ pub fn weekdays_between(from: CalendarDay, to: CalendarDay) -> i64 {
 
 /// Estimated digest number for a weekday (holidays drift it; corrected from the digest title).
 pub fn agerpres_estimate(day: CalendarDay) -> i64 {
-    let (number, known) = agerpres_anchor();
-    (number + weekdays_between(known, day)).max(1)
+    let anchors = AGERPRES_ANCHORS.iter().filter_map(|&(number, (y, m, d))| Some((number, CalendarDay::new(y, m, d)?)));
+    let nearest = anchors.min_by_key(|(_, known)| known.days_until(day).abs());
+    nearest.map_or(1, |(number, known)| (number + weekdays_between(known, day)).max(1))
 }
 
 static DIGEST_TITLE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"stirile zilei\s*[-–—:]?\s*(\d{1,2})\s+([a-z]+)\s+(\d{4})").unwrap());
@@ -425,6 +436,8 @@ pub enum ArchiveStatus {
     Empty,
     /// Unreachable, out of time or unreadable.
     Failed,
+    /// The site asks for its browser check; what it gave before that, and when it is asked again.
+    Refused { reason: String, count: usize },
     /// The outlet has no public archive for this day.
     Unavailable { reason: String },
 }
@@ -432,7 +445,7 @@ pub enum ArchiveStatus {
 impl ArchiveStatus {
     /// Asking again may bring more.
     pub fn is_failure(&self) -> bool {
-        matches!(self, ArchiveStatus::Failed | ArchiveStatus::Partial { .. })
+        matches!(self, ArchiveStatus::Failed | ArchiveStatus::Partial { .. } | ArchiveStatus::Refused { .. })
     }
 }
 
@@ -516,7 +529,9 @@ mod tests {
         assert_eq!(agerpres_estimate(day(2026, 12, 10)), 2273);
         assert_eq!(agerpres_estimate(day(2026, 12, 7)), 2270);
         assert_eq!(agerpres_estimate(day(2026, 12, 4)), 2269);
-        assert!((agerpres_estimate(day(2025, 11, 5)) - 2000).abs() <= 15);
+        // Holidays without a digest never add up to more than a few.
+        assert_eq!([(2025, 11, 5), (2020, 4, 2), (2018, 8, 20)].map(|(y, m, d)| agerpres_estimate(day(y, m, d))), [2000, 600, 200]);
+        assert_eq!(agerpres_estimate(day(2020, 4, 3)), 601);
         assert_eq!(weekdays_between(day(2026, 12, 4), day(2026, 12, 7)), 1);
         assert_eq!(weekdays_between(day(2026, 12, 7), day(2026, 12, 4)), -1);
     }
