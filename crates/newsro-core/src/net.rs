@@ -299,7 +299,16 @@ impl Http {
                 request = request.header(name, value);
             }
         }
-        let response = Self::go(request).await?;
+        static UNDER_WAY: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+        let (t, digi) = (std::time::Instant::now(), url.contains("digi24.ro"));
+        let n = if digi { UNDER_WAY.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 } else { 0 };
+        let answer = Self::go(request).await;
+        if digi {
+            UNDER_WAY.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            let what = match &answer { Ok(r) => format!("{} {:?}", r.status().as_u16(), r.version()), Err(e) => format!("{e:?}").chars().take(160).collect() };
+            println!("DIGI {} {n} under way, {} ms, {what}, {}", now_ms() % 10_000_000, t.elapsed().as_millis(), url.chars().skip(22).take(50).collect::<String>());
+        }
+        let response = answer?;
         if is_browser_check(response.headers()) {
             self.gate.record_browser_check(url, now_ms());
             return Err(NetError::BrowserCheck);
