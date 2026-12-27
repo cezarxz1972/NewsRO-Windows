@@ -1,7 +1,8 @@
 //! Days of the archives: "Ediție pe dată", Briefing and a day typed in the search field. The window
 //! numbers every reading. What was found so far arrives as `day` events carrying that number, the
-//! command itself answers with the end result, and "Oprește", a newer question or a hidden window
-//! end the reading early.
+//! command itself answers with the end result, and "Oprește" or a newer question ends the reading
+//! early. It goes on behind a hidden window; only a computer going to sleep interrupts it, and the
+//! page asks for the rest afterwards.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -75,7 +76,11 @@ impl Days {
         running.stopped.push(token);
     }
 
-    /// The window is hidden: nothing goes on behind it. The page asks again once it is back.
+    pub fn is_reading(&self) -> bool {
+        !lock(&self.running).readings.is_empty()
+    }
+
+    /// The computer goes to sleep. The page asks for the rest once it is awake.
     pub fn interrupt(&self) {
         for reading in lock(&self.running).readings.values() {
             reading.is_interrupted.store(true, Ordering::SeqCst);
@@ -96,13 +101,23 @@ impl Days {
     }
 }
 
+impl Turn<'_> {
+    /// Returns whether it was interrupted.
+    fn end(self, app: &AppHandle) -> bool {
+        let is_interrupted = self.is_interrupted.load(Ordering::SeqCst);
+        drop(self);
+        crate::reading_ended(app);
+        is_interrupted
+    }
+}
+
 impl Drop for Turn<'_> {
     fn drop(&mut self) {
         lock(&self.days.running).readings.remove(&self.token);
     }
 }
 
-/// `is_interrupted`: the reading ended because the window was hidden.
+/// `is_interrupted`: the reading ended because the computer went to sleep.
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Found<T> {
@@ -127,7 +142,7 @@ pub async fn date_archive(app: AppHandle, state: State<'_, AppState>, token: u64
     let query = Engine::detect_date(&query).ok_or("Data nu a fost recunoscută.")?;
     let turn = state.days.begin(token);
     let data = state.engine.date_archive(&query, &self::sources(sources), &self::sources(fresh), &turn.stop, |found| tell(&app, token, found)).await;
-    Ok(Found { data, is_interrupted: turn.is_interrupted.load(Ordering::SeqCst) })
+    Ok(Found { data, is_interrupted: turn.end(&app) })
 }
 
 #[derive(Clone, Serialize)]
@@ -166,7 +181,7 @@ pub async fn get_briefing(app: AppHandle, state: State<'_, AppState>, token: u64
         BriefingView { markdown: briefing.markdown(), briefing }
     };
     let data = state.engine.briefing(day, period, &scope, &self::sources(Some(fresh)), &turn.stop, |b| tell(&app, token, view(b))).await;
-    Ok(Found { data: view(data), is_interrupted: turn.is_interrupted.load(Ordering::SeqCst) })
+    Ok(Found { data: view(data), is_interrupted: turn.end(&app) })
 }
 
 /// "Oprește", or the page asks for something else: what was found so far is the answer.
@@ -207,7 +222,7 @@ mod tests {
         days.interrupt();
         assert!(second.stop.is_asked() && second.is_interrupted.load(Ordering::SeqCst));
         drop((first, second));
-        assert!(lock(&days.running).readings.is_empty());
+        assert!(!days.is_reading());
     }
 
     #[test]

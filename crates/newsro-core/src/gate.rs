@@ -188,6 +188,15 @@ impl SiteGate {
         }
     }
 
+    /// How many pages of this site may be asked for within the next moments, `spare` left to others.
+    pub fn room(&self, url: &str, spare: usize, now: i64) -> usize {
+        let key = site(url);
+        let Some((pages, window)) = allowance(&key) else { return usize::MAX };
+        let state = self.state();
+        let recent = state.asked.get(&key).into_iter().flatten().filter(|at| (0..window).contains(&(now - **at))).count();
+        pages.saturating_sub(spare).saturating_sub(recent)
+    }
+
     /// The PC joined another network. Sites judge the connection, so what one network was refused
     /// says nothing about the next. Returns whether any site was blocked.
     pub fn network_changed(&self) -> bool {

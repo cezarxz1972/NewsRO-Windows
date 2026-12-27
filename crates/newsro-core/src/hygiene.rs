@@ -8,8 +8,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use crate::author::normalize_author;
-use crate::model::Article;
-use crate::text::{collapse_whitespace, fold, plain_text};
+use crate::text::{collapse_whitespace, plain_text};
 
 // ---------- ListingRegion ----------
 
@@ -179,56 +178,6 @@ pub fn is_promo_tag(tag: &str) -> bool {
         .any(|m| lower.contains(m))
 }
 
-// ---------- Relevance (post-hydration eviction) ----------
-
-/// What a search is looking for, used to evict false positives after hydration.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Wanted {
-    /// A journalist (the search text is a person's name).
-    Author(String),
-    /// Keywords that must appear in the headline, summary, author or body.
-    Topic(String),
-}
-
-/// Same journalist, ignoring diacritics, case, spacing, middle initials and the order of the names;
-/// one name of a multi-author byline is enough.
-pub fn author_matches(author: Option<&str>, name: &str) -> bool {
-    crate::resolver::matches(author, name)
-}
-
-/// True when the query looks like a person's name (2–4 capitalised-or-lowercase words, no digits).
-pub fn looks_like_person(query: &str) -> bool {
-    let words: Vec<&str> = query.split_whitespace().collect();
-    (2..=4).contains(&words.len()) && words.iter().all(|w| w.chars().all(|c| c.is_alphabetic() || c == '-' || c == '.') && w.chars().count() > 1)
-}
-
-/// Post-hydration relevance filter: keeps a hydrated candidate only when its real byline (for an
-/// author search) or its text (for a topic search) matches. Un-hydrated candidates are kept.
-pub fn is_relevant(a: &Article, hydrated: bool, wanted: &Wanted, body: Option<&str>) -> bool {
-    match wanted {
-        Wanted::Author(name) => {
-            if !hydrated && a.author.is_none() {
-                return true;
-            }
-            author_matches(a.author.as_deref(), name) || fold(&a.title).contains(&fold(name))
-        }
-        Wanted::Topic(query) => {
-            let terms: Vec<String> = fold(query).split(' ').filter(|t| !t.is_empty()).map(str::to_string).collect();
-            if terms.is_empty() {
-                return true;
-            }
-            let hay = fold(&format!("{} {} {} {}", a.title, a.summary, a.author.as_deref().unwrap_or(""), body.unwrap_or("")));
-            terms.iter().all(|t| hay.contains(t.as_str()))
-        }
-    }
-}
-
-/// Convenience: drop evicted candidates from a result list (`hydrated(id)` says whether the page
-/// was fetched already).
-pub fn evict_irrelevant(list: Vec<Article>, wanted: &Wanted, hydrated: impl Fn(&str) -> bool) -> Vec<Article> {
-    list.into_iter().filter(|a| is_relevant(a, hydrated(&a.id), wanted, None)).collect()
-}
-
 /// Byline text from a listing block, normalized.
 pub fn byline(raw: &str) -> Option<String> {
     normalize_author(&plain_text(raw))
@@ -294,46 +243,5 @@ mod tests {
         }
         assert!(!is_promo_image("https://cdn.observatornews.ro/2026/12/15/marko-pavlovici.jpg"));
         assert!(is_promo_tag(r#"<img alt="Descarcă aplicația Observator" src="x.png">"#));
-    }
-
-    fn article(title: &str, author: Option<&str>) -> Article {
-        Article {
-            id: title.into(),
-            source: Source::Observator,
-            title: title.into(),
-            summary: String::new(),
-            url: format!("https://observatornews.ro/{title}"),
-            image_url: None,
-            published_at: 1,
-            category: crate::model::Category::Actualitate,
-            is_noise: false,
-            author: author.map(str::to_string),
-            video: false,
-            precision: None,
-            previous_title: None,
-            previous_summary: None,
-            content_updated_at: None, outlet_updated_at: None, has_video: None, video_duration: None, tagged_person: None, archived_copy_url: None,
-        }
-    }
-
-    #[test]
-    fn hydrated_false_positives_are_evicted_for_author_and_topic_searches() {
-        let wanted = Wanted::Author("Andreea Groza".into());
-        let list = vec![
-            article("Real", Some("Andreea Groza")),
-            article("Alt autor", Some("Ion Popescu")),
-            article("Neverificat", None),
-            article("Inițială", Some("Andreea M. Groza")),
-        ];
-        let kept = evict_irrelevant(list, &wanted, |id| id != "Neverificat");
-        let titles: Vec<&str> = kept.iter().map(|a| a.title.as_str()).collect();
-        assert_eq!(titles, ["Real", "Neverificat", "Inițială"], "un-hydrated candidates stay, evicted only after their page is read");
-        // Un-hydrated candidates stay until their page is read.
-        assert!(is_relevant(&article("x", None), false, &wanted, None));
-        let topic = Wanted::Topic("Guvern".into());
-        assert!(!is_relevant(&article("Meci de fotbal", Some("A B")), true, &topic, None));
-        assert!(is_relevant(&article("Meci de fotbal", Some("A B")), true, &topic, Some("Premierul a vorbit despre Guvern")), "hydrated text counts");
-        assert!(is_relevant(&article("Guvernul se reunește", None), true, &topic, None));
-        assert!(looks_like_person("Andreea Groza") && !looks_like_person("guvern"));
     }
 }

@@ -289,9 +289,7 @@ impl Article {
     /// stays, unless it was only made from the address.
     pub fn merge(&mut self, other: &Article) {
         self.settle_date(other.published_at, other.precision, other.outlet_updated_at);
-        if self.title == crate::text::title_from_slug(&self.url) {
-            self.title.clone_from(&other.title);
-        }
+        self.take_headline(other);
         if self.summary.is_empty() {
             self.summary.clone_from(&other.summary);
         }
@@ -310,6 +308,20 @@ impl Article {
         self.previous_title = self.previous_title.take().or_else(|| other.previous_title.clone());
         self.previous_summary = self.previous_summary.take().or_else(|| other.previous_summary.clone());
         self.content_updated_at = self.content_updated_at.or(other.content_updated_at);
+    }
+
+    /// The headline is only the words of the address: a list or a sitemap gave no other.
+    pub fn is_bare(&self) -> bool {
+        self.title == crate::text::title_from_slug(&self.url)
+    }
+
+    /// A headline read somewhere takes the place of one made from the address, with what was
+    /// concluded from it.
+    pub fn take_headline(&mut self, other: &Article) {
+        if self.is_bare() && !other.is_bare() {
+            self.title.clone_from(&other.title);
+            (self.category, self.is_noise) = (other.category, other.is_noise);
+        }
     }
 
     /// The hour of publication is known, not only the day.

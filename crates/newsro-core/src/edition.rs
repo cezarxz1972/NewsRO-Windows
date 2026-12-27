@@ -201,7 +201,7 @@ impl Engine {
         let before = self.store.article_count().unwrap_or(0);
         let mut added = 0;
         for i in 0..days {
-            if stop.is_asked() || self.is_paused() {
+            if stop.is_asked() {
                 break;
             }
             self.days.read(today.adding(-i64::from(i)), &Source::active(), &[], now, stop, Arc::new(|_| {})).await;

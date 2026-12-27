@@ -144,6 +144,8 @@ fn agerpres_politic(page: i64) -> String {
     format!("<html>{}</html>", links.join("\n"))
 }
 
+type Answer = fn(&str) -> String;
+
 /// Every outlet's archive; addresses that start with one of `slow` never answer.
 #[derive(Clone, Default)]
 struct Web {
@@ -152,7 +154,7 @@ struct Web {
     /// What the site says while it wants its browser check passed.
     refusal: Option<String>,
     /// Answers to addresses that start so.
-    also: Option<(&'static str, fn(&str) -> String)>,
+    also: Option<(&'static str, Answer)>,
     asked: Arc<Mutex<Vec<String>>>,
 }
 

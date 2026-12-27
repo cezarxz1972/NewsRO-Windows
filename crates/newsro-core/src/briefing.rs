@@ -227,6 +227,14 @@ impl BriefingPeriod {
             BriefingPeriod::AllDay => (day.start(), day.next_start()),
         }
     }
+
+    /// Whether an article belongs to this part of `day`. One known only to the day (the archives of
+    /// 2008-2010 print no hour) belongs to both halves: which one is not known.
+    pub fn covers(self, article: &Article, day: CalendarDay) -> bool {
+        let part = if article.has_exact_time() { self } else { BriefingPeriod::AllDay };
+        let (from, to) = part.window(day);
+        article.has_verified_date() && (from..to).contains(&article.published_at)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -389,8 +397,6 @@ pub struct DailyBriefing {
     pub sections: Vec<BriefingSection>,
     pub generated_at: i64,
     pub story_count: usize,
-    /// Stories of that day whose hour nobody printed (old archives): they are only in "Toată ziua".
-    pub without_hour: usize,
     /// Outlets that did not answer: an empty Briefing says nothing about them.
     pub silent: Vec<Source>,
     /// The chosen outlets by name; None for all of them.
@@ -478,25 +484,14 @@ fn best_summary(articles: &[&Article], lead: &Article) -> String {
 
 impl DailyBriefingBuilder {
     pub fn build(&self, stories: &[RankedStory], day: CalendarDay, period: BriefingPeriod, scope: &BriefingScope, now: i64) -> DailyBriefing {
-        let (from, to) = period.window(day);
         // One outlet has the page to itself, so it gets twice the lines.
         let depth = if scope.sources.len() == 1 { 2 } else { 1 };
         let is_wanted = |a: &Article| scope.has(a) && (scope.is_picked(a) || !is_soft(a));
         let mut candidates: Vec<(BriefingItem, BriefingDomain)> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
-        let (day_from, day_to) = BriefingPeriod::AllDay.window(day);
-        let mut without_hour = 0;
         for story in stories {
-            let of_day = story.all_articles().filter(|a| a.published_at >= day_from && a.published_at < day_to && a.has_verified_date() && is_wanted(a));
-            // The hour of a story known only to the day is a stand-in, never a reason to call it
-            // morning news.
-            let (placed, unplaced): (Vec<&Article>, Vec<&Article>) = of_day.partition(|a| period == BriefingPeriod::AllDay || a.has_exact_time());
-            let in_window: Vec<&Article> = placed.into_iter().filter(|a| a.published_at >= from && a.published_at < to).collect();
-            let is_shown = |found: &[&Article]| !found.is_empty() && (!is_soft(&story.lead) || found.iter().any(|a| scope.is_picked(a)));
-            if in_window.is_empty() && is_shown(&unplaced) {
-                without_hour += 1;
-            }
-            if !is_shown(&in_window) {
+            let in_window: Vec<&Article> = story.all_articles().filter(|a| period.covers(a, day) && is_wanted(a)).collect();
+            if in_window.is_empty() || (is_soft(&story.lead) && !in_window.iter().any(|a| scope.is_picked(a))) {
                 continue;
             }
             // A story split across two clusters must not appear twice.
@@ -555,7 +550,7 @@ impl DailyBriefingBuilder {
             }
         }
         let story_count = sections.iter().map(|s| s.items.len()).sum();
-        let in_window = stories.iter().flat_map(RankedStory::all_articles).filter(|a| (from..to).contains(&a.published_at));
+        let in_window = stories.iter().flat_map(RankedStory::all_articles).filter(|a| period.covers(a, day));
         DailyBriefing {
             day: day.iso(),
             date_title: day.long_title(),
@@ -564,7 +559,6 @@ impl DailyBriefingBuilder {
             sections,
             generated_at: now,
             story_count,
-            without_hour,
             silent: Vec::new(),
             scope: scope.title(),
             subsite_counts: subsites::counts(in_window),

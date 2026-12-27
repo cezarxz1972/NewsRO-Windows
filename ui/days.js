@@ -97,7 +97,7 @@ function openPartsMenu(anchor, ids, countsNow, onChange, group = null) {
 
 let lastReading = 0;
 const readings = new Map();
-const isFailure = (status) => status?.state === 'failed' || status?.state === 'partial';
+const isFailure = (status) => ['failed', 'partial', 'refused'].includes(status?.state);
 /** Outlets to ask again: those that did not answer, or not to the end. */
 const unfinished = (p) => p.data?.briefing?.silent ?? Object.keys(p.data?.statuses ?? {}).filter((s) => isFailure(p.data.statuses[s]));
 
@@ -131,9 +131,8 @@ async function readDay(p, command, args, draw) {
   if (p.reading !== token) return;
   show(found);
   p.reading = null;
-  // The window was hidden in the meantime: the day goes on where it was left.
+  // The computer went to sleep in the meantime: the day goes on where it was left.
   p.mustGoOn = !!found.data?.isInterrupted;
-  if (p.mustGoOn && state.active) goOn(p);
 }
 
 const onDay = ({ token, data }) => readings.get(token)?.(data);
@@ -144,7 +143,7 @@ function goOn(p) {
   p.ask?.(unfinished(p));
 }
 
-/** The app is on screen again. */
+/** The computer is awake again. */
 const goOnReading = () => [state.briefing, state.edition, search.day].forEach(goOn);
 
 /** What was read no longer answers the question: the answer still on its way is dropped too. */
@@ -209,7 +208,10 @@ function askBriefing(fresh) {
 }
 
 function setBriefing(change) {
+  const today = isoDay(Date.now()), wasToday = briefingDay() === today;
   Object.assign(state.briefing, change);
+  // "Seara" is about now: another day opens whole, and today comes back at this hour.
+  if (wasToday !== (briefingDay() === today)) state.briefing.period = wasToday ? 'allDay' : currentPeriod();
   forget(state.briefing);
   if (state.view === 'briefing') render();
 }
@@ -232,17 +234,15 @@ function renderBriefing() {
 }
 
 function briefingHtml(found) {
-  const hourless = found.withoutHour && state.briefing.period !== 'allDay'
-    ? `<p class="notice">${counted(found.withoutHour, 'știre din această zi nu are', 'știri din această zi nu au')} ora publicării. <button class="btn" data-period="allDay">Arată toată ziua</button></p>` : '';
   if (!found.sections.length) {
-    return hourless + (found.isLoading ? '<div class="skeleton sk-line"></div>'.repeat(8) : '<div class="empty"><strong>Nicio știre în acest interval</strong>Alege altă perioadă, altă zi sau alte surse.</div>');
+    return found.isLoading ? '<div class="skeleton sk-line"></div>'.repeat(8) : '<div class="empty"><strong>Nicio știre în acest interval</strong>Alege altă perioadă, altă zi sau alte surse.</div>';
   }
   return found.sections.map((s) => `<h2 class="section-title">${esc(s.title)}</h2><div class="brief">${s.items.map((it) => {
     remember(it.article);
     return `<button class="brief-item ${state.read.has(it.article.id) ? 'read' : ''}" data-id="${esc(it.article.id)}"><span class="brief-time">${esc(it.time ?? '—')}</span>
       <span><strong>${esc(it.headline)}</strong>${it.summary ? `<span class="brief-sum">${esc(it.summary)}</span>` : ''}
       <span class="brief-src">${it.sources.map(mark).join('')}${it.sourceCount > 1 ? `${it.sourceCount} surse` : esc(SOURCES[it.sources[0]]?.name ?? '')}${partTag(it.article)}</span></span></button>`;
-  }).join('')}</div>`).join('') + hourless;
+  }).join('')}</div>`).join('');
 }
 
 // ---------- Ediție pe dată ----------
@@ -278,6 +278,7 @@ function dayNotes(statuses) {
     failed.length ? `${failed.length === 1 ? 'Nu a răspuns' : 'Nu au răspuns'}: ${names(failed)}.` : '',
     partial.length ? `${partial.length === 1 ? 'Citită doar în parte' : 'Citite doar în parte'}: ${names(partial)}.` : '',
   ].filter(Boolean);
+  for (const s of of('refused')) said.push(`${SOURCES[s]?.name}: ${statuses[s].reason}.`);
   const absent = of('unavailable').map((s) => `${SOURCES[s]?.name}: ${statuses[s].reason}`);
   return (said.length ? retryNotice(said.join(' ')) : '') + (absent.length ? `<p class="notice">${esc(absent.join(' · '))}</p>` : '');
 }

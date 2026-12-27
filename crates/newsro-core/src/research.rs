@@ -9,8 +9,10 @@
 //! until it is read. Hits whose page never mentions the query are dropped and never stored.
 //!
 //! One task owns a search ([`run`]) and everything it starts; dropping its command channel ends
-//! it. While the app is hidden every request stops and nothing runs, not even a timer; each
-//! outlet goes on from the same place afterwards.
+//! it. A hidden window changes nothing for the archives asked for: they are read to the end, which
+//! is never more than a set number of pages. Only pages that would complete rows nobody sees wait.
+//! When the computer goes to sleep every request stops, and each outlet goes on from the same
+//! place afterwards.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -34,7 +36,7 @@ use crate::resolver;
 use crate::search::{matches, sort_results, terms, MatchMode, Sort};
 use crate::service::Engine;
 use crate::store::{Filter, Hydrated};
-use crate::text::{counted, normalize, plain_text, slug, title_from_slug};
+use crate::text::{counted, normalize, plain_text, slug};
 
 /// Pages per outlet: a normal search, a deep one, one "Încarcă articole mai vechi".
 const QUICK_PAGES: u32 = 3;
@@ -206,7 +208,7 @@ pub(crate) fn judge(a: &Article, html: &str, query: &Query) -> (Hydrated, bool) 
         let mentions = resolver::matches(page.author.as_deref().or(a.author.as_deref()), &query.text);
         return (page, mentions);
     }
-    let title = page.title.as_deref().filter(|_| a.title == title_from_slug(&a.url)).unwrap_or(&a.title).to_string();
+    let title = page.title.as_deref().filter(|_| a.is_bare()).unwrap_or(&a.title).to_string();
     let read = Article { title, summary: format!("{} {}", a.summary, page.summary.as_deref().unwrap_or("")), author: page.author.clone(), ..a.clone() };
     if matches(&read, &query.text, query.mode) {
         return (page, true);
@@ -241,7 +243,9 @@ pub enum Command {
     Show(usize),
     /// Rows scrolled into view.
     Appeared(Vec<String>),
-    /// The app is hidden / visible again.
+    /// The window is hidden (true) or on screen again.
+    Hidden(bool),
+    /// The computer goes to sleep / is awake again.
     Pause,
     Resume,
 }
@@ -294,7 +298,8 @@ struct Reading {
 }
 
 enum Event {
-    Local { hits: Vec<Article>, video_only: bool },
+    /// `asked`: the filters it answers.
+    Local { hits: Vec<Article>, asked: (bool, bool) },
     /// The debounce is over: the archives may be asked.
     Begin,
     Page { run: u64, source: Source, step: Box<Step>, goes_on: bool },
@@ -338,6 +343,7 @@ struct Search {
     evicted: HashSet<String>,
     confirmed: HashSet<String>,
 
+    is_hidden: bool,
     is_paused: bool,
     paused_runs: Vec<Reading>,
     must_start: bool,
@@ -382,7 +388,8 @@ pub async fn run(engine: Arc<Engine>, query: Query, deep: Option<bool>, mut comm
         undecided_left: if reads_credits(&query) { CREDIT_BUDGET } else { UNDECIDED_BUDGET },
         evicted: HashSet::new(),
         confirmed: HashSet::new(),
-        is_paused: engine.is_paused(),
+        is_hidden: engine.is_paused(),
+        is_paused: false,
         paused_runs: Vec::new(),
         must_start: false,
         results: Results::default(),
@@ -468,7 +475,7 @@ impl Search {
             let work = async {
                 tokio::time::sleep(LOCAL_DELAY).await;
                 let hits = local_page(&engine, &query, 0).await;
-                let _ = events.send(Event::Local { hits, video_only: query.video_only });
+                let _ = events.send(Event::Local { hits, asked: local_filters(&query) });
                 tokio::time::sleep(ARCHIVE_DELAY).await;
                 let _ = events.send(Event::Begin);
             };
@@ -481,7 +488,7 @@ impl Search {
         tokio::spawn(async move {
             let work = async {
                 let hits = local_page(&engine, &query, offset).await;
-                let _ = events.send(Event::Local { hits, video_only: query.video_only });
+                let _ = events.send(Event::Local { hits, asked: local_filters(&query) });
             };
             stop.run_until_cancelled(work).await;
         });
@@ -493,11 +500,11 @@ impl Search {
                 if sources != self.query.sources {
                     self.shown = SHOWN_STEP;
                 }
-                let asks_local = video_only != self.query.video_only;
+                let asked = local_filters(&self.query);
                 self.query.sort = sort;
                 self.query.sources = sources;
                 self.query.video_only = video_only;
-                if asks_local {
+                if asked != local_filters(&self.query) {
                     // The local index is asked again: its next matches are others under this filter.
                     self.local_offset = 0;
                     self.ask_local();
@@ -540,6 +547,12 @@ impl Search {
             }
             Command::Show(count) => self.shown = self.shown.max(count),
             Command::Appeared(_) => {}
+            Command::Hidden(is_hidden) => {
+                self.is_hidden = is_hidden;
+                if !self.may_read_rows() {
+                    self.stop_rows();
+                }
+            }
             Command::Pause => self.pause(),
             Command::Resume => self.resume(),
         }
@@ -554,11 +567,20 @@ impl Search {
         self.starter.cancel();
         self.paused_runs.extend(self.runs.values().cloned());
         self.stop_runs(|_| true);
+        self.stop_rows();
+    }
+
+    fn stop_rows(&mut self) {
         if let Some(stop) = self.rows_stop.take() {
             stop.cancel();
         }
         // Unfinished rows may be asked for again.
         self.queued.retain(|id| self.read.contains(id));
+    }
+
+    /// Reading a journalist's month is itself the search; other pages only complete rows on screen.
+    fn may_read_rows(&self) -> bool {
+        !self.is_paused && (!self.is_hidden || reads_credits(&self.query))
     }
 
     fn resume(&mut self) {
@@ -647,8 +669,8 @@ impl Search {
     /// Whether the window should hear of it.
     fn take(&mut self, event: Event) -> bool {
         match event {
-            Event::Local { hits, video_only } => {
-                if video_only != self.query.video_only {
+            Event::Local { hits, asked } => {
+                if asked != local_filters(&self.query) {
                     return false;
                 }
                 self.local_offset += hits.len();
@@ -741,7 +763,7 @@ impl Search {
             return false;
         }
         let is_confirmed = self.local.contains(&a.id) || self.confirmed.contains(&a.id) || matches(a, &self.query.text, self.query.mode);
-        !is_confirmed || !a.has_verified_date() || a.title == title_from_slug(&a.url) || (a.author.is_none() && !self.engine.store().needs_hydration(std::slice::from_ref(a)).is_empty())
+        !is_confirmed || !a.has_verified_date() || a.is_bare() || (a.author.is_none() && !self.engine.store().needs_hydration(std::slice::from_ref(a)).is_empty())
     }
 
     /// Reading a month takes hours: pages read in an earlier search are not read again. The name
@@ -766,7 +788,7 @@ impl Search {
 
     /// Rows just scrolled to, then the first rows, then hidden stories only their page can place.
     fn read_rows(&mut self) {
-        if self.is_paused || self.rows_stop.is_some() {
+        if !self.may_read_rows() || self.rows_stop.is_some() {
             return;
         }
         self.skip_read();
@@ -852,10 +874,15 @@ impl Search {
     }
 }
 
+/// The filters that decide which matches of the local index come first.
+fn local_filters(query: &Query) -> (bool, bool) {
+    (query.video_only, query.sort == Sort::Oldest)
+}
+
 async fn local_page(engine: &Arc<Engine>, query: &Query, offset: usize) -> Vec<Article> {
     let (store, query) = (engine.store().clone(), query.clone());
     let work = move || {
-        let filter = Filter { mode: query.mode, sources: &[], period: query.period, video_only: query.video_only, subsites: query.subsites.clone(), is_browsing: query.is_browsing };
+        let filter = Filter { mode: query.mode, sources: &[], period: query.period, video_only: query.video_only, subsites: query.subsites.clone(), is_browsing: query.is_browsing, oldest_first: query.sort == Sort::Oldest };
         store.search_filtered(&query.text, &filter, LOCAL_PAGE, offset).unwrap_or_default()
     };
     tokio::task::spawn_blocking(work).await.unwrap_or_default()

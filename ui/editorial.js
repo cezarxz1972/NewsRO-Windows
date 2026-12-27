@@ -160,7 +160,7 @@ function timelineHtml() {
     <div class="pills"><button class="pill ${oldest ? '' : 'active'}" data-order="new">Cele mai noi întâi</button><button class="pill ${oldest ? 'active' : ''}" data-order="old">Cele mai vechi întâi</button></div></div>
     ${turned(data.days).map((d) => `<section class="line-day"><h3>${esc(d.title)} <small>${counted(d.count, 'articol', 'articole')}</small></h3>
       ${turned(d.clusters).map((c) => `<div class="line-story">${c.map(item).join('')}</div>`).join('')}</section>`).join('')}
-    ${data.capped ? '<p class="notice">Se afișează cele mai recente 200 de potriviri.</p>' : ''}`;
+    ${data.isTruncated ? `<p class="notice">${line.query ? `Se afișează cele mai ${oldest ? 'vechi' : 'recente'} 200 de articole.` : 'Se afișează cele 200 de articole cele mai apropiate în timp de acesta.'}</p>` : ''}`;
 }
 
 const drawTimeline = () => { const box = $('#timeline'); if (box) box.innerHTML = timelineHtml(); };
@@ -232,7 +232,11 @@ function bindEditorial() {
       render();
     } else if (d.compare) openComparison(d.compare);
     else if (d.dossier) openDossier(d.dossier);
-    else if (d.order) { line.oldest = d.order === 'old'; drawTimeline(); }
+    else if (d.order) {
+      line.oldest = d.order === 'old';
+      // A search with more stories than fit begins at its other end.
+      if (line.query && line.data?.isTruncated) showSearchTimeline(); else drawTimeline();
+    }
     else if (d.quote) copyText(state.reader?.quotes?.quotes[d.quote].citation ?? '', 'Citatul a fost copiat');
     else switch (t.id) {
       case 'topic-clear': editorial.topic = null; render(); break;

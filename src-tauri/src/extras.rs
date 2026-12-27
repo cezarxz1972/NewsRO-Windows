@@ -40,7 +40,7 @@ pub async fn export_review(app: AppHandle, state: State<'_, AppState>, articles:
         return Err("Selectează cel puțin un articol.".into());
     }
     let (now, edition) = (now_ms(), day.as_deref().and_then(CalendarDay::parse_iso));
-    dialogs::save_text(&app, format.label(), format.extension(), &review::file_name(format, edition, now), review::render(format, &entries, edition, now)).await
+    dialogs::save_text(&app, format.label(), format.extension(), &review::file_name(format, &entries, edition, now), review::render(format, &entries, edition, now)).await
 }
 
 /// The Briefing on screen as a table for Excel, a page to print or Markdown. `day`, `period` and

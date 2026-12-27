@@ -8,7 +8,7 @@ use rusqlite::{params, OptionalExtension, Row};
 use serde::Serialize;
 
 use crate::citation::escape_markdown;
-use crate::dates::CalendarDay;
+use crate::dates::{now_ms, CalendarDay};
 use crate::entities::{entities, phrase_key, EntityType, NamedEntity};
 use crate::model::{Article, Source};
 use crate::quotes::{self, Quote};
@@ -208,27 +208,33 @@ impl Store {
         }))
     }
 
-    /// The timeline of an open article's core topic (it is always part of its own timeline).
+    /// The timeline of an open article's core topic (it is always part of its own timeline). When
+    /// more stories match than fit, those closest to it in time are kept: the timeline of a story
+    /// from 2012 is about 2012.
     pub fn topic_timeline(&self, article: &Article) -> Result<Timeline> {
         let mut articles = Vec::new();
         if let Some(expression) = timeline::match_expression(&timeline::keywords(&article.title)) {
             let conn = self.conn();
             let mut stmt = conn.prepare_cached(&format!(
                 "SELECT {ARTICLE_COLUMNS} FROM articles_fts f JOIN articles a ON a.rowid = f.rowid
-                 WHERE articles_fts MATCH ?1 AND a.is_noise = 0 ORDER BY a.published_at DESC LIMIT ?2"
+                 WHERE articles_fts MATCH ?1 AND a.is_noise = 0 ORDER BY abs(a.published_at - ?2) LIMIT ?3"
             ))?;
-            let rows = stmt.query_map(params![format!("{{title_norm summary_norm}} : ({expression})"), timeline::LIMIT as i64], Self::row_to_article)?;
+            let moment = if article.has_verified_date() { article.published_at } else { now_ms() };
+            let rows = stmt.query_map(params![format!("{{title_norm summary_norm}} : ({expression})"), moment, timeline::LIMIT as i64], Self::row_to_article)?;
             articles = rows.collect::<rusqlite::Result<Vec<_>>>()?;
         }
+        let is_truncated = articles.len() >= timeline::LIMIT;
         if !articles.iter().any(|a| a.id == article.id) {
             articles.push(article.clone());
         }
-        Ok(timeline::build(&articles))
+        Ok(timeline::build(&articles, is_truncated))
     }
 
-    /// The timeline of a typed search, with its filters.
+    /// The timeline of a typed search, with its filters. When more stories match than fit, it
+    /// begins with the first ones in the order asked for.
     pub fn search_timeline(&self, query: &str, filter: &Filter) -> Result<Timeline> {
-        Ok(timeline::build(&self.search_filtered(query, filter, timeline::LIMIT, 0)?))
+        let articles = self.search_filtered(query, filter, timeline::LIMIT, 0)?;
+        Ok(timeline::build(&articles, articles.len() >= timeline::LIMIT))
     }
 }
 

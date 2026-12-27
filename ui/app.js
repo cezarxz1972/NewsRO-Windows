@@ -58,6 +58,7 @@ const state = {
   autoRefresh: false,
   savedCount: 0,
   active: true,
+  wasOffline: false, // the network came back while the window was hidden
   focused: document.hasFocus(),
   power: { onBattery: false, batterySaver: false, percent: null },
   loadingFeed: false,
@@ -181,9 +182,12 @@ function remember(a, story = null) {
   state.lookup.set(a.id, { article: a, story: story ?? known?.story ?? null });
 }
 
+const cardPicture = (a, isHero) => (a.imageUrl ? `<div class="media"><img src="${isHero ? wideThumb(a.imageUrl) : thumb(a.imageUrl)}" alt="" loading="lazy" decoding="async">${videoBadge(a)}</div>` : '');
+const rowPicture = (a) => (a.imageUrl ? `<div class="thumb"><img src="${thumb(a.imageUrl, 240)}" alt="" loading="lazy" decoding="async">${videoBadge(a, false)}</div>` : '');
+
 function card(a, story, hero = false) {
   remember(a, story);
-  const img = a.imageUrl ? `<div class="media"><img src="${hero ? wideThumb(a.imageUrl) : thumb(a.imageUrl)}" alt="" loading="lazy" decoding="async">${videoBadge(a)}</div>` : '';
+  const img = cardPicture(a, hero);
   return `<button class="card ${hero ? 'hero' : ''} ${state.read.has(a.id) ? 'read' : ''}" data-id="${esc(a.id)}">${img}
     <div class="body"><div class="from">${logo(a.source, hero ? 1.1 : 0.9)}${partTag(a)}</div><h2 class="title">${esc(a.title)}</h2>
     ${a.summary ? `<p class="summary">${esc(a.summary)}</p>` : ''}${metaLine(a, story)}</div></button>`;
@@ -192,7 +196,7 @@ function card(a, story, hero = false) {
 function row(a, story = null, highlight = '') {
   remember(a, story);
   const title = highlight ? highlightTerms(a.title, highlight) : esc(a.title);
-  const pic = a.imageUrl ? `<div class="thumb"><img src="${thumb(a.imageUrl, 240)}" alt="" loading="lazy" decoding="async">${videoBadge(a, false)}</div>` : '';
+  const pic = rowPicture(a);
   return `<button class="row ${a.imageUrl ? '' : 'no-thumb'} ${state.read.has(a.id) ? 'read' : ''}" data-id="${esc(a.id)}">
     <div><div class="from">${logo(a.source, 0.8)}${partTag(a)}</div><h3 class="title">${title}</h3>${!pic && showsVideo(a) ? `<div class="meta">▶ Video${a.videoDuration ? ` · ${videoLength(a.videoDuration)}` : ''}</div>` : ''}${metaLine(a, story)}</div>${pic}</button>`;
 }
@@ -1052,12 +1056,7 @@ function bind() {
 
   document.addEventListener('visibilitychange', () => { setIdle(); updateAutoRefresh(); });
   $('#scroller').addEventListener('scroll', () => { scrolled(); checkEditsSoon(); }, { passive: true });
-  // Back on a network (maybe another one): ask the outlets that did not answer again.
-  window.addEventListener('online', () => {
-    if (!state.active || !(state.failed.size || state.latest?.failed.length)) return;
-    loadFeed(true);
-    if (state.latest) loadLatest();
-  });
+  window.addEventListener('online', connectionReturned);
 }
 
 // ---------- Keyboard ----------
@@ -1165,12 +1164,18 @@ async function start() {
   listen('site-imported', (e) => onSiteImported(e.payload));
   listen('research', (e) => onResearch(e.payload));
   listen('day', (e) => onDay(e.payload));
+  listen('awake', goOnReading);
   listen('extend-progress', (e) => onExtendProgress(e.payload));
   listen('sync', (e) => onSync(e.payload));
   listen('app-active', (e) => {
     state.active = !!e.payload;
     setIdle();
-    if (!state.active) stopVideo(); else { rowsAskedAgain(); goOnReading(); }
+    if (!state.active) stopVideo();
+    else {
+      rowsAskedAgain();
+      goOnReading();
+      if (state.wasOffline) connectionReturned();
+    }
     updateAutoRefresh();
   });
   listen('app-focus', (e) => {

@@ -38,10 +38,24 @@ impl Format {
 
 const COLUMNS: [&str; 8] = ["Data", "Ora", "Sursa", "Autor", "Categorie", "Titlu", "Rezumat", "Link"];
 
-/// "NewsRO-Revista-Presei-2026-12-21.csv"; "NewsRO-Editia-2014-05-03.csv" for the stories of one day.
-pub fn file_name(format: Format, edition: Option<CalendarDay>, now: i64) -> String {
-    let (name, day) = edition.map_or(("Revista-Presei", CalendarDay::containing(now)), |day| ("Editia", day));
-    format!("NewsRO-{name}-{}.{}", day.iso(), format.extension())
+/// The first and last day a press review is about: today for the current news, the days of the
+/// stories themselves for older ones (picked today from the archive of 14 May 2012, it is the press
+/// review of 14 May 2012).
+fn days_of(entries: &[ExportEntry], now: i64) -> (CalendarDay, CalendarDay) {
+    let today = CalendarDay::containing(now);
+    let days = || entries.iter().map(|e| &e.article).filter(|a| a.has_verified_date()).map(|a| CalendarDay::containing(a.published_at));
+    match (days().min(), days().max()) {
+        (Some(first), Some(last)) if last < today.adding(-1) => (first, last),
+        _ => (today, today),
+    }
+}
+
+/// "NewsRO-Revista-Presei-2026-12-21.csv", with the days of its stories when they are older;
+/// "NewsRO-Editia-2014-05-03.csv" for the stories of one day.
+pub fn file_name(format: Format, entries: &[ExportEntry], edition: Option<CalendarDay>, now: i64) -> String {
+    let (name, (first, last)) = edition.map_or_else(|| ("Revista-Presei", days_of(entries, now)), |day| ("Editia", (day, day)));
+    let days = if first == last { first.iso() } else { format!("{}-{}", first.iso(), last.iso()) };
+    format!("NewsRO-{name}-{days}.{}", format.extension())
 }
 
 /// `edition`: the day all the stories belong to, when they are not a selection of the person's.
@@ -52,10 +66,11 @@ pub fn render(format: Format, entries: &[ExportEntry], edition: Option<CalendarD
         let (a, b) = (&a.article, &b.article);
         b.has_verified_date().cmp(&a.has_verified_date()).then(b.published_at.cmp(&a.published_at)).then_with(|| a.id.cmp(&b.id))
     });
+    let (title, day) = heading(entries, edition, now);
     match format {
         Format::Csv => csv(&sorted),
-        Format::Html => html(&sorted, edition, now),
-        Format::Markdown => markdown(&sorted, edition, now),
+        Format::Html => html(&sorted, title, &day, now),
+        Format::Markdown => markdown(&sorted, title, &day),
     }
 }
 
@@ -169,11 +184,16 @@ fn document(title: &str, meta: &str, body: &str, now: i64) -> String {
     )
 }
 
-fn heading(edition: Option<CalendarDay>, now: i64) -> (&'static str, String) {
-    edition.map_or_else(|| ("Revista presei", CalendarDay::containing(now).long_title()), |day| ("Ediția zilei", day.long_title()))
+fn heading(entries: &[ExportEntry], edition: Option<CalendarDay>, now: i64) -> (&'static str, String) {
+    if let Some(day) = edition {
+        return ("Ediția zilei", day.long_title());
+    }
+    let (first, last) = days_of(entries, now);
+    let numeric = |d: CalendarDay| format!("{:02}.{:02}.{}", d.day, d.month, d.year);
+    ("Revista presei", if first == last { first.long_title() } else { format!("{} – {}", numeric(first), numeric(last)) })
 }
 
-fn html(entries: &[&ExportEntry], edition: Option<CalendarDay>, now: i64) -> String {
+fn html(entries: &[&ExportEntry], title: &str, day: &str, now: i64) -> String {
     let mut body = String::from("<ol class=\"entries\">\n");
     for e in entries {
         let a = &e.article;
@@ -184,7 +204,6 @@ fn html(entries: &[&ExportEntry], edition: Option<CalendarDay>, now: i64) -> Str
         body += &entry_html(&byline, &a.title, &summary(a), &a.url);
     }
     body += "</ol>\n";
-    let (title, day) = heading(edition, now);
     document(title, &format!("{day} · {}", counted(entries.len(), "articol", "articole")), &body, now)
 }
 
@@ -228,9 +247,8 @@ pub fn render_briefing(format: Format, briefing: &DailyBriefing) -> String {
 
 // ---------- Markdown ----------
 
-fn markdown(entries: &[&ExportEntry], edition: Option<CalendarDay>, now: i64) -> String {
+fn markdown(entries: &[&ExportEntry], title: &str, day: &str) -> String {
     let count = counted(entries.len(), "articol", "articole");
-    let (title, day) = heading(edition, now);
     let mut lines = vec![format!("# {title}"), String::new(), format!("_{day} · {count} · exportat din NewsRO_")];
     for e in entries {
         let a = &e.article;
@@ -288,10 +306,23 @@ mod tests {
         assert!(page.contains("Ana Pop · 21.12.2026 14:05 · Actualitate"));
         let md = render(Format::Markdown, &entries(), None, now);
         assert!(md.starts_with("# Revista presei\n\n_") && md.contains("**HotNews** · 21.12.2026 · Actualitate"));
-        assert_eq!(file_name(Format::Csv, None, now), "NewsRO-Revista-Presei-2026-12-21.csv");
+        assert_eq!(file_name(Format::Csv, &entries(), None, now), "NewsRO-Revista-Presei-2026-12-21.csv");
         let day = CalendarDay::new(2014, 5, 3);
-        assert_eq!(file_name(Format::Html, day, now), "NewsRO-Editia-2014-05-03.html");
+        assert_eq!(file_name(Format::Html, &entries(), day, now), "NewsRO-Editia-2014-05-03.html");
         assert!(render(Format::Html, &entries(), day, now).contains("<h1>Ediția zilei</h1>\n<p class=\"meta\">Sâmbătă, 3 mai 2014 · 3 articole"));
+    }
+
+    #[test]
+    fn a_press_review_of_old_stories_carries_their_days() {
+        let now = bucharest_time(2026, 12, 21, 18, 0, 0).unwrap();
+        let at = |d| ExportEntry { article: sample("Titlu", Source::Protv, bucharest_time(2012, 5, d, 9, 0, 0).unwrap()), author: None, date: None };
+        assert_eq!(file_name(Format::Csv, &[at(14)], None, now), "NewsRO-Revista-Presei-2012-05-14.csv");
+        assert!(render(Format::Markdown, &[at(14)], None, now).contains("_Luni, 14 mai 2012 · 1 articol"));
+        assert_eq!(file_name(Format::Csv, &[at(14), at(12)], None, now), "NewsRO-Revista-Presei-2012-05-12-2012-05-14.csv");
+        assert!(render(Format::Html, &[at(14), at(12)], None, now).contains("12.05.2012 – 14.05.2012 · 2 articole"));
+        // One story of today makes it today's review.
+        let mixed: Vec<ExportEntry> = entries().into_iter().chain([at(14)]).collect();
+        assert_eq!(file_name(Format::Csv, &mixed, None, now), "NewsRO-Revista-Presei-2026-12-21.csv");
     }
 
     #[test]
@@ -317,8 +348,7 @@ mod tests {
             assert!(text.contains("13:00") && !text.contains("Știrile ProTV · 12:00") && !text.contains("</span> · 12:00"), "{text}");
         }
         assert_eq!(briefing_file_name(Format::Html, &briefing), "NewsRO-Briefing-2016-05-03-toata-ziua.html");
-        // A story whose hour is not known belongs to neither half of the day, and that is said.
-        let morning = build(BriefingPeriod::Morning);
-        assert_eq!((morning.story_count, morning.without_hour), (0, 1));
+        // A story whose hour is not known belongs to both halves of the day.
+        assert_eq!([BriefingPeriod::Morning, BriefingPeriod::Evening].map(|p| build(p).story_count), [1, 2]);
     }
 }

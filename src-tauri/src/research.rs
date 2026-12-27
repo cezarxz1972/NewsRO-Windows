@@ -1,8 +1,9 @@
 //! All-time search ("Cercetare profundă"): the window starts it, steers it and hears of every
-//! change as a `research` event. One search runs at a time; leaving the search view ends it, and
-//! while the window is hidden it neither asks nor wakes.
+//! change as a `research` event. One search runs at a time; leaving the search view ends it. Behind
+//! a hidden window it reads the archives it was asked for to their end, then nothing wakes.
 
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use newsro_core::dates::now_ms;
 use newsro_core::model::Source;
@@ -18,19 +19,32 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 use crate::commands::sources;
 use crate::AppState;
 
-/// The running search: its number, given by the window, and the way to steer it.
+/// The running search.
+struct Running {
+    /// Its number, given by the window.
+    token: u64,
+    /// The way to steer it.
+    commands: UnboundedSender<Command>,
+    /// Archives are being read, or pages that decide what belongs in the result.
+    is_reading: Arc<AtomicBool>,
+}
+
 #[derive(Default)]
-pub struct Research(Mutex<Option<(u64, UnboundedSender<Command>)>>);
+pub struct Research(Mutex<Option<Running>>);
 
 impl Research {
-    fn slot(&self) -> std::sync::MutexGuard<'_, Option<(u64, UnboundedSender<Command>)>> {
+    fn slot(&self) -> std::sync::MutexGuard<'_, Option<Running>> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn send(&self, command: Command) {
-        if let Some((_, running)) = &*self.slot() {
-            let _ = running.send(command);
+        if let Some(running) = &*self.slot() {
+            let _ = running.commands.send(command);
         }
+    }
+
+    pub fn is_reading(&self) -> bool {
+        self.slot().as_ref().is_some_and(|r| r.is_reading.load(Ordering::SeqCst))
     }
 }
 
@@ -82,9 +96,14 @@ pub fn research_start(app: AppHandle, state: State<'_, AppState>, token: u64, qu
         return;
     }
     let (commands, inbox) = unbounded_channel();
-    *slot = Some((token, commands));
+    let is_reading = Arc::new(AtomicBool::new(true));
+    *slot = Some(Running { token, commands, is_reading: is_reading.clone() });
     tauri::async_runtime::spawn(research::run(state.engine.clone(), query, deep, inbox, move |snapshot| {
+        let goes_on = snapshot.progress.is_some() || snapshot.checking > 0;
         let _ = app.emit("research", Update { token, snapshot });
+        if is_reading.swap(goes_on, Ordering::SeqCst) && !goes_on {
+            crate::reading_ended(&app);
+        }
     }));
 }
 
@@ -115,9 +134,9 @@ pub fn research_command(state: State<'_, AppState>, token: u64, command: Steer) 
         Steer::Show { count } => Command::Show(count),
         Steer::Appeared { ids } => Command::Appeared(ids),
     };
-    if let Some((running, commands)) = &*state.research.slot() {
-        if *running == token {
-            let _ = commands.send(command);
+    if let Some(running) = &*state.research.slot() {
+        if running.token == token {
+            let _ = running.commands.send(command);
         }
     }
 }

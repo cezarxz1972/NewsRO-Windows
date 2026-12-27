@@ -21,9 +21,8 @@ use crate::day_archive::DayArchive;
 use crate::external;
 use crate::extract::{extract_article, extract_page_meta, PageMeta};
 use crate::feed::{feed_articles, parse_feed, Feed};
-use crate::gate::asks_for_crawl_delay;
+use crate::gate::{asks_for_crawl_delay, is_slow, COURTESY, VISIBLE_COURTESY};
 use crate::health::{Channel, Route, Tracker};
-use crate::hygiene::{self, Wanted};
 use crate::images::{self, DiskCache, MemoryCache};
 use crate::model::{Article, ExtractedArticle, ExtractionMethod, Precision, RankedStory, Source};
 use crate::net::{Http, NetError, MAX_TEXT};
@@ -65,15 +64,6 @@ pub struct LatestResult {
     pub failed: Vec<Source>,
     pub needs_check: Vec<Source>,
     pub items: Vec<Article>,
-}
-
-/// A hydrated article pushed live to the UI; `evicted` = the post-hydration relevance filter
-/// found it does not match the searched journalist / topic.
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HydrationUpdate {
-    pub article: Article,
-    pub evicted: bool,
 }
 
 /// Opened article: the readable content plus the archive row it updated (author + exact date).
@@ -135,6 +125,8 @@ pub struct Engine {
     hydration_epoch: AtomicU64,
     /// Names are being read from the archive.
     indexing: AtomicBool,
+    /// The [`Engine::generation`] whose background sweep is running: one at a time is enough.
+    sweeping: Mutex<Option<u64>>,
     /// Number of priority-1 hydrations running (the background sweep yields to them).
     priority_active: AtomicUsize,
     paused: AtomicBool,
@@ -165,6 +157,23 @@ impl<'a> Busy<'a> {
 impl Drop for Busy<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// One pass over the pages of a view, or one background sweep: it ends when the view changes or the
+/// app is hidden.
+#[derive(Clone, Copy)]
+struct Round {
+    epoch: u64,
+    generation: u64,
+}
+
+/// Frees the place of the background sweep, unless a newer one has it.
+struct Sweeping<'a>(&'a Mutex<Option<u64>>, u64);
+
+impl Drop for Sweeping<'_> {
+    fn drop(&mut self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).take_if(|generation| *generation == self.1);
     }
 }
 
@@ -217,6 +226,7 @@ impl Engine {
             generation: AtomicU64::new(0),
             hydration_epoch: AtomicU64::new(0),
             indexing: AtomicBool::new(false),
+            sweeping: Mutex::default(),
             priority_active: AtomicUsize::new(0),
             paused: AtomicBool::new(false),
             articles: Mutex::new(Vec::new()),
@@ -296,6 +306,14 @@ impl Engine {
             self.http.breaker().forget();
         }
         moved && self.http.gate().network_changed()
+    }
+
+    /// Online again after a break, or awake again: what failed meanwhile says nothing about the
+    /// outlets, so they and their pictures may be asked at once.
+    pub fn network_returned(&self) {
+        self.notice_network();
+        self.pictures.forget_refusals();
+        self.http.breaker().forget();
     }
 
     /// What the archive holds from outlets that did not answer, so their stories stay on screen.
@@ -897,122 +915,151 @@ impl Engine {
 
     // ---------- Hydration (authors + exact dates) ----------
 
-    /// Starts a new priority-1 hydration generation: a query / view change cancels the previous one.
+    /// Starts a new priority-1 hydration round: a query / view change cancels the previous one.
     pub fn begin_hydration(&self) -> u64 {
         self.hydration_epoch.fetch_add(1, Ordering::SeqCst) + 1
     }
 
-    fn hydration_cancelled(&self, epoch: u64, generation: u64) -> bool {
-        self.is_paused() || self.generation() != generation || (epoch != 0 && self.hydration_epoch.load(Ordering::SeqCst) != epoch)
+    fn round(&self, epoch: u64) -> Round {
+        Round { epoch, generation: self.generation() }
+    }
+
+    fn is_over(&self, round: Round) -> bool {
+        self.is_paused() || self.generation() != round.generation || (round.epoch != 0 && self.hydration_epoch.load(Ordering::SeqCst) != round.epoch)
     }
 
     /// Reads one article page (6 s timeout): byline + exact publish time are written back to
     /// SQLite immediately. A failed / timed-out fetch records nothing, so it is retried later; a
     /// successful fetch with no byline is a negative cache entry (each URL fetched at most once).
-    async fn hydrate_one(&self, a: &Article, with_text: bool) -> Option<(Article, Option<String>)> {
+    async fn hydrate_one(&self, a: &Article) -> Option<Article> {
         let html = within(Duration::from_secs(6), self.http.get_text(&a.url, false)).await.and_then(Result::ok)?;
         self.last_read.lock().unwrap_or_else(|e| e.into_inner()).insert(a.id.clone(), now_ms());
         let url = a.url.clone();
-        let (meta, text) = tokio::task::spawn_blocking(move || {
-            let meta = extract_page_meta(&html, &url);
-            let text = with_text.then(|| {
-                let article = extract_article(&html, &url, "", "");
-                if article.method == ExtractionMethod::FeedSummary {
-                    return String::new();
-                }
-                article.blocks.iter().filter_map(|b| b.text()).collect::<Vec<_>>().join("\n")
-            });
-            (meta, text)
-        })
-        .await
-        .ok()?;
+        let meta = tokio::task::spawn_blocking(move || extract_page_meta(&html, &url)).await.ok()?;
         let author = meta.author.as_deref().and_then(crate::author::normalize_author);
-        let page = crate::store::Hydrated { author, published: meta.published, modified: meta.modified, title: meta.title.clone(), summary: meta.summary.clone(), image: meta.image.clone(), has_video: Some(meta.has_video), video_duration: meta.video_duration };
+        let page = crate::store::Hydrated { author, published: meta.published, modified: meta.modified, title: meta.title, summary: meta.summary, image: meta.image, has_video: Some(meta.has_video), video_duration: meta.video_duration };
         let updated = self.store.record_page(&a.id, &page, now_ms()).ok().flatten();
-        if let Some(t) = text.as_deref().filter(|t| t.split_whitespace().count() > 30) {
-            let _ = self.store.store_body(&a.id, t, now_ms());
-        }
-        Some((updated.unwrap_or_else(|| a.clone()), text))
+        Some(updated.unwrap_or_else(|| a.clone()))
     }
 
-    /// PRIORITY 1: on-demand hydration of the visible cards and ALL loaded search / date-edition
-    /// results missing an author or a verified date. Batches of 4 concurrent fetches, 6 s each,
-    /// cancellable (`begin_hydration` on query change; pause on hide / minimize / Battery Saver).
-    /// With `wanted`, hydrated candidates that do not match the searched journalist / topic are
-    /// reported as `evicted`. `on_update` runs for every article that gained information.
-    pub async fn hydrate<F>(self: Arc<Self>, articles: Vec<Article>, wanted: Option<Wanted>, epoch: u64, on_update: F)
+    /// Reads a page for the window; false when nobody waits for it any more.
+    async fn hydrate_and_tell(&self, a: &Article, round: Round, on_update: &(impl Fn(Article) + Sync)) -> bool {
+        let read = self.hydrate_one(a).await;
+        if self.is_over(round) {
+            return false;
+        }
+        if let Some(article) = read {
+            on_update(article);
+        }
+        true
+    }
+
+    /// Waits until the site has room for one more page, `spare` pages left to others; false when
+    /// the page is not wanted any more or the site refuses.
+    async fn waits_for_room(&self, url: &str, spare: usize, round: Round) -> bool {
+        const LOOK: Duration = Duration::from_secs(5);
+        let is_wanted = || !self.is_over(round) && !self.http.gate().is_blocked(url);
+        while is_wanted() {
+            if self.http.wait_paced_briefly(url, spare, LOOK).await {
+                return is_wanted();
+            }
+            // A page nobody waits for any more is given up within seconds.
+            tokio::time::sleep(self.http.gate().pause(url, spare, now_ms()).clamp(Duration::from_secs(1), LOOK * 3)).await;
+        }
+        false
+    }
+
+    /// PRIORITY 1: on-demand hydration of the visible cards and of the loaded results of a day
+    /// missing an author, a verified date or a picture. At most 4 pages at once, 6 s each,
+    /// cancellable (`begin_hydration` on a view change; pause on hide / minimize). `on_update` runs
+    /// for every page read.
+    ///
+    /// Sites that ask for a pause between pages, or allow only so many in a few minutes, hold
+    /// nobody up: their pages are read on their own, one by one.
+    pub async fn hydrate<F>(self: Arc<Self>, articles: Vec<Article>, epoch: u64, on_update: F)
     where
-        F: Fn(HydrationUpdate) + Send + Sync + 'static,
+        F: Fn(Article) + Send + Sync + 'static,
     {
-        let generation = self.generation();
+        /// Pages of a slow site read for one view (about what fits on two screens), and how many
+        /// of them may use a larger part of its allowance.
+        const SLOW_DEPTH: usize = 40;
+        const SLOW_FIRST: usize = 8;
+        let round = self.round(epoch);
         let on_update = Arc::new(on_update);
         let pending: HashSet<String> = self.store.needs_hydration(&articles).into_iter().collect();
         let todo: Vec<Article> = articles.into_iter().filter(|a| pending.contains(&a.id)).collect();
         if todo.is_empty() {
             return;
         }
-        // Given back however this ends: the search may drop the whole call half-way.
-        let _busy = Busy::new(&self.priority_active);
-        let with_text = matches!(wanted, Some(Wanted::Topic(_)));
-        let mut tasks = Vec::new();
-        // Sites that ask for a pause between pages are read one page at a time, beside the rest.
+        // Given back however this ends: the caller may drop the whole call half-way.
+        let busy = Busy::new(&self.priority_active);
+        let (slow, todo): (Vec<Article>, Vec<Article>) = todo.into_iter().partition(|a| is_slow(&a.url));
         let (polite, todo): (Vec<Article>, Vec<Article>) = todo.into_iter().partition(|a| asks_for_crawl_delay(&a.url));
+        let mut tasks = Vec::new();
         if !polite.is_empty() {
-            let (engine, on_update, wanted) = (self.clone(), on_update.clone(), wanted.clone());
+            let (engine, on_update) = (self.clone(), on_update.clone());
             tasks.push(tokio::spawn(async move {
                 for a in polite {
-                    if engine.hydration_cancelled(epoch, generation) || engine.http.gate().is_blocked(&a.url) {
+                    if engine.is_over(round) || engine.http.gate().is_blocked(&a.url) {
                         return;
                     }
                     engine.http.wait_turn(&a.url).await;
-                    let Some((article, text)) = engine.hydrate_one(&a, with_text).await else { continue };
-                    if engine.hydration_cancelled(epoch, generation) {
+                    if !engine.hydrate_and_tell(&a, round, &*on_update).await {
                         return;
                     }
-                    let evicted = wanted.as_ref().is_some_and(|w| !hygiene::is_relevant(&article, true, w, text.as_deref()));
-                    on_update(HydrationUpdate { article, evicted });
                 }
             }));
         }
+        let unhurried = {
+            let (engine, on_update) = (self.clone(), on_update.clone());
+            tokio::spawn(async move {
+                for (i, a) in slow.iter().take(SLOW_DEPTH).enumerate() {
+                    let spare = if i < SLOW_FIRST { VISIBLE_COURTESY } else { COURTESY };
+                    if !engine.waits_for_room(&a.url, spare, round).await || !engine.hydrate_and_tell(a, round, &*on_update).await {
+                        return;
+                    }
+                }
+            })
+        };
         for a in todo {
-            if self.hydration_cancelled(epoch, generation) {
-                break;
-            }
             let Ok(permit) = self.hydrate_net.clone().acquire_owned().await else { break };
-            if self.hydration_cancelled(epoch, generation) {
+            if self.is_over(round) {
                 break;
             }
-            let (engine, on_update, wanted) = (self.clone(), on_update.clone(), wanted.clone());
+            let (engine, on_update) = (self.clone(), on_update.clone());
             tasks.push(tokio::spawn(async move {
                 let _permit = permit;
-                let Some((article, text)) = engine.hydrate_one(&a, with_text).await else { return };
-                if engine.hydration_cancelled(epoch, generation) {
-                    return;
-                }
-                let evicted = wanted.as_ref().is_some_and(|w| !hygiene::is_relevant(&article, true, w, text.as_deref()));
-                on_update(HydrationUpdate { article, evicted });
+                engine.hydrate_and_tell(&a, round, &*on_update).await;
             }));
         }
         for t in tasks {
             let _ = t.await;
         }
+        // What is left waits for room most of the time: the background sweep need not.
+        drop(busy);
+        let _ = unhurried.await;
     }
 
     /// Latest rows on screen: when did the outlet last edit them? Read from the article page for the
     /// outlets whose feed does not say, each page at most once in 15 minutes.
     pub async fn check_edits<F>(self: Arc<Self>, articles: Vec<Article>, on_update: F)
     where
-        F: Fn(HydrationUpdate),
+        F: Fn(Article),
     {
-        let generation = self.generation();
+        let round = self.round(0);
         for a in self.due_edit_checks(articles, now_ms()) {
+            if is_slow(&a.url) && !self.http.wait_paced_briefly(&a.url, COURTESY, Duration::from_secs(5)).await {
+                // Checked another time.
+                self.last_read.lock().unwrap_or_else(|e| e.into_inner()).remove(&a.id);
+                continue;
+            }
             let Ok(_permit) = self.hydrate_net.acquire().await else { return };
-            if self.hydration_cancelled(0, generation) {
+            if self.is_over(round) {
                 return;
             }
-            let Some((article, _)) = self.hydrate_one(&a, false).await else { continue };
+            let Some(article) = self.hydrate_one(&a).await else { continue };
             if article != a {
-                on_update(HydrationUpdate { article, evicted: false });
+                on_update(article);
             }
         }
     }
@@ -1037,62 +1084,95 @@ impl Engine {
 
     /// PRIORITY 2: background sweep over everything stored (all six outlets, every category, no
     /// 20–30 item blind spot) that still has no byline check. Yields to priority-1 work and stops
-    /// immediately when the app is hidden, minimized or in Battery Saver (pause / generation bump).
-    pub async fn sweep_authors<F>(self: Arc<Self>, max: usize, on_update: F)
+    /// when the app is hidden, minimized or in Battery Saver (pause / generation bump). One runs at
+    /// a time. Pages a site has no room for now are read later, while the others go on.
+    /// `allowed` is asked before every batch (Battery Saver may start meanwhile).
+    pub async fn sweep_authors<F>(self: Arc<Self>, max: usize, allowed: impl Fn() -> bool, on_update: F)
     where
-        F: Fn(HydrationUpdate) + Send + Sync + 'static,
+        F: Fn(Article) + Send + Sync + 'static,
     {
         /// Pages that fail one after another: the network is gone or the outlets are down.
         const GIVE_UP: usize = 6;
-        let generation = self.generation();
+        /// Read a few at a time, not one per wake-up.
+        const REST: Duration = Duration::from_secs(60);
+        let round = self.round(0);
+        {
+            let mut sweeping = self.sweeping.lock().unwrap_or_else(|e| e.into_inner());
+            if *sweeping == Some(round.generation) {
+                return;
+            }
+            *sweeping = Some(round.generation);
+        }
+        let _done = Sweeping(&self.sweeping, round.generation);
         let failures = Arc::new(AtomicUsize::new(0));
         // Pages that did not load wait for the next sweep; their stories stay unchecked.
         let failed: Arc<Mutex<HashSet<String>>> = Arc::default();
         let mut done = 0;
-        while done < max && failures.load(Ordering::SeqCst) < GIVE_UP {
+        while done < max && failures.load(Ordering::SeqCst) < GIVE_UP && allowed() {
             let skip: Vec<Source> = Source::active().into_iter().filter(|s| asks_for_crawl_delay(s.home()) || self.http.gate().is_blocked(s.home())).collect();
-            let batch: Vec<Article> = {
-                let missed = failed.lock().unwrap_or_else(|e| e.into_inner());
-                let list = self.store.unchecked_articles(48 + missed.len(), &skip).unwrap_or_default();
-                let gate = self.http.gate();
-                list.into_iter().filter(|a| !missed.contains(&a.id) && gate.takes_background_turn(&a.url, now_ms())).take(24).collect()
-            };
+            let missed = failed.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let gate = self.http.gate();
+            let mut batch: Vec<Article> = self.store.unchecked_articles(200 + missed.len(), &skip).unwrap_or_default();
+            batch.retain(|a| !missed.contains(&a.id));
+            let is_waiting = batch.iter().any(|a| is_slow(&a.url));
+            // As many pages of a slow site as it has room for.
+            let mut room = HashMap::new();
+            batch.retain(|a| {
+                if is_slow(&a.url) {
+                    let room = room.entry(a.source).or_insert_with(|| gate.room(&a.url, COURTESY, now_ms()));
+                    let fits = *room > 0;
+                    *room = room.saturating_sub(1);
+                    return fits;
+                }
+                gate.takes_background_turn(&a.url, now_ms())
+            });
+            batch.truncate(24);
             if batch.is_empty() {
-                break;
+                if !is_waiting {
+                    break;
+                }
+                tokio::time::sleep(REST).await;
+                if self.is_over(round) {
+                    return;
+                }
+                continue;
             }
             let mut tasks = Vec::new();
             for a in batch {
                 while self.priority_active.load(Ordering::SeqCst) > 0 {
-                    if self.hydration_cancelled(0, generation) {
+                    if self.is_over(round) {
                         return;
                     }
                     tokio::time::sleep(Duration::from_millis(250)).await;
                 }
-                if self.hydration_cancelled(0, generation) {
-                    return;
+                if is_slow(&a.url) && !self.http.wait_paced_briefly(&a.url, COURTESY, Duration::from_secs(1)).await {
+                    continue;
                 }
                 let Ok(permit) = self.hydrate_net.clone().acquire_owned().await else { return };
+                if self.is_over(round) {
+                    return;
+                }
                 if failures.load(Ordering::SeqCst) >= GIVE_UP {
                     break;
                 }
                 let (engine, failures, failed) = (self.clone(), failures.clone(), failed.clone());
                 tasks.push(tokio::spawn(async move {
                     let _permit = permit;
-                    let found = engine.hydrate_one(&a, false).await;
+                    let found = engine.hydrate_one(&a).await;
                     if found.is_some() {
                         failures.store(0, Ordering::SeqCst);
                     } else {
                         failures.fetch_add(1, Ordering::SeqCst);
                         failed.lock().unwrap_or_else(|e| e.into_inner()).insert(a.id);
                     }
-                    found.map(|(article, _)| article)
+                    found
                 }));
                 done += 1;
                 tokio::time::sleep(Duration::from_millis(120)).await;
             }
             for t in tasks {
                 if let Ok(Some(article)) = t.await {
-                    on_update(HydrationUpdate { article, evicted: false });
+                    on_update(article);
                 }
             }
         }
@@ -1242,7 +1322,7 @@ mod tests {
         }
         store.upsert_articles(&mut list).unwrap();
         let engine = Arc::new(Engine::new(store.clone(), None, EngineConfig::default()));
-        engine.clone().sweep_authors(400, |_| panic!("nothing was read")).await;
+        engine.clone().sweep_authors(400, || true, |_| panic!("nothing was read")).await;
         assert_eq!(store.unchecked_articles(100, &[]).unwrap().len(), 40, "the next sweep tries them again");
         assert_eq!(engine.priority_active.load(Ordering::SeqCst), 0);
     }
@@ -1253,7 +1333,7 @@ mod tests {
         let engine = Arc::new(Engine::new(store, None, EngineConfig::default()));
         let story = Article { url: "http://127.0.0.1:1/a".into(), precision: Some(Precision::Unknown), ..crate::model::sample("O știre", Source::Hotnews, 1) };
         {
-            let work = engine.clone().hydrate(vec![story], None, 0, |_| {});
+            let work = engine.clone().hydrate(vec![story], 0, |_| {});
             futures::pin_mut!(work);
             let _ = futures::poll!(&mut work);
             assert_eq!(engine.priority_active.load(Ordering::SeqCst), 1);

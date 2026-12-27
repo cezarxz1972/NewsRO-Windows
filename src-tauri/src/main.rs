@@ -2,8 +2,9 @@
 //!
 //! The window shows a vanilla HTML/CSS/JS frontend. All networking, parsing, ranking, search,
 //! storage, thumbnail downsampling and video resolution run in compiled Rust; the frontend only
-//! renders. When the window is minimized the app cancels background work, drops its in-memory
-//! caches and asks WebView2 to suspend, so idle RAM and CPU drop to near zero.
+//! renders. When the window is minimized the app cancels background work and drops its in-memory
+//! caches; an archive the person asked for is read to its end, then WebView2 is asked to suspend,
+//! so idle RAM and CPU drop to near zero.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -31,6 +32,7 @@ use newsro_core::maintenance::{CacheMaintenanceService, Trigger};
 use newsro_core::research::Command;
 use newsro_core::store::Store;
 use tauri::{Emitter, Manager, WindowEvent};
+use webview::Page;
 
 pub struct AppState {
     pub engine: Arc<Engine>,
@@ -38,7 +40,7 @@ pub struct AppState {
     pub research: research::Research,
     pub days: days::Days,
     /// "Extinde indexul local" while it runs.
-    pub extending: Mutex<Option<Stopper>>,
+    pub extending: Mutex<Option<(u64, Stopper)>>,
     pub hydration_epoch: AtomicU64,
     /// A video is playing: the WebView2 cache must not be touched.
     pub video_active: AtomicBool,
@@ -105,6 +107,7 @@ fn commands() -> Commands {
         commands::toggle_fullscreen,
         commands::open_external,
         commands::set_active,
+        commands::network_returned,
         personal::list_sources,
         personal::add_source,
         personal::update_source,
@@ -218,6 +221,7 @@ fn main() {
             alerts::update_tray(app.handle(), &alert_settings)?;
             alerts::spawn_background_checks(app.handle().clone());
             sync::start(app.handle());
+            power::watch_sleep(app.handle());
             if let Some(window) = app.get_webview_window("main") {
                 webview::configure(&window);
                 let _ = window.show();
@@ -283,24 +287,68 @@ pub fn set_active(app: &tauri::AppHandle, state: &AppState, label: &str, active:
     }
     if active {
         state.engine.resume();
-        state.research.send(Command::Resume);
     } else {
         state.engine.suspend();
-        state.research.send(Command::Pause);
-        state.days.interrupt();
     }
+    state.research.send(Command::Hidden(!active));
     if !active {
         let _ = app.emit("app-active", false);
         sync::flush(app);
         run_maintenance(app, Trigger::Hide);
     }
     if let Some(w) = app.get_webview_window(label) {
-        webview::set_suspended(&w, !active);
+        let page = if active { Page::OnScreen } else if is_reading(state) { Page::Hidden } else { Page::Asleep };
+        webview::set_page(&w, page);
     }
     // Only a resumed renderer runs the event.
     if active {
         let _ = app.emit("app-active", true);
     }
+}
+
+/// An archive the person asked for is still being read.
+fn is_reading(state: &AppState) -> bool {
+    state.days.is_reading() || state.research.is_reading() || state.extending.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+}
+
+/// A reading ended. Behind a hidden window the page sleeps from here on, a moment later, so that
+/// it still takes the answer.
+pub fn reading_ended(app: &tauri::AppHandle) {
+    let is_over = |app: &tauri::AppHandle| app.try_state::<AppState>().is_some_and(|s| s.engine.is_paused() && !is_reading(&s));
+    if !is_over(app) {
+        return;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        if let (true, Some(window)) = (is_over(&app), app.get_webview_window("main")) {
+            webview::set_page(&window, Page::Asleep);
+        }
+    });
+}
+
+/// The computer goes to sleep: requests would only fail, so archives stop where they are.
+pub fn going_to_sleep(app: &tauri::AppHandle) {
+    let Some(state) = app.try_state::<AppState>() else { return };
+    state.research.send(Command::Pause);
+    state.days.interrupt();
+}
+
+/// Awake again: they go on from the same place, once the network has had a moment to return.
+pub fn woke_up(app: &tauri::AppHandle) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        let Some(state) = app.try_state::<AppState>() else { return };
+        state.engine.network_returned();
+        // A page asleep behind a hidden window hears nothing: it stays awake while it reads.
+        if let (true, Some(window)) = (state.engine.is_paused(), app.get_webview_window("main")) {
+            webview::set_page(&window, Page::Hidden);
+        }
+        state.research.send(Command::Resume);
+        let _ = app.emit("awake", ());
+        reading_ended(&app);
+    });
 }
 
 /// Policy-gated cleanup on a blocking thread (skipped on Battery Saver unless well over the cap).

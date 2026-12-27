@@ -265,11 +265,12 @@ function rowsAskedAgain() {
 
 function showSearchTimeline() {
   // Asked again once the archives are read: they brought more articles.
-  const key = JSON.stringify([searchArgs(), !!search.data?.progress]);
+  const query = { ...searchArgs(), sort: line.oldest ? 'oldest' : 'newest' };
+  const key = JSON.stringify([query, !!search.data?.progress]);
   if (line.query === key && line.data) { if (!$('#timeline').firstElementChild) drawTimeline(); return; }
   if (line.query === key) return;
   line.query = key;
-  loadTimeline({ query: searchArgs() });
+  loadTimeline({ query });
 }
 
 // ---------- "Interval de date…" ----------

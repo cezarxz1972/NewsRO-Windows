@@ -43,20 +43,21 @@ function resetHydration() { hydrateReset = true; hydrateSent.clear(); }
 function hydrationTargets() {
   const v = state.view;
   // Rust reads the rows of an archive search itself.
-  if (v === 'search') return search.date?.articles ?? [];
-  if (v === 'date') return state.edition.data?.articles ?? [];
   if (v === 'latest') return (state.latest?.items ?? []).slice(0, state.latestShown);
-  return $$('#page [data-id]').slice(0, 60).map((el) => state.lookup.get(el.dataset.id)?.article).filter(Boolean);
+  // In the order of the page: a site may allow only its first stories to be read.
+  const onPage = $$('#page [data-id]').map((el) => state.lookup.get(el.dataset.id)?.article).filter(Boolean);
+  if (v !== 'search' && v !== 'date') return onPage.slice(0, 60);
+  return [...new Map([...onPage, ...((v === 'search' ? search.date : state.edition.data)?.articles ?? [])].map((a) => [a.id, a])).values()];
 }
 
 /** PRIORITY 1: every loaded search / date-edition result and the visible cards. */
 function hydrateVisible(reset = false) {
   if (!state.active || document.visibilityState !== 'visible') return;
   if (reset === true) resetHydration();
-  const fresh = hydrationTargets().filter((a) => !hydrateSent.has(a.id) && (!a.author || !hasTime(a)));
+  const fresh = hydrationTargets().filter((a) => !hydrateSent.has(a.id) && (!a.author || !hasTime(a) || !a.imageUrl));
   if (!fresh.length) return;
   fresh.forEach((a) => hydrateSent.add(a.id));
-  const args = { articles: fresh.slice(0, 400), wanted: null, reset: hydrateReset };
+  const args = { articles: fresh.slice(0, 400), reset: hydrateReset };
   hydrateReset = false;
   invoke('hydrate_visible', args).catch(() => {});
 }
@@ -72,14 +73,9 @@ function patchLists(id, fn) {
   if (state.reader?.article.id === id) fn(state.reader.article);
 }
 
-function applyHydrated({ article, evicted }) {
+function applyHydrated(article) {
   const id = article.id;
   const sel = `[data-id="${CSS.escape(id)}"]`;
-  if (evicted) {
-    if (search.data) search.data.articles = search.data.articles.filter((a) => a.id !== id);
-    $$(`#page ${sel}`).forEach((el) => el.remove());
-    return;
-  }
   const row = state.latest?.items.find((x) => x.id === id);
   const before = row && `${row.publishedAt}|${isUndated(row)}`;
   patchLists(id, (a) => Object.assign(a, {
@@ -116,6 +112,15 @@ function applyHydrated({ article, evicted }) {
   });
   $$(`[data-wire-meta="${aid}"]`).forEach((el) => { el.innerHTML = wireMeta(row ?? a); });
   $$(`[data-updated="${aid}"]`).forEach((el) => { el.innerHTML = updatedPill(row ?? a); });
+  // A picture found only on the story's own page.
+  if (a.imageUrl) {
+    $$(`#page .card${sel}:not(:has(.media))`).forEach((el) => el.insertAdjacentHTML('afterbegin', cardPicture(a, el.classList.contains('hero'))));
+    $$(`#page .row.no-thumb${sel}`).forEach((el) => {
+      if (lostPictures.some((p) => p.at === el)) return;
+      el.classList.remove('no-thumb');
+      el.insertAdjacentHTML('beforeend', rowPicture(a));
+    });
+  }
   // A corrected time moves the row to its place.
   if (row && before !== `${row.publishedAt}|${isUndated(row)}`) replaceLatestSoon();
   $$(`#page ${sel} .title, #page ${sel} .wire-title`).forEach((el) => { if (a.title && el.textContent !== a.title && !el.querySelector('mark')) el.textContent = a.title; });
@@ -160,25 +165,47 @@ function onSiteImported({ source, count }) {
 /** The Reader learns the byline from the opened page. */
 function applyAuthor(id, author) {
   const known = state.lookup.get(id);
-  if (known) applyHydrated({ article: { ...known.article, author }, evicted: false });
+  if (known) applyHydrated({ ...known.article, author });
 }
 
 // ---------- Pictures that cannot be shown ----------
+
+/** What puts back the pictures left out of the page: { at, again }. */
+let lostPictures = [];
 
 /** No empty boxes: a row closes over its picture, a card shows the outlet's mark instead. */
 function pictureFailed(img) {
   const small = img.closest('.thumb, .wire-thumb');
   const media = img.closest('.card .media');
+  const lose = (at, again) => { lostPictures = [...lostPictures.filter((p) => p.at.isConnected), { at, again }]; };
   if (small) {
-    small.closest('[data-id]')?.classList.add('no-thumb');
+    const row = small.closest('[data-id]'), next = small.nextSibling;
+    row?.classList.add('no-thumb');
     small.remove();
+    if (row) lose(row, () => { row.classList.remove('no-thumb'); row.insertBefore(small, next?.parentNode === row ? next : null); img.src = img.src; });
   } else if (media) {
     const source = state.lookup.get(media.closest('[data-id]')?.dataset.id)?.article.source;
+    const logo = document.createRange().createContextualFragment(mark(source)).firstElementChild ?? document.createElement('span');
     media.classList.add('blank');
-    img.outerHTML = mark(source);
+    img.replaceWith(logo);
+    lose(media, () => { media.classList.remove('blank'); logo.replaceWith(img); img.src = img.src; });
   } else if (img.matches('.reader-hero, .poster')) img.remove();
   else if (img.closest('.reader-text figure')) img.closest('figure').remove();
   else img.style.visibility = 'hidden';
+}
+
+/**
+ * Online again, maybe on another network: pictures and outlets that failed meanwhile are asked once
+ * more, now or as soon as the window is back.
+ */
+async function connectionReturned() {
+  state.wasOffline = !state.active;
+  if (state.wasOffline) return;
+  await invoke('network_returned').catch(() => {});
+  atRest(() => { for (const p of lostPictures.splice(0)) if (p.at.isConnected) p.again(); });
+  if (!state.failed.size && !state.latest?.failed.length) return;
+  loadFeed(true);
+  if (state.latest) loadLatest();
 }
 
 // ---------- Menus: "•••", copy, right click ----------

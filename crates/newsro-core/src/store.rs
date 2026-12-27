@@ -111,6 +111,8 @@ pub struct Filter<'a> {
     pub subsites: BTreeSet<String>,
     /// Without words, everything the other limits leave is wanted, not nothing.
     pub is_browsing: bool,
+    /// The first matches are the oldest ones, not the newest.
+    pub oldest_first: bool,
 }
 
 /// Live numbers for Settings › Stocare & Curățare automată.
@@ -508,7 +510,8 @@ impl Store {
                 a.previous_title = old.previous_title.clone().or(a.previous_title.take());
                 a.previous_summary = old.previous_summary.clone().or(a.previous_summary.take());
                 a.content_updated_at = old.content_updated_at.or(a.content_updated_at);
-                let placeholder = old.title == title_from_slug(&a.url);
+                let placeholder = old.is_bare();
+                a.take_headline(old);
                 if !placeholder && is_meaningful_title_change(&old.title, &a.title) {
                     a.previous_title = Some(old.title.clone());
                     a.content_updated_at = Some(now);
@@ -700,7 +703,8 @@ impl Store {
 
     /// [`Store::search`] kept to a period (a story of unknown date is in none) and to videos.
     pub fn search_filtered(&self, query: &str, filter: &Filter, limit: usize, offset: usize) -> Result<Vec<Article>> {
-        let Filter { mode, sources, period, video_only, subsites, is_browsing } = filter.clone();
+        let Filter { mode, sources, period, video_only, subsites, is_browsing, oldest_first } = filter.clone();
+        let order = if oldest_first { "a.published_at, a.id" } else { "a.published_at DESC, a.id DESC" };
         let parsed = ParsedQuery::parse(query);
         if parsed.is_empty() && !is_browsing {
             return Ok(Vec::new());
@@ -731,7 +735,7 @@ impl Store {
             source_sql += &format!(" AND (a.source <> 'protv' OR a.subsite_id IN ({list}))");
         }
         if parsed.is_empty() {
-            let sql = format!("SELECT {ARTICLE_COLUMNS} FROM articles a WHERE a.is_noise = 0{source_sql} ORDER BY a.published_at DESC, a.id DESC LIMIT ?1 OFFSET ?2");
+            let sql = format!("SELECT {ARTICLE_COLUMNS} FROM articles a WHERE a.is_noise = 0{source_sql} ORDER BY {order} LIMIT ?1 OFFSET ?2");
             let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map(params![limit as i64, offset as i64], Self::row_to_article)?;
             return Ok(rows.flatten().collect());
@@ -748,7 +752,7 @@ impl Store {
         }
         let sql = format!(
             "SELECT {ARTICLE_COLUMNS} FROM articles_fts f JOIN articles a ON a.rowid = f.rowid
-             WHERE articles_fts MATCH ?1 AND a.is_noise = 0{source_sql} ORDER BY a.published_at DESC LIMIT ?2"
+             WHERE articles_fts MATCH ?1 AND a.is_noise = 0{source_sql} ORDER BY {order} LIMIT ?2"
         );
         if let Ok(mut stmt) = conn.prepare(&sql) {
             if let Ok(rows) = stmt.query_map(params![expr, want as i64], Self::row_to_article) {
@@ -774,7 +778,10 @@ impl Store {
                 }
             }
         }
-        found.sort_by(|a, b| b.published_at.cmp(&a.published_at).then_with(|| b.id.cmp(&a.id)));
+        found.sort_by(|a, b| {
+            let newest = b.published_at.cmp(&a.published_at).then_with(|| b.id.cmp(&a.id));
+            if oldest_first { newest.reverse() } else { newest }
+        });
         Ok(found.into_iter().skip(offset).take(limit).collect())
     }
 
@@ -974,7 +981,8 @@ impl Store {
         Ok(())
     }
 
-    /// Ids of `articles` whose page is worth reading: no author checked yet, or no exact date. A
+    /// Ids of `articles` whose page is worth reading: no author checked yet, no exact date or no
+    /// picture. A
     /// page is read once for its byline and, when its date is still open, at most once an hour. The
     /// pages of old Știrile ProTV stories are not opened for what they do not say: a reporter before
     /// November 2020, an hour before 2011.
@@ -992,7 +1000,7 @@ impl Store {
             .filter(|a| {
                 let checked = stmt.query_row(params![a.id], |r| r.get::<_, i64>(0)).optional().ok().flatten();
                 match (checked, a.precision.unwrap_or(Precision::Second)) {
-                    (None, p) => (a.author.is_none() && !protv::is_unsigned(a)) || lacks_time(a, p) || a.title == title_from_slug(&a.url),
+                    (None, p) => (a.author.is_none() && !protv::is_unsigned(a)) || lacks_time(a, p) || a.is_bare() || a.image_url.is_none(),
                     (Some(at), p) if lacks_time(a, p) => now - at >= RETRY_MS,
                     _ => false,
                 }
@@ -1002,14 +1010,16 @@ impl Store {
     }
 
     /// Articles in the archive still waiting for a byline check (background sweep), newest first.
+    /// Old Știrile ProTV pages that name nobody are left out.
     pub fn unchecked_articles(&self, limit: usize, skip: &[Source]) -> Result<Vec<Article>> {
         let skipped = skip.iter().map(|s| format!("'{}'", s.id())).collect::<Vec<_>>().join(",");
         let conn = self.conn();
         let mut stmt = conn.prepare(&format!(
             "SELECT {ARTICLE_COLUMNS} FROM articles a WHERE a.author IS NULL AND a.author_checked_at IS NULL AND a.is_noise = 0
-             AND a.source NOT IN ({skipped}) AND a.id NOT IN (SELECT id FROM enriched_authors) ORDER BY a.published_at DESC LIMIT ?1"
+             AND a.source NOT IN ({skipped}) AND NOT (a.source = 'protv' AND a.published_at < ?2 AND COALESCE(a.precision, 3) > 0)
+             AND a.id NOT IN (SELECT id FROM enriched_authors) ORDER BY a.published_at DESC LIMIT ?1"
         ))?;
-        let rows = stmt.query_map(params![limit as i64], Self::row_to_article)?;
+        let rows = stmt.query_map(params![limit as i64, protv::first_signed_day().start()], Self::row_to_article)?;
         Ok(rows.flatten().collect())
     }
 
@@ -1554,6 +1564,12 @@ mod tests {
         up(&store, &[article("b", &slug_title, 1)]);
         let mut real = vec![article("b", "Titlul real al articolului", 1)];
         assert_eq!(store.upsert_articles_at(&mut real, 400).unwrap(), 0);
+        // Listed again by a sitemap that only gives its address and day, it keeps what is known.
+        let mut bare = article("b", &slug_title, 1);
+        (bare.summary, bare.image_url, bare.precision) = (String::new(), None, Some(Precision::Day));
+        let known = store.get("b").unwrap().unwrap();
+        assert_eq!(store.upsert_articles_at(&mut [bare], 500).unwrap(), 0);
+        assert_eq!(store.get("b").unwrap().unwrap(), known);
     }
 
     #[test]

@@ -8,6 +8,7 @@ use newsro_core::entities::NamedEntity;
 use newsro_core::model::Article;
 use newsro_core::quality::Comparison;
 use newsro_core::quotes::{self, Quote};
+use newsro_core::search::Sort;
 use newsro_core::store::Filter;
 use newsro_core::timeline::Timeline;
 use serde::Serialize;
@@ -77,6 +78,7 @@ pub fn get_timeline(state: State<'_, AppState>, article: Option<Article>, query:
                 video_only: query.video_only,
                 subsites: query.subsites.clone(),
                 is_browsing: query.is_browsing,
+                oldest_first: query.sort == Sort::Oldest,
             };
             store.search_timeline(&query.text, &filter)
         }

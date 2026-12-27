@@ -40,7 +40,7 @@
 
   const briefing = ({ question: { day, period, sources, subsites } }) => ({
     markdown: '# Briefing', isInterrupted: false,
-    briefing: { day: day ?? new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/Bucharest' }).format(now), dateTitle: `Ziua ${day}`, period, periodLabel: { morning: 'Dimineața', evening: 'Seara', allDay: 'Toată ziua' }[period], generatedAt: now + backend.calls.length, storyCount: 2, withoutHour: period === 'allDay' ? 0 : 3, silent: [],
+    briefing: { day: day ?? new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/Bucharest' }).format(now), dateTitle: `Ziua ${day}`, period, periodLabel: { morning: 'Dimineața', evening: 'Seara', allDay: 'Toată ziua' }[period], generatedAt: now + backend.calls.length, storyCount: 2, silent: [],
       scope: subsites.map((id) => parts.find((p) => p.id === id).displayName).join(', ') || null, subsiteCounts: { politic: 4, 'inspectorul-pro': 2 }, isLoading: false, progress: null,
       sections: [{ domain: 'politic', title: 'Politic', items: [
         { article: items[0], headline: items[0].title, summary: 'Pe scurt.', publishedAt: items[0].publishedAt, time: '14:05', sources: sources?.length ? sources : ['digi24', 'protv'], sourceCount: sources?.length || 2 },

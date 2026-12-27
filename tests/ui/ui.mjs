@@ -163,16 +163,51 @@ await check('A day is shown while it is read, and "Oprește" keeps what was foun
   same((await asked(page, 'date_archive')).at(-1).fresh, ['protv'], 'asked again');
 });
 
-await check('A day goes on when the window is back', async (page) => {
+await check('A day is read behind a hidden window, and goes on after the computer slept', async (page) => {
   await page.evaluate(() => { backend.answers.date_archive = backend.slowDay; });
   await view(page, 'date');
   await page.waitForSelector('#day-stop');
-  await page.evaluate(() => { backend.emit('app-active', false); backend.interrupt(); });
-  await until(page, () => state.edition.mustGoOn);
-  same((await asked(page, 'date_archive')).length, 1, 'requests while hidden');
+  await page.evaluate(() => { backend.emit('app-active', false); backend.finish(); });
+  await until(page, () => !state.edition.reading && !state.edition.data.isLoading);
+  same([(await asked(page, 'date_archive')).length, (await asked(page, 'day_stop')).length], [1, 0], 'hidden');
   await page.evaluate(() => backend.emit('app-active', true));
-  await until(page, () => backend.asked('date_archive').length === 2);
+  same((await asked(page, 'date_archive')).length, 1, 'read once');
+  await page.click('#edition-prev');
+  await until(page, () => state.edition.data?.isLoading);
+  await page.evaluate(() => backend.interrupt());
+  await until(page, () => state.edition.mustGoOn);
+  same((await asked(page, 'date_archive')).length, 2, 'requests while asleep');
+  await page.evaluate(() => backend.emit('awake', null));
+  await until(page, () => backend.asked('date_archive').length === 3);
   same((await asked(page, 'date_archive')).at(-1).fresh, ['protv'], 'only what is missing');
+});
+
+await check('An outlet that refuses says why, and is asked again', async (page) => {
+  await page.evaluate(() => {
+    const whole = backend.answers.date_archive;
+    backend.answers.date_archive = (args) => ({ ...whole(args), statuses: { digi24: { state: 'found', count: 5 }, protv: { state: 'refused', reason: 'site-ul cere o verificare în browser; NewsRO revine după 05:53', count: 3 } } });
+  });
+  await view(page, 'date');
+  await page.waitForSelector('#page-retry');
+  same(await page.textContent('#day-status .notice'), 'Știrile ProTV: site-ul cere o verificare în browser; NewsRO revine după 05:53. Reîncearcă', 'the reason');
+  await page.click('#page-retry');
+  await until(page, () => backend.asked('date_archive').length === 2);
+  same((await asked(page, 'date_archive')).at(-1).fresh, ['protv'], 'asked again');
+});
+
+await check('Pictures that failed are tried again once the network is back', async (page) => {
+  let isOffline = true;
+  await page.route('http://thumb.localhost/**', (route) => (isOffline ? route.fulfill({ status: 404 }) : route.fallback()));
+  await view(page, 'latest');
+  await page.waitForSelector('#page .wire-item.no-thumb');
+  await view(page, 'today');
+  await page.waitForSelector('#page .card .media.blank');
+  isOffline = false;
+  await page.evaluate(() => { backend.emit('app-active', false); window.dispatchEvent(new Event('online')); });
+  need(await page.locator('#page .media.blank').count(), 'asked behind a hidden window');
+  await page.evaluate(() => backend.emit('app-active', true));
+  await until(page, () => !document.querySelector('#page .media.blank') && [...document.querySelectorAll('#page .card .media img')].some((i) => i.complete && i.naturalWidth));
+  same((await asked(page, 'network_returned')).length, 1, 'told once');
 });
 
 await check('The parts of the Știrile ProTV site', async (page) => {

@@ -677,20 +677,28 @@ impl Running {
 #[test]
 fn a_whole_search_reads_deep_filters_pauses_and_goes_on() {
     block_on(async {
-        let stub = Arc::new(Stub { delay: Some(Duration::from_millis(20)), ..protv_author(40) });
+        let stub = Arc::new(Stub { delay: Some(Duration::from_millis(60)), ..protv_author(40) });
         let engine = engine(stub.clone());
         let q = Query { sort: Sort::Newest, ..query("Sabrina Saghin", MatchMode::Author, Period::All) };
         let mut search = Running::start(&engine, q, None);
 
-        // The app is hidden in the middle of the reading: requests stop, and nothing runs.
-        search.until("the first pages", |s| s.found > 0).await;
+        // A hidden window changes nothing for the archives that were asked for.
+        search.until("the start", |_| true).await;
+        engine.suspend();
+        search.commands.send(Command::Hidden(true)).unwrap();
+        let behind = search.until("the first pages", |s| s.found > 0).await;
+        assert!(behind.progress.is_some(), "still reading");
+        search.commands.send(Command::Hidden(false)).unwrap();
+        engine.resume();
+
+        // The computer goes to sleep in the middle of the reading: requests stop, and nothing runs.
         search.commands.send(Command::Pause).unwrap();
         tokio::time::sleep(Duration::from_millis(500)).await;
         let asked = stub.count();
         while search.shown.try_recv().is_ok() {}
         tokio::time::sleep(Duration::from_millis(500)).await;
-        assert_eq!(stub.count(), asked, "no request while the app is hidden");
-        assert!(search.shown.try_recv().is_err(), "nothing to show while the app is hidden");
+        assert_eq!(stub.count(), asked, "no request while the computer sleeps");
+        assert!(search.shown.try_recv().is_err(), "nothing to show while the computer sleeps");
         search.commands.send(Command::Resume).unwrap();
 
         let done = search.until("the deep reading", |s| s.progress.is_none() && s.found >= 12 * 48).await;
