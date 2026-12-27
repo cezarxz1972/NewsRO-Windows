@@ -93,7 +93,7 @@ pub fn open_store(places: &Places) -> Result<(Store, Option<String>), String> {
     if let Some(copy) = opened.damaged_copy {
         said.push(format!("Baza de date era deteriorată. NewsRO a pornit cu una nouă și a păstrat ce a putut citi din știrile salvate, dosare, site-uri și setări. Fișierul vechi este în {}.", copy.display()));
     }
-    let absorbed = if PORTABLE { portable::absorb(&base()?, &places.data, &opened.store, now_ms()) } else { None };
+    let (store, absorbed) = if PORTABLE { portable::absorb(&base()?, &places.data, opened.store, now_ms()).map_err(|e| e.to_string())? } else { (opened.store, None) };
     match absorbed {
         Some(Absorbed::Added(what)) => note(&format!("Preluat din NewsRO-Date: {what}")),
         Some(Absorbed::Damaged(what, kept)) => said.push(format!("Folderul NewsRO-Date de lângă NewsRO era deteriorat. NewsRO a preluat ce a putut citi ({what}) și l-a păstrat în {}.", kept.display())),
@@ -101,7 +101,7 @@ pub fn open_store(places: &Places) -> Result<(Store, Option<String>), String> {
         None => {}
     }
     said.iter().for_each(|text| note(text));
-    Ok((opened.store, (!said.is_empty()).then(|| said.join("\n\n"))))
+    Ok((store, (!said.is_empty()).then(|| said.join("\n\n"))))
 }
 
 /// Empties the portable folder's own Temp and gives it to SQLite. Runs before the database opens

@@ -53,7 +53,7 @@ jobs:
       - shell: pwsh
         run: cargo binstall -y --force "tauri-cli@^2"
       - name: All unit tests, with the parts only Windows has
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast
       - name: Build NewsRO.exe
         working-directory: src-tauri
         run: cargo tauri build --no-bundle -- --locked

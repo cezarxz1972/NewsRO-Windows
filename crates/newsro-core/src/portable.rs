@@ -6,7 +6,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use crate::backup::Mode;
-use crate::store::{Shelf, Store};
+use crate::store::{Shelf, Store, StoreError};
 
 const FOLDER: &str = "data";
 const OLD_FOLDER: &str = "NewsRO-Date";
@@ -85,35 +85,59 @@ pub enum Absorbed {
 }
 
 /// Takes over a `NewsRO-Date` that appeared next to the `data` in use: the person copied it from an
-/// older NewsRO, or opened an older version again. Its saved articles, sites, folders, alerts and
-/// read marks are added to the ones here, and the folder itself is kept inside `data`.
-pub fn absorb(base: &Path, dir: &Path, store: &Store, now: i64) -> Option<Absorbed> {
+/// older NewsRO, or opened an older version again. When nothing was saved here yet, the older
+/// database takes the place of this one, whole. Otherwise its saved articles, sites, folders,
+/// alerts, history and read marks are added to the ones here. The folder itself is kept inside
+/// `data`. Returns the store to go on with.
+pub fn absorb(base: &Path, dir: &Path, store: Store, now: i64) -> Result<(Store, Option<Absorbed>), StoreError> {
     let old = base.join(OLD_FOLDER);
     if dir == old || !is_ours(&old) {
-        return None;
+        return Ok((store, None));
     }
-    let kept = (1..).map(|n| dir.join(if n == 1 { OLD_FOLDER.into() } else { format!("{OLD_FOLDER}-{n}") })).find(|p| !p.exists())?;
-    // Still open somewhere: the next start tries again.
-    fs::rename(&old, &kept).ok()?;
-    let mut whole = true;
-    let brought = Store::open_or_recover(&kept.join(DATABASE), now).and_then(|other| {
-        whole = other.damaged_copy.is_none();
-        other.store.backup(now)
-    });
-    let brought = brought.and_then(|backup| {
-        // Until the person made something here, the older settings are the ones they chose.
-        let untouched = store.list(Shelf::Saved)?.is_empty() && store.custom_sources()?.is_empty() && store.folders()?.is_empty();
-        store.import_backup(&backup, if untouched { Mode::ReplaceSettings } else { Mode::Merge }, now)
-    });
-    Some(match brought {
-        Ok(done) => {
-            for part in DISPOSABLE {
-                let _ = fs::remove_dir_all(kept.join(part));
-            }
-            if whole { Absorbed::Added(done.summary()) } else { Absorbed::Damaged(done.summary(), kept) }
+    let free = (1..).map(|n| dir.join(if n == 1 { OLD_FOLDER.into() } else { format!("{OLD_FOLDER}-{n}") })).find(|p| !p.exists());
+    let Some(kept) = free.filter(|kept| fs::rename(&old, kept).is_ok()) else {
+        // Still open somewhere: the next start tries again.
+        return Ok((store, None));
+    };
+    let database = kept.join(DATABASE);
+    let Ok(older) = Store::open_or_recover(&database, now) else { return Ok((store, Some(Absorbed::Unreadable(kept)))) };
+    let whole = older.damaged_copy.is_none();
+    let Ok((said, is_unused)) = add(&older.store, &store, now) else { return Ok((store, Some(Absorbed::Unreadable(kept)))) };
+    drop(older);
+    let mut store = store;
+    if is_unused {
+        let here = dir.join(DATABASE);
+        drop(store);
+        // The rename replaces in one step. Refused, what was added above is still there.
+        if fs::copy(&here, kept.join("newsro-inlocuit.sqlite")).is_ok() {
+            let _ = fs::rename(&database, &here);
         }
-        Err(_) => Absorbed::Unreadable(kept),
-    })
+        store = Store::open(&here)?;
+    }
+    for part in DISPOSABLE {
+        let _ = fs::remove_dir_all(kept.join(part));
+    }
+    Ok((store, Some(if whole { Absorbed::Added(said) } else { Absorbed::Damaged(said, kept) })))
+}
+
+/// Adds what the person had in `older` to `store`, and the history of `store` to `older`. The
+/// sentence about it, and whether `store` was still unused.
+fn add(older: &Store, store: &Store, now: i64) -> Result<(String, bool), StoreError> {
+    let is_unused = store.list(Shelf::Saved)?.is_empty() && store.custom_sources()?.is_empty() && store.folders()?.is_empty();
+    // Until the person made something here, the older settings are the ones they chose.
+    let done = store.import_backup(&older.backup(now)?, if is_unused { Mode::ReplaceSettings } else { Mode::Merge }, now)?;
+    if is_unused {
+        // An import never switches the alerts on; here they were on already.
+        store.set_alert_settings(&older.alert_settings())?;
+    }
+    for (from, to) in [(older, store), (store, older)] {
+        for (article, at) in from.list_with_time(Shelf::History)? {
+            if !to.contains(Shelf::History, &article.id)? {
+                to.add(Shelf::History, &article, at)?;
+            }
+        }
+    }
+    Ok((done.summary(), is_unused))
 }
 
 /// Adds a line to `jurnal.txt`, for problems that nobody was there to see. Kept short.
@@ -156,6 +180,9 @@ mod tests {
         }
         fn open(&self, folder: &str) -> Store {
             Store::open(&self.path(folder).join(DATABASE)).unwrap()
+        }
+        fn absorb(&self, now: i64) -> Option<Absorbed> {
+            absorb(&self.0, &self.path("data"), self.open("data"), now).unwrap().1
         }
         fn saved(&self, folder: &str) -> Vec<String> {
             let store = self.open(folder);
@@ -201,8 +228,7 @@ mod tests {
         let base = Base::new("nou");
         assert_eq!(settle(&base.0).unwrap(), base.path("data"));
         assert_eq!(settle(&base.0).unwrap(), base.path("data"));
-        let store = base.open("data");
-        assert!(absorb(&base.0, &base.path("data"), &store, 1).is_none());
+        assert!(base.absorb(1).is_none());
         assert_eq!(fs::read_dir(&base.0).unwrap().count(), 1, "one folder and nothing else");
     }
 
@@ -236,20 +262,14 @@ mod tests {
         base.used("NewsRO-Date", "vechi");
         let dir = settle(&base.0).unwrap();
         assert_eq!(dir, base.path("data"));
-        {
-            let store = base.open("data");
-            assert!(matches!(absorb(&base.0, &dir, &store, 5), Some(Absorbed::Added(_))));
-            assert!(absorb(&base.0, &dir, &store, 6).is_none(), "taken over once");
-        }
+        assert!(matches!(base.absorb(5), Some(Absorbed::Added(_))));
+        assert!(base.absorb(6).is_none(), "taken over once");
         assert_eq!(base.saved("data"), ["nou", "vechi"]);
         assert_eq!(base.saved("data/NewsRO-Date"), ["vechi"], "the original is kept");
         assert!(!base.path("NewsRO-Date").exists() && !base.path("data/NewsRO-Date/cache").exists());
         // Once more, after the older version was opened again.
         base.used("NewsRO-Date", "iar");
-        {
-            let store = base.open("data");
-            assert!(matches!(absorb(&base.0, &dir, &store, 7), Some(Absorbed::Added(_))));
-        }
+        assert!(matches!(base.absorb(7), Some(Absorbed::Added(_))));
         assert_eq!(base.saved("data"), ["iar", "nou", "vechi"]);
         assert!(base.path("data/NewsRO-Date-2").exists());
     }
@@ -259,9 +279,8 @@ mod tests {
         let base = Base::new("setari");
         base.used("NewsRO-Date", "vechi");
         fs::create_dir_all(base.path("data")).unwrap();
-        let store = base.open("data");
-        assert!(matches!(absorb(&base.0, &base.path("data"), &store, 5), Some(Absorbed::Added(_))));
-        assert_eq!(store.setting("readerSize").unwrap().as_deref(), Some("23"));
+        assert!(matches!(base.absorb(5), Some(Absorbed::Added(_))));
+        assert_eq!(base.open("data").setting("readerSize").unwrap().as_deref(), Some("23"));
     }
 
     #[test]
@@ -270,12 +289,10 @@ mod tests {
         base.used("data", "nou");
         fs::create_dir_all(base.path("NewsRO-Date")).unwrap();
         fs::write(base.path("NewsRO-Date").join(DATABASE), vec![7u8; 8192]).unwrap();
-        let store = base.open("data");
         let kept = base.path("data/NewsRO-Date");
-        assert!(matches!(absorb(&base.0, &base.path("data"), &store, 5), Some(Absorbed::Damaged(_, at)) if at == kept));
+        assert!(matches!(base.absorb(5), Some(Absorbed::Damaged(_, at)) if at == kept));
         let still = fs::read_dir(&kept).unwrap().flatten().any(|f| fs::read(f.path()).is_ok_and(|b| b == [7u8; 8192]));
         assert!(still, "the damaged file itself is not lost");
-        drop(store);
         assert_eq!(base.saved("data"), ["nou"]);
     }
 
