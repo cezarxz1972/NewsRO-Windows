@@ -195,13 +195,13 @@ await check('Briefing', async () => {
 });
 
 await check('Briefing of a day in 2018, from one outlet', async () => {
-  await page.evaluate(() => { state.briefing.sources = new Set(['observator']); setBriefing({ day: '2018-03-14' }); });
+  await page.evaluate(() => { state.briefing.sources = new Set(['hotnews']); setBriefing({ day: '2018-03-14' }); });
   await dayRead('briefing');
   await shot('briefing-2018');
   const b = await page.evaluate(() => state.briefing.data?.briefing);
   const all = b?.sections.flatMap((s) => s.items) ?? [];
   await page.evaluate(() => { state.briefing.sources.clear(); setBriefing({ day: null }); });
-  need(all.length > 5 && all.every((i) => i.sources.every((s) => s === 'observator')), `${all.length} items${b?.silent.length ? ', did not answer' : ''}`);
+  need(all.length > 5 && all.every((i) => i.sources.every((s) => s === 'hotnews')), `${all.length} items${b?.silent.length ? ', did not answer' : ''}`);
   need(all.every((i) => new Date(i.publishedAt + 2 * 3600e3).toISOString().startsWith('2018-03-14')), 'an item of another day');
   return `${all.length} items`;
 }, { required: false });

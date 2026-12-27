@@ -146,6 +146,7 @@ async fn main() {
         all.push(json!({
             "day": day, "stories": found.articles.len(), "exactTimes": exact, "outsideDay": outside, "pictures": pictures, "videos": videos, "parts": parts,
             "status": found.statuses.get(&source), "seconds": seconds, "asked": asked, "protvMd": foreign, "opened": opened,
+            "list": found.articles.iter().map(|a| json!([when(a.published_at, a.precision.unwrap_or(Precision::Second)), a.title, a.url])).collect::<Vec<_>>(),
         }));
         std::fs::write(&output, serde_json::to_string_pretty(&all).unwrap()).unwrap();
     }

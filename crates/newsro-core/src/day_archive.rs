@@ -136,18 +136,28 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 impl DayBox {
     /// Only stories of the day, one copy each: a real headline replaces one made of an address.
     fn add(&self, batch: Vec<Article>) {
-        self.tell(batch, None, false);
+        let batch = archive::filter_to_day(batch, self.day);
+        if !batch.is_empty() {
+            self.tell(batch, None);
+        }
     }
 
-    fn tell(&self, batch: Vec<Article>, note: Option<String>, is_listed: bool) {
-        let strict = archive::filter_to_day(batch, self.day);
-        let articles = {
+    /// Everything the outlet has for the day, in place of what was found before: a story can turn
+    /// out to be of another day, or lost by the site.
+    fn replace(&self, all: Vec<Article>, note: Option<String>, is_listed: bool) {
+        {
             let mut found = lock(&self.found);
             found.is_listed |= is_listed;
-            if strict.is_empty() && note.is_none() {
-                return;
-            }
-            for article in strict {
+            found.articles.clear();
+            found.position.clear();
+        }
+        self.tell(archive::filter_to_day(all, self.day), note);
+    }
+
+    fn tell(&self, batch: Vec<Article>, note: Option<String>) {
+        let articles = {
+            let mut found = lock(&self.found);
+            for article in batch {
                 match found.position.get(&article.id).copied() {
                     Some(i) => found.articles[i].merge(&article),
                     None => {
@@ -289,7 +299,7 @@ impl DayArchive {
         let found = Arc::new(DayBox { day, source, on_update: on_update.clone(), found: Mutex::default() });
         let waits: OnWait = {
             let found = found.clone();
-            Arc::new(move |until| found.tell(Vec::new(), Some(waiting(until)), false))
+            Arc::new(move |until| found.tell(Vec::new(), Some(waiting(until))))
         };
         let work = tokio::time::timeout(self.limit_of(source), telling_waits(waits, self.fetch_day(source, day, now, &found)));
         let ending = match select(Box::pin(work), Box::pin(stop.wait())).await {
@@ -348,8 +358,8 @@ impl DayArchive {
             },
             Source::Protv => match starts(protv::first_day(), "iulie 2008") {
                 None => {
-                    let read = self.protv.read(&Wanted::days(day, day), now, |p| found.tell(p.articles, p.note, p.is_listed)).await;
-                    found.add(read.articles);
+                    let read = self.protv.read(&Wanted::days(day, day), now, |p| found.replace(p.articles, p.note, p.is_listed)).await;
+                    found.replace(read.articles, None, false);
                     (!read.is_complete).then_some(ArchiveStatus::Failed)
                 }
                 before => before,

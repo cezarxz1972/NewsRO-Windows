@@ -63,12 +63,19 @@ struct Asked {
     now: i64,
 }
 
+/// What the index holds of a day.
+fn on_day(store: &Store, day: CalendarDay, sources: &[Source]) -> Vec<Article> {
+    archive::filter_to_day(store.between(day.start(), day.next_start(), sources).unwrap_or_default(), day)
+}
+
 impl Asked {
     fn result(&self, store: &Store, answers: Answers, is_last: bool) -> DateArchiveResult {
         let (day, today) = (self.query.day, CalendarDay::containing(self.now));
         let Answers { mut articles, statuses, notes } = answers;
         let found = self.sources.iter().filter_map(|s| articles.remove(s)).flatten().collect();
-        let mut merged = merge_results(self.local.clone(), found);
+        // The archives may have found out that a story known here is of another day.
+        let local = if is_last { on_day(store, day, &self.sources) } else { self.local.clone() };
+        let mut merged = merge_results(local, found);
         let words = &self.query.keywords;
         if !words.is_empty() {
             // Sitemaps carry only headlines made of the address: a story still to be read stays
@@ -127,7 +134,7 @@ impl Engine {
     pub async fn date_archive(&self, query: &DateQuery, sources: &[Source], fresh: &[Source], stop: &Stop, on_snapshot: impl Fn(DateArchiveResult)) -> DateArchiveResult {
         let sources = if sources.is_empty() { Source::active() } else { sources.to_vec() };
         let day = query.day;
-        let local = archive::filter_to_day(self.store.between(day.start(), day.next_start(), &sources).unwrap_or_default(), day);
+        let local = on_day(&self.store, day, &sources);
         let answers = Arc::new(Mutex::new(Answers { statuses: sources.iter().map(|s| (*s, ArchiveStatus::Loading)).collect(), ..Answers::default() }));
         let changed = Arc::new(Notify::new());
         let on_update = {
