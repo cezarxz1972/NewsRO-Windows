@@ -38,12 +38,14 @@ impl Format {
 
 const COLUMNS: [&str; 8] = ["Data", "Ora", "Sursa", "Autor", "Categorie", "Titlu", "Rezumat", "Link"];
 
-/// "NewsRO-Revista-Presei-2026-12-21.csv".
-pub fn file_name(format: Format, now: i64) -> String {
-    format!("NewsRO-Revista-Presei-{}.{}", CalendarDay::containing(now).iso(), format.extension())
+/// "NewsRO-Revista-Presei-2026-12-21.csv"; "NewsRO-Editia-2014-05-03.csv" for the stories of one day.
+pub fn file_name(format: Format, edition: Option<CalendarDay>, now: i64) -> String {
+    let (name, day) = edition.map_or(("Revista-Presei", CalendarDay::containing(now)), |day| ("Editia", day));
+    format!("NewsRO-{name}-{}.{}", day.iso(), format.extension())
 }
 
-pub fn render(format: Format, entries: &[ExportEntry], now: i64) -> String {
+/// `edition`: the day all the stories belong to, when they are not a selection of the person's.
+pub fn render(format: Format, entries: &[ExportEntry], edition: Option<CalendarDay>, now: i64) -> String {
     let mut sorted: Vec<&ExportEntry> = entries.iter().collect();
     // Newest first; an unknown date goes last.
     sorted.sort_by(|a, b| {
@@ -52,8 +54,8 @@ pub fn render(format: Format, entries: &[ExportEntry], now: i64) -> String {
     });
     match format {
         Format::Csv => csv(&sorted),
-        Format::Html => html(&sorted, now),
-        Format::Markdown => markdown(&sorted, now),
+        Format::Html => html(&sorted, edition, now),
+        Format::Markdown => markdown(&sorted, edition, now),
     }
 }
 
@@ -167,7 +169,11 @@ fn document(title: &str, meta: &str, body: &str, now: i64) -> String {
     )
 }
 
-fn html(entries: &[&ExportEntry], now: i64) -> String {
+fn heading(edition: Option<CalendarDay>, now: i64) -> (&'static str, String) {
+    edition.map_or_else(|| ("Revista presei", CalendarDay::containing(now).long_title()), |day| ("Ediția zilei", day.long_title()))
+}
+
+fn html(entries: &[&ExportEntry], edition: Option<CalendarDay>, now: i64) -> String {
     let mut body = String::from("<ol class=\"entries\">\n");
     for e in entries {
         let a = &e.article;
@@ -178,8 +184,8 @@ fn html(entries: &[&ExportEntry], now: i64) -> String {
         body += &entry_html(&byline, &a.title, &summary(a), &a.url);
     }
     body += "</ol>\n";
-    let day = CalendarDay::containing(now).long_title();
-    document("Revista presei", &format!("{day} · {}", counted(entries.len(), "articol", "articole")), &body, now)
+    let (title, day) = heading(edition, now);
+    document(title, &format!("{day} · {}", counted(entries.len(), "articol", "articole")), &body, now)
 }
 
 // ---------- Briefing ----------
@@ -222,9 +228,10 @@ pub fn render_briefing(format: Format, briefing: &DailyBriefing) -> String {
 
 // ---------- Markdown ----------
 
-fn markdown(entries: &[&ExportEntry], now: i64) -> String {
+fn markdown(entries: &[&ExportEntry], edition: Option<CalendarDay>, now: i64) -> String {
     let count = counted(entries.len(), "articol", "articole");
-    let mut lines = vec!["# Revista presei".to_string(), String::new(), format!("_{} · {count} · exportat din NewsRO_", CalendarDay::containing(now).long_title())];
+    let (title, day) = heading(edition, now);
+    let mut lines = vec![format!("# {title}"), String::new(), format!("_{day} · {count} · exportat din NewsRO_")];
     for e in entries {
         let a = &e.article;
         lines.extend([String::new(), format!("## {}", markdown_link(a, None)), String::new()]);
@@ -263,7 +270,7 @@ mod tests {
 
     #[test]
     fn csv_opens_in_excel_and_runs_no_formula() {
-        let text = render(Format::Csv, &entries(), 0);
+        let text = render(Format::Csv, &entries(), None, 0);
         let lines: Vec<&str> = text.split("\r\n").collect();
         assert_eq!(lines[0], "\u{feff}Data,Ora,Sursa,Autor,Categorie,Titlu,Rezumat,Link");
         assert!(lines[1].starts_with("21.12.2026,,HotNews,,Actualitate,'=SUM(A1) <script>,"));
@@ -275,13 +282,16 @@ mod tests {
     #[test]
     fn html_and_markdown_escape_what_outlets_write() {
         let now = bucharest_time(2026, 12, 21, 18, 0, 0).unwrap();
-        let page = render(Format::Html, &entries(), now);
+        let page = render(Format::Html, &entries(), None, now);
         assert!(page.contains("=SUM(A1) &lt;script&gt;") && !page.contains("<script"));
         assert!(page.contains("3 articole") && page.contains("Generat local de NewsRO la 21.12.2026 18:00."));
         assert!(page.contains("Ana Pop · 21.12.2026 14:05 · Actualitate"));
-        let md = render(Format::Markdown, &entries(), now);
+        let md = render(Format::Markdown, &entries(), None, now);
         assert!(md.starts_with("# Revista presei\n\n_") && md.contains("**HotNews** · 21.12.2026 · Actualitate"));
-        assert_eq!(file_name(Format::Csv, now), "NewsRO-Revista-Presei-2026-12-21.csv");
+        assert_eq!(file_name(Format::Csv, None, now), "NewsRO-Revista-Presei-2026-12-21.csv");
+        let day = CalendarDay::new(2014, 5, 3);
+        assert_eq!(file_name(Format::Html, day, now), "NewsRO-Editia-2014-05-03.html");
+        assert!(render(Format::Html, &entries(), day, now).contains("<h1>Ediția zilei</h1>\n<p class=\"meta\">Sâmbătă, 3 mai 2014 · 3 articole"));
     }
 
     #[test]

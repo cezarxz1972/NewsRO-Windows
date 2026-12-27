@@ -474,17 +474,23 @@ impl Engine {
     /// through the same ranking pipeline). No network beyond the feed / archive itself, no API.
     pub async fn briefing(&self, day: CalendarDay, period: crate::briefing::BriefingPeriod, sources: &[Source]) -> crate::briefing::DailyBriefing {
         let now = now_ms();
-        let stories = if day == CalendarDay::containing(now) {
+        let (stories, mut silent) = if day == CalendarDay::containing(now) {
             let have = self.last_stories.lock().unwrap_or_else(|e| e.into_inner()).clone();
             if have.is_empty() {
-                self.load_feed(false).await.stories
+                let feed = self.load_feed(false).await;
+                (feed.stories, feed.failed)
             } else {
-                have
+                (have, Vec::new())
             }
         } else {
-            self.date_archive(&DateQuery { day, keywords: String::new() }, sources).await.stories
+            let found = self.date_archive(&DateQuery { day, keywords: String::new() }, sources).await;
+            (found.stories, found.statuses.into_iter().filter(|(_, status)| matches!(status, ArchiveStatus::Failed)).map(|(source, _)| source).collect())
         };
-        crate::briefing::DailyBriefingBuilder::default().build(&stories, day, period, sources, now)
+        silent.retain(|s| sources.is_empty() || sources.contains(s));
+        silent.sort_by_key(|s| s.display_name().to_string());
+        let mut briefing = crate::briefing::DailyBriefingBuilder::default().build(&stories, day, period, sources, now);
+        briefing.silent = silent;
+        briefing
     }
 
     // ---------- Local index extension ----------

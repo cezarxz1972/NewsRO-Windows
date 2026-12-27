@@ -357,6 +357,8 @@ pub struct DailyBriefing {
     pub story_count: usize,
     /// Stories of that day whose hour nobody printed (old archives): they are only in "Toată ziua".
     pub without_hour: usize,
+    /// Outlets that did not answer: an empty Briefing says nothing about them.
+    pub silent: Vec<Source>,
 }
 
 impl DailyBriefing {
@@ -508,7 +510,7 @@ impl DailyBriefingBuilder {
             }
         }
         let story_count = sections.iter().map(|s| s.items.len()).sum();
-        DailyBriefing { day: day.iso(), date_title: day.long_title(), period, period_label: period.label(), sections, generated_at: now, story_count, without_hour }
+        DailyBriefing { day: day.iso(), date_title: day.long_title(), period, period_label: period.label(), sections, generated_at: now, story_count, without_hour, silent: Vec::new() }
     }
 }
 

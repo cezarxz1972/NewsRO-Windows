@@ -203,6 +203,15 @@ fn is_damage(error: &StoreError) -> bool {
     matches!(error, StoreError::Sqlite(e) if matches!(e.sqlite_error_code(), Some(DatabaseCorrupt | NotADatabase)))
 }
 
+/// Adds a column unless the table has it already.
+fn add_column(conn: &Connection, table: &str, column: &str, kind: &str) -> Result<()> {
+    let known: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)", params![table, column], |r| r.get(0))?;
+    if !known {
+        conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind};"))?;
+    }
+    Ok(())
+}
+
 impl Store {
     pub fn open(path: &Path) -> Result<Store> {
         let conn = Connection::open(path)?;
@@ -412,7 +421,7 @@ impl Store {
             // Folder sync: when each thing last changed, what was deleted, and when an offline text
             // was read.
             tx.execute_batch(CREATE_STATE)?;
-            tx.execute_batch("ALTER TABLE library ADD COLUMN content_at INTEGER;")?;
+            add_column(&tx, "library", "content_at", "INTEGER")?;
         }
         tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
         tx.commit()?;

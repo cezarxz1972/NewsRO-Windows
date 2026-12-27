@@ -39,6 +39,8 @@ pub fn thumb<R: Runtime>(ctx: UriSchemeContext<'_, R>, request: Request<Vec<u8>>
         let Some(url) = param(&q, "u") else { return responder.respond(empty(StatusCode::BAD_REQUEST)) };
         let edge = match param(&q, "w").and_then(|w| w.parse::<u32>().ok()) {
             Some(w) if w <= 240 => 240,
+            // A whole-width picture on a screen scaled to 150% or more.
+            Some(w) if w > 960 => 1440,
             Some(w) if w > 640 => 960,
             _ => 640,
         };

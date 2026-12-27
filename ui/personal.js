@@ -135,13 +135,20 @@ function renderFolder(id) {
   if (!f) { setView('today'); return; }
   const ready = folderView.id === id;
   setTitle(f.name, ready ? `${folderView.total} ${folderView.total === 1 ? 'articol' : 'articole'}` : '', true);
-  $('#toolbar-actions').innerHTML = `<button class="btn" id="folder-read" ${f.unread ? '' : 'disabled'}>Marchează toate ca citite</button><button class="btn" id="folder-edit">Editează</button>`;
   const page = $('#page');
   if (!ready) { page.innerHTML = '<div class="skeleton sk-line"></div>'.repeat(8); loadFolder(id); return; }
   if (!folderView.items.length) { page.innerHTML = '<div class="empty"><strong>Încă nimic aici</strong>Știrile care se potrivesc apar singure, pe măsură ce sunt publicate.</div>'; return; }
   const items = folderView.items.filter(passes);
   page.innerHTML = filterBar() + rows(items.map((a) => row(a, null, f.query.replace(/\b(OR|SAU)\b/g, ' '))).join(''))
     + (folderView.items.length < folderView.total ? '<button class="more-btn" id="folder-more">Mai multe</button>' : '');
+}
+
+async function readFolder() {
+  try {
+    (await invoke('mark_folder_read', { id: folderView.id })).forEach((id) => state.read.add(id));
+    await refreshFolders();
+    render();
+  } catch (e) { toast(String(e)); }
 }
 
 function openFolderEditor(folder) {
@@ -271,12 +278,7 @@ function bindPersonal() {
     switch (t.id) {
       case 'add-site': case 'nav-add-site': openAddSite(); break;
       case 'new-folder': openFolderEditor({}); break;
-      case 'search-folder': folderFromSearch(); break;
-      case 'folder-edit': openFolderEditor(personal.folders.find((f) => `folder:${f.id}` === state.view)); break;
       case 'folder-more': loadFolder(folderView.id, true); break;
-      case 'folder-read':
-        invoke('mark_folder_read', { id: folderView.id }).then((ids) => { ids.forEach((id) => state.read.add(id)); return refreshFolders(); }).then(render).catch((err) => toast(String(err)));
-        break;
       case 'opml-import': importOpml(); break;
       case 'opml-export': invoke('export_opml').then((path) => path && toast(`Exportat: ${path}`)).catch((err) => toast(String(err))); break;
       case 'al-test': invoke('test_alert').then(() => toast('Alerta de probă a fost trimisă. Dacă nu apare, verifică Setări Windows > Sistem > Notificări.')).catch((err) => toast(String(err))); break;

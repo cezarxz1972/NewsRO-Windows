@@ -5,9 +5,6 @@
 
 // ---------- Quick filters + read state ----------
 
-/** Real ISO date (yyyy-mm-dd) in Bucharest time, for <input type=date> and the archive. */
-const isoDate = (ms) => new Intl.DateTimeFormat('en-CA', { timeZone: TZ, year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(ms));
-
 const softChecked = new Set();
 
 async function refreshSoft(articles) {
@@ -159,99 +156,198 @@ function onSiteImported({ source, count }) {
   if (state.latest) loadLatest();
 }
 
-// Kept for the Reader (it learns the byline from the opened page).
+/** The Reader learns the byline from the opened page. */
 function applyAuthor(id, author) {
   const known = state.lookup.get(id);
   if (known) applyHydrated({ article: { ...known.article, author }, evicted: false });
 }
 
-// ---------- Context menu + copy menu ----------
+// ---------- Pictures that cannot be shown ----------
 
-function showMenu(items, x, y) {
+/** No empty boxes: a row closes over its picture, a card shows the outlet's mark instead. */
+function pictureFailed(img) {
+  const small = img.closest('.thumb, .wire-thumb');
+  const media = img.closest('.card .media');
+  if (small) {
+    small.closest('[data-id]')?.classList.add('no-thumb');
+    small.remove();
+  } else if (media) {
+    const source = state.lookup.get(media.closest('[data-id]')?.dataset.id)?.article.source;
+    media.classList.add('blank');
+    img.outerHTML = mark(source);
+  } else if (img.matches('.reader-hero, .poster')) img.remove();
+  else if (img.closest('.reader-text figure')) img.closest('figure').remove();
+  else img.style.visibility = 'hidden';
+}
+
+// ---------- Menus: "•••", copy, right click ----------
+
+/** Items: '-' or { label, run, hint, checked, disabled, stay }. `stay`: the menu remains open. */
+const menu = { items: [], anchor: null, back: null, closedBy: null };
+
+function showMenu(items, x, y, anchor = null) {
   const m = $('#menu');
-  m.innerHTML = items.map((i) => (i === '-' ? '<hr>' : `<button role="menuitem" data-menu="${i.id}">${esc(i.label)}</button>`)).join('');
+  Object.assign(menu, { items, anchor, back: m.hidden ? document.activeElement : menu.back });
+  const isCheckable = items.some((i) => i.checked != null);
+  m.innerHTML = items.map((i, n) => (i === '-' ? '<hr>' : `<button role="${i.checked == null ? 'menuitem' : 'menuitemcheckbox'}" ${i.checked == null ? '' : `aria-checked="${!!i.checked}"`} ${i.id ? `id="${i.id}"` : ''} data-menu="${n}" ${i.disabled ? 'disabled' : ''}>
+    ${isCheckable ? `<span class="menu-check" aria-hidden="true">${i.checked ? '✓' : ''}</span>` : ''}${i.icon ?? ''}<span class="menu-label">${esc(i.label)}</span>${i.hint ? `<kbd>${esc(i.hint)}</kbd>` : ''}</button>`)).join('');
   m.hidden = false;
   const w = m.offsetWidth, h = m.offsetHeight;
   m.style.left = `${Math.max(8, Math.min(x, innerWidth - w - 8))}px`;
   m.style.top = `${Math.max(8, Math.min(y, innerHeight - h - 8))}px`;
+  m.focus({ preventScroll: true });
+}
+
+/** Right-aligned under its button; a second click on the button closes it. */
+function openMenuUnder(anchor, items) {
+  if (!items.length || menu.closedBy === anchor) return;
+  const box = anchor.getBoundingClientRect();
+  showMenu(items, 0, box.bottom + 6, anchor);
+  const m = $('#menu');
+  m.style.left = `${Math.max(8, Math.min(box.right - m.offsetWidth, innerWidth - m.offsetWidth - 8))}px`;
 }
 
 function hideMenu(e) {
   const m = $('#menu');
+  menu.closedBy = null;
   if (m.hidden || e?.target.closest?.('#menu')) return;
+  if (menu.anchor && e?.target.closest?.('button') === menu.anchor) menu.closedBy = menu.anchor;
+  if (m.contains(document.activeElement)) menu.back?.focus?.({ preventScroll: true });
   m.hidden = true;
-  state.menuTarget = null;
+  Object.assign(menu, { items: [], anchor: null, back: null });
+}
+
+function bindMenu() {
+  const m = $('#menu');
+  m.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const item = menu.items[e.target.closest('[data-menu]')?.dataset.menu];
+    if (!item) return;
+    if (!item.stay) hideMenu();
+    item.run();
+  });
+  m.addEventListener('keydown', (e) => {
+    const step = { ArrowDown: 1, ArrowUp: -1 }[e.key];
+    if (!step) return;
+    e.preventDefault();
+    const list = $$('button:not(:disabled)', m);
+    const at = list.indexOf(document.activeElement);
+    list[at < 0 && step < 0 ? list.length - 1 : (at + step + list.length) % list.length]?.focus();
+  });
 }
 
 async function openContextMenu(id, x, y) {
-  const found = state.lookup.get(id) ?? (state.reader?.article.id === id ? { article: state.reader.article } : null);
+  const found = state.lookup.get(id);
   if (!found) return;
+  const { article: a, story } = found;
   const saved = await invoke('library_is_saved', { id }).catch(() => false);
-  state.menuTarget = found.article;
-  const read = state.read.has(id);
+  const outlets = story?.sourceCount ?? 0;
   showMenu([
-    { id: 'open', label: 'Deschide' },
-    { id: read ? 'unread' : 'read', label: read ? 'Marchează ca necitit' : 'Marchează ca citit' },
-    { id: 'save', label: saved ? 'Elimină din salvate' : 'Salvează' },
+    { label: 'Deschide', run: () => openArticle(id) },
+    { label: state.read.has(id) ? 'Marchează ca necitit' : 'Marchează ca citit', run: () => markRead(id, !state.read.has(id)) },
+    { label: saved ? 'Elimină din salvate' : 'Salvează', run: () => toggleSaved(a) },
     '-',
-    ...((found.story?.sourceCount ?? 0) > 1 ? [{ id: 'compare', label: `Compară relatările: ${found.story.sourceCount} surse` }] : []),
-    { id: 'timeline', label: 'Evoluția subiectului' },
+    ...(outlets > 1 ? [{ label: `Compară relatările: ${outlets} surse`, run: () => openComparison(id) }] : []),
+    { label: 'Evoluția subiectului', run: () => openTimeline(a) },
     '-',
-    { id: 'c-reference', label: 'Copiază citarea' },
-    { id: 'c-link', label: 'Copiază linkul Markdown' },
-    { id: 'browser', label: 'Deschide în browser' },
+    { label: 'Copiază citarea', run: () => copyCitation('reference', a) },
+    { label: 'Copiază linkul Markdown', run: () => copyCitation('link', a) },
+    { label: 'Deschide în browser', run: () => openExternal(a.url) },
   ], x, y);
 }
 
 function openCopyMenu() {
+  const a = state.reader?.article;
+  if (!a) return;
+  openMenuUnder($('#reader-copy'), [
+    { label: 'Citare: Titlu — Autor, Sursă (DD.MM.YYYY HH:mm) | URL', run: () => copyCitation('reference', a) },
+    { label: 'Link Markdown', hint: 'Ctrl+Shift+L', run: () => copyCitation('link', a) },
+    { label: 'Text curat', run: () => copyCitation('text', a) },
+  ]);
+}
+
+/** Everything about the open article that is not needed at every reading. */
+function openReaderMenu() {
   const r = state.reader;
   if (!r) return;
-  state.menuTarget = r.article;
-  const box = $('#reader-copy').getBoundingClientRect();
-  showMenu([
-    { id: 'c-reference', label: 'Citare: Titlu — Autor, Sursă (DD.MM.YYYY HH:mm) | URL' },
-    { id: 'c-link', label: 'Link Markdown' },
-    { id: 'c-text', label: 'Text curat' },
+  const a = r.article;
+  openMenuUnder($('#reader-more'), [
+    { label: 'Caută în articol', hint: 'Ctrl+F', run: openFind },
+    { label: state.split ? 'Închide comparația' : 'Compară alături', hint: 'Ctrl+\\', disabled: !state.split && !splitChoices().length, run: () => (state.split ? closeSplit() : openSplit()) },
+    { label: 'Evoluția subiectului', run: () => openTimeline(a) },
+    { label: 'Caută în Wayback Machine', run: () => { $('#wayback')?.scrollIntoView({ block: 'center' }); findArchived(); } },
     '-',
-    { id: 'export', label: 'Exportă Markdown (.md)…' },
+    { label: 'Text mai mare', hint: 'Ctrl +', stay: true, run: () => setReaderSize(1) },
+    { label: 'Text mai mic', hint: 'Ctrl −', stay: true, run: () => setReaderSize(-1) },
+    { label: 'Font cu serife', checked: state.serif, run: toggleSerif },
     '-',
-    { id: 'wayback', label: 'Arhivă Wayback' },
-  ], box.left - 260, box.bottom + 6);
+    { label: state.read.has(a.id) ? 'Marchează ca necitit' : 'Marchează ca citit', hint: 'Ctrl+Shift+U', run: () => toggleRead(a.id) },
+    { label: 'Exportă Markdown (.md)…', run: () => exportArticle(a) },
+  ]);
+}
+
+function openSplitPicker() {
+  openMenuUnder($('#side-source'), splitChoices().map((a) => ({ icon: mark(a.source), label: `${SOURCES[a.source]?.name}: ${a.title}`, run: () => openSplit(a) })));
+}
+
+/** What the page on screen can do beyond showing its stories. */
+function viewMenu() {
+  const v = state.view;
+  const select = { id: 'pick-start', label: picking.on ? 'Încheie selecția' : 'Selectează articole…', run: togglePicking };
+  const exports = (run) => [['csv', 'Exportă pentru Excel (CSV)…'], ['html', 'Exportă pagină de tipărit (HTML, PDF)…'], ['markdown', 'Exportă Markdown (.md)…']]
+    .map(([format, label]) => ({ id: `export-${format}`, label, run: () => run(format) }));
+  if (v === 'briefing') return state.briefing.data?.briefing.sections.length ? [{ label: 'Copiază ca Markdown', run: () => copyText(state.briefing.data.markdown, 'Briefing copiat (Markdown)') }, '-', ...exports(exportBriefing)] : [];
+  if (v === 'date') return state.edition.data?.articles.length ? [select, '-', ...exports(exportEdition)] : [];
+  if (v === 'saved' || v === 'history') {
+    return [...(v === 'saved' ? [select] : []), { label: 'Exportă toată lista (Markdown)…', run: () => exportShelf(v) },
+      ...(v === 'history' ? ['-', { label: 'Șterge istoricul', run: () => invoke('library_clear', { shelf: 'history' }).then(render).catch((err) => toast(String(err))) }] : [])];
+  }
+  if (v === 'search') return [...(search.timeline ? [] : [select]), ...(search.date ? [] : [{ label: 'Salvează ca dosar…', run: folderFromSearch }])];
+  if (v === 'latest') return [{ label: 'Actualizează singur la 60 s', checked: state.autoRefresh, run: toggleAutoRefresh }];
+  if (v.startsWith('folder:')) {
+    const f = personal.folders.find((x) => x.id === folderView.id);
+    return f ? [{ id: 'folder-read', label: 'Marchează toate ca citite', disabled: !f.unread, run: readFolder }, { id: 'folder-edit', label: 'Editează dosarul…', run: () => openFolderEditor(f) }] : [];
+  }
+  return [];
+}
+
+function toggleRead(id) {
+  const isRead = !state.read.has(id);
+  markRead(id, isRead);
+  toast(isRead ? 'Marcat ca citit' : 'Marcat ca necitit');
 }
 
 async function copyText(text, done) {
   try { await navigator.clipboard.writeText(text); toast(done); } catch { toast('Nu am putut copia în clipboard.'); }
 }
 
-async function menuAction(action) {
-  const a = state.menuTarget;
-  $('#menu').hidden = true;
-  if (!a) return;
+/** `kind`: "reference", "link" or "text". */
+async function copyCitation(kind, article) {
+  try { await copyText(await invoke('citation', { kind, article }), 'Copiat'); } catch (e) { toast(String(e)); }
+}
+
+/** Runs a save dialog and says where the file went. */
+async function exported(job) {
   try {
-    if (action === 'open') openArticle(a.id);
-    else if (action === 'read') markRead(a.id, true);
-    else if (action === 'unread') markRead(a.id, false);
-    else if (action === 'browser') openExternal(a.url);
-    else if (action === 'compare') openComparison(a.id);
-    else if (action === 'timeline') openTimeline(a);
-    else if (action === 'wayback') { $('#wayback')?.scrollIntoView({ block: 'center' }); findArchived(); }
-    else if (action === 'save') {
-      const saved = await invoke('library_toggle_saved', { article: a });
-      state.savedCount += saved ? 1 : -1;
-      $('#saved-count').textContent = state.savedCount > 0 ? state.savedCount : '';
-      if (state.reader?.article.id === a.id) setSaved(saved);
-      toast(saved ? 'Salvat în Bibliotecă' : 'Eliminat din salvate');
-      if (state.view === 'saved') render();
-    } else if (action.startsWith('c-')) {
-      const kind = { 'c-reference': 'reference', 'c-link': 'link', 'c-text': 'text' }[action];
-      copyText(await invoke('citation', { kind, article: a }), 'Copiat');
-    } else if (action === 'export') {
-      const text = await invoke('citation', { kind: 'text', article: a });
-      const path = await invoke('save_markdown', { name: a.title.slice(0, 80), content: text });
-      if (path) toast('Exportat: ' + path);
-    }
+    const path = await job();
+    if (path) toast(`Exportat: ${path}`);
   } catch (e) { toast(String(e)); }
 }
+
+const exportArticle = (article) => exported(async () => invoke('save_markdown', { name: article.title.slice(0, 80), content: await invoke('citation', { kind: 'text', article }) }));
+
+const exportShelf = (shelf) => exported(async () => {
+  const title = shelf === 'saved' ? 'Articole salvate' : 'Istoric';
+  return invoke('save_markdown', { name: `${title} ${isoDay(Date.now())}`, content: await invoke('export_collection', { shelf, title }) });
+});
+
+const exportBriefing = (format) => exported(() => {
+  const { day, period, generatedAt } = state.briefing.data.briefing;
+  return invoke('export_briefing', { day, period, generatedAt, format });
+});
+
+/** The day as it is on screen: without what the quick filters hide. */
+const exportEdition = (format) => exported(() => invoke('export_review', { articles: state.edition.data.articles.filter((a) => !a.isNoise && passes(a)), format, day: state.edition.day }));
 
 // ---------- Reader: find in article (Ctrl+F) ----------
 
@@ -343,111 +439,134 @@ function bindFind() {
   });
 }
 
-// ---------- Briefing ----------
+// ---------- Briefing and Ediție pe dată: any day, any outlets ----------
 
+const FIRST_DAY = '2008-01-01';
 const PERIODS = [['morning', 'Dimineața'], ['evening', 'Seara'], ['allDay', 'Toată ziua']];
-
-function currentPeriod() {
-  return Number(new Intl.DateTimeFormat('en-GB', { timeZone: TZ, hour: '2-digit', hourCycle: 'h23' }).format(Date.now())) < 13 ? 'morning' : 'evening';
-}
-
-async function renderBriefing() {
-  const b = state.briefing;
-  b.period ??= currentPeriod();
-  setTitle('Briefing', b.data ? `${b.data.briefing.dateTitle} · ${b.data.briefing.periodLabel}` : '', true);
-  $('#toolbar-actions').innerHTML = `<button class="btn" id="brief-copy" ${b.data ? '' : 'disabled'}>Copiază briefing (Markdown)</button>
-    <button class="btn" id="brief-export" ${b.data ? '' : 'disabled'}>Exportă Markdown (.md)</button>`;
-  const tabs = `<div class="pills">${PERIODS.map(([k, label]) => `<button class="pill ${b.period === k ? 'active' : ''}" data-period="${k}">${label}</button>`).join('')}
-    <input type="date" class="select" id="brief-day" value="${b.day ?? isoDate(Date.now())}" max="${isoDate(Date.now())}" aria-label="Ziua briefingului"></div>`;
-  const page = $('#page');
-  if (b.loading || !b.data) {
-    page.innerHTML = tabs + '<div class="skeleton sk-line"></div>'.repeat(8);
-    if (!b.loading) loadBriefing();
-    return;
-  }
-  const sections = b.data.briefing.sections;
-  if (!sections.length) { page.innerHTML = tabs + '<div class="empty"><strong>Nicio știre în acest interval</strong>Alege altă perioadă sau altă zi.</div>'; return; }
-  page.innerHTML = tabs + sections.map((s) => `<h2 class="section-title">${esc(s.title)}</h2><div class="brief">${s.items.map((it) => {
-    remember(it.article);
-    return `<button class="brief-item" data-id="${esc(it.article.id)}"><span class="brief-time">${timeFmt.format(it.publishedAt)}</span>
-      <span><strong>${esc(it.headline)}</strong>${it.summary ? `<span class="brief-sum">${esc(it.summary)}</span>` : ''}
-      <span class="brief-src">${it.sources.map(mark).join('')}${it.sourceCount > 1 ? `${it.sourceCount} surse` : esc(SOURCES[it.sources[0]]?.name ?? '')}</span></span></button>`;
-  }).join('')}</div>`).join('');
-}
-
-async function loadBriefing() {
-  const b = state.briefing;
-  b.loading = true;
-  try {
-    b.data = await invoke('get_briefing', { day: b.day, period: b.period });
-  } catch (e) { toast(String(e)); b.data = null; }
-  b.loading = false;
-  if (state.view === 'briefing') renderBriefing();
-}
-
-// ---------- Ediție pe dată ----------
-
-const SHORTCUTS = [['Ieri', 1], ['Acum o săptămână', 7], ['Acum un an', 365]];
-const shiftDay = (iso, delta) => {
+const EDITION_DAYS = [['Ieri', 1, 0], ['Acum o săptămână', 7, 0], ['Acum un an', 0, 1], ['Acum 10 ani', 0, 10]];
+const hourFmt = new Intl.DateTimeFormat('en-GB', { timeZone: 'Europe/Bucharest', hour: '2-digit', hourCycle: 'h23' });
+const currentPeriod = () => (Number(hourFmt.format(Date.now())) < 13 ? 'morning' : 'evening');
+const shiftDay = (iso, days, years = 0) => {
   const [y, m, d] = iso.split('-').map(Number);
-  return new Date(Date.UTC(y, m - 1, d + delta)).toISOString().slice(0, 10);
+  return new Date(Date.UTC(y - years, m - 1, d + days)).toISOString().slice(0, 10);
 };
+const clampDay = (day) => [FIRST_DAY, day, isoDay(Date.now())].sort()[1];
 
-function setEdition(day) {
-  const today = isoDate(Date.now());
-  state.edition = { day: day > today ? today : day, data: null, loading: false, error: null };
-  loadEdition();
+/** What was read no longer answers the question: the answer still on its way is dropped too. */
+function forget(p) {
+  p.token++;
+  Object.assign(p, { data: null, error: null });
+}
+
+/** `p`: state.briefing or state.edition. Only the answer to the last question is shown. */
+async function loadPage(p, view, ask) {
+  if (p.loading === p.token) return;
+  const token = p.loading = p.token;
+  // Several outlets picked in a row are asked for once.
+  if (p.isPicking) {
+    p.isPicking = false;
+    await new Promise((r) => { setTimeout(r, 450); });
+    if (p.token !== token) return;
+  }
+  let found;
+  try { found = { data: await ask() }; } catch (e) { found = { error: String(e) }; }
+  if (p.token !== token) return;
+  p.loading = null;
+  Object.assign(p, found);
+  if (state.view === view) render();
+}
+
+function pickOutlet(p, source) {
+  if (source === 'all') p.sources.clear(); else if (!p.sources.delete(source)) p.sources.add(source);
+  forget(p);
+  p.isPicking = true;
   render();
 }
 
-async function loadEdition() {
-  const e = state.edition;
-  if (!e.day || e.loading) return;
-  const day = e.day;
-  e.loading = true;
-  e.error = null;
-  try {
-    const data = await invoke('date_archive', { query: day, sources: [] });
-    if (state.edition.day !== day) return;
-    await refreshSoft(data.stories.flatMap((s) => [s.lead, ...s.related]));
-    e.data = data;
-  } catch (err) {
-    if (state.edition.day !== day) return;
-    e.error = String(err);
-  }
-  e.loading = false;
-  if (state.view === 'date') { render(); resetHydration(); hydrateVisible(true); }
+/** "◀ [day] ▶" */
+const dayPicker = (name, day) => `<span class="day-nav"><button class="btn" id="${name}-prev" title="Ziua anterioară" aria-label="Ziua anterioară" ${day <= FIRST_DAY ? 'disabled' : ''}>◀</button>
+  <span class="date-pill"><input type="date" id="${name}-day" value="${day}" min="${FIRST_DAY}" max="${isoDay(Date.now())}" aria-label="Alege ziua"></span>
+  <button class="btn" id="${name}-next" title="Ziua următoare" aria-label="Ziua următoare" ${day >= isoDay(Date.now()) ? 'disabled' : ''}>▶</button></span>`;
+
+const names = (sources) => sources.map((s) => SOURCES[s]?.name ?? s).join(', ');
+const retryNotice = (text) => `<p class="notice">${esc(text)} <button class="btn" id="page-retry">Reîncearcă</button></p>`;
+
+const briefingDay = () => state.briefing.day ?? isoDay(Date.now());
+
+function reloadBriefing() {
+  forget(state.briefing);
+  if (state.view === 'briefing') render();
 }
+
+function renderBriefing() {
+  const b = state.briefing;
+  b.period ??= currentPeriod();
+  const found = b.data?.briefing;
+  setTitle('Briefing', found ? `${found.dateTitle} · ${found.periodLabel}` : '', true);
+  const head = `<div class="search-head">${dayPicker('brief', briefingDay())}<div class="pills">${PERIODS.map(([k, label]) => pill(`data-period="${k}"`, b.period === k, label)).join('')}</div></div>
+    ${outletChips('bsrc', b.sources)}`;
+  const page = $('#page');
+  if (b.error) { page.innerHTML = head + retryNotice(b.error); return; }
+  if (!found) {
+    page.innerHTML = head + '<div class="skeleton sk-line"></div>'.repeat(8);
+    loadPage(b, 'briefing', () => invoke('get_briefing', { day: b.day, period: b.period, sources: [...b.sources] }));
+    return;
+  }
+  const silent = found.silent.length ? retryNotice(`${found.silent.length === 1 ? 'Nu a răspuns' : 'Nu au răspuns'}: ${names(found.silent)}.`) : '';
+  const hourless = found.withoutHour && b.period !== 'allDay'
+    ? `<p class="notice">${counted(found.withoutHour, 'știre din această zi nu are', 'știri din această zi nu au')} ora publicării. <button class="btn" data-period="allDay">Arată toată ziua</button></p>` : '';
+  if (!found.sections.length) { page.innerHTML = `${head}${silent}${hourless}<div class="empty"><strong>Nicio știre în acest interval</strong>Alege altă perioadă, altă zi sau alte surse.</div>`; return; }
+  page.innerHTML = head + silent + found.sections.map((s) => `<h2 class="section-title">${esc(s.title)}</h2><div class="brief">${s.items.map((it) => {
+    remember(it.article);
+    return `<button class="brief-item ${state.read.has(it.article.id) ? 'read' : ''}" data-id="${esc(it.article.id)}"><span class="brief-time">${esc(it.time ?? '—')}</span>
+      <span><strong>${esc(it.headline)}</strong>${it.summary ? `<span class="brief-sum">${esc(it.summary)}</span>` : ''}
+      <span class="brief-src">${it.sources.map(mark).join('')}${it.sourceCount > 1 ? `${it.sourceCount} surse` : esc(SOURCES[it.sources[0]]?.name ?? '')}</span></span></button>`;
+  }).join('')}</div>`).join('') + hourless;
+}
+
+function setEdition(day) {
+  state.edition.day = clampDay(day);
+  reloadEdition();
+}
+
+function reloadEdition() {
+  forget(state.edition);
+  state.edition.shown = 120;
+  if (state.view === 'date') render();
+}
+
+async function askEdition() {
+  const { day, sources } = state.edition;
+  const data = await invoke('date_archive', { query: day, sources: [...sources] });
+  await refreshSoft(data.stories.flatMap((s) => [s.lead, ...s.related]));
+  if (state.view === 'date') resetHydration();
+  return data;
+}
+
+const monthLong = new Intl.DateTimeFormat('ro-RO', { month: 'long', timeZone: 'UTC' });
 
 function renderEdition() {
   const e = state.edition;
-  const today = isoDate(Date.now());
-  if (!e.day) e.day = today;
+  e.day ??= isoDay(Date.now());
   const d = e.data;
   const [yy, mm, dd] = e.day.split('-').map(Number);
-  const monthName = new Intl.DateTimeFormat('ro-RO', { month: 'long', timeZone: 'UTC' }).format(new Date(Date.UTC(yy, mm - 1, dd)));
-  setTitle(`Știri ${dd} ${cap(monthName)} ${yy}`, d ? d.title : '', true);
-  const nav = `<div class="search-head"><span class="date-pill">📅 <input type="date" id="edition-day" value="${e.day}" max="${today}" aria-label="Alege ziua"></span>
-    <span class="day-nav"><button class="btn" id="edition-prev">◀ Ziua anterioară</button>
-    <button class="btn" id="edition-next" ${e.day >= today ? 'disabled' : ''}>Ziua următoare ▶</button></span>
-    ${SHORTCUTS.map(([label, n]) => `<button class="pill" data-edition-shift="${n}">${label}</button>`).join('')}</div>`;
-  const page = $('#page');
-  if (e.loading || (!d && !e.error)) {
-    page.innerHTML = nav + skeleton();
-    if (!e.loading && !e.error) loadEdition();
-    return;
-  }
-  if (e.error || !d) { page.innerHTML = nav + `<p class="notice">${esc(e.error ?? 'Nu am găsit știri.')} <button class="btn" id="edition-retry">Reîncearcă</button></p>`; return; }
+  setTitle(`Știri ${dd} ${cap(monthLong.format(Date.UTC(yy, mm - 1, dd)))} ${yy}`, d ? d.title : '', true);
+  const statuses = d?.statuses ?? {};
   const counts = {};
-  for (const a of d.articles) counts[a.source] = (counts[a.source] ?? 0) + 1;
-  const status = Object.entries(d.statuses ?? {}).map(([s, st]) => {
-    const text = st.state === 'found' ? `${counts[s] ?? st.count}` : st.state === 'empty' ? 'nimic' : st.state === 'failed' ? 'nu a răspuns' : (st.reason ?? '');
-    return `<span class="status-note" title="${esc(SOURCES[s]?.name)}">${mark(s)}${esc(SOURCES[s]?.name)} · ${esc(text)}</span>`;
-  }).join('');
-  const failed = Object.values(d.statuses ?? {}).some((st) => st.state === 'failed');
+  for (const a of d?.articles ?? []) if (!a.isNoise) counts[a.source] = (counts[a.source] ?? 0) + 1;
+  const head = `<div class="search-head">${dayPicker('edition', e.day)}
+    <div class="pills">${EDITION_DAYS.map(([label, days, years]) => `<button class="pill" data-edition-shift="${days}" data-years="${years}">${label}</button>`).join('')}</div></div>
+    ${outletChips('esrc', e.sources, d && Object.values(counts).reduce((n, x) => n + x, 0), (s) => (statuses[s] ? counts[s] ?? 0 : null), (s) => statuses[s]?.state === 'failed')}`;
+  const page = $('#page');
+  if (e.error) { page.innerHTML = head + retryNotice(e.error); return; }
+  if (!d) { page.innerHTML = head + skeleton(); loadPage(e, 'date', askEdition); return; }
+  const failed = Object.keys(statuses).filter((s) => statuses[s].state === 'failed');
+  const silent = failed.length ? retryNotice(`${failed.length === 1 ? 'Nu a răspuns' : 'Nu au răspuns'}: ${names(failed)}.`) : '';
+  const partial = Object.keys(statuses).filter((s) => statuses[s].state === 'unavailable').map((s) => `${SOURCES[s]?.name}: ${statuses[s].reason}`);
+  const notes = silent + (partial.length ? `<p class="notice">${esc(partial.join(' · '))}</p>` : '');
   const stories = d.stories.filter((s) => !s.lead.isNoise && passes(s.lead));
-  let html = nav + filterBar() + `<div class="status-notes">${status}${failed ? '<button class="btn" id="edition-retry">Reîncearcă</button>' : ''}</div>`;
-  if (!stories.length) { page.innerHTML = html + '<div class="empty"><strong>Nicio știre găsită</strong>Încearcă altă zi.</div>'; return; }
+  let html = head + filterBar() + notes;
+  if (!stories.length) { page.innerHTML = html + '<div class="empty"><strong>Nicio știre găsită</strong>Încearcă altă zi sau alte surse.</div>'; return; }
   const used = new Set();
   const top = stories.slice(0, 7);
   top.forEach((s) => used.add(s));
@@ -459,8 +578,11 @@ function renderEdition() {
     list.forEach((s) => used.add(s));
     html += `<h2 class="section-title">${esc(label)}</h2><div class="grid">${list.map((s) => card(s.lead, s)).join('')}</div>`;
   }
-  const rest = stories.filter((s) => !used.has(s)).slice(0, 120);
-  if (rest.length) html += `<h2 class="section-title">Toate știrile zilei</h2>${rows(rest.map((s) => row(s.lead, s)).join(''))}`;
+  const rest = stories.filter((s) => !used.has(s));
+  if (rest.length) {
+    html += `<h2 class="section-title">Toate știrile zilei</h2>${rows(rest.slice(0, e.shown).map((s) => row(s.lead, s)).join(''))}`;
+    if (rest.length > e.shown) html += `<button class="more-btn" id="edition-more">Mai multe (${rest.length - e.shown})</button>`;
+  }
   page.innerHTML = html;
 }
 
@@ -512,7 +634,7 @@ async function renderSettings() {
         ${extend.running ? '<button class="btn" id="extend-stop">Anulează</button>' : ''}<span id="extend-text">${esc(extend.text)}</span></div>
     </div>
   </section>`;
-  refreshHealth();
+  refreshSettings();
 }
 
 function onExtendProgress(p) {
@@ -526,24 +648,21 @@ function onExtendProgress(p) {
 // ---------- Controls inside the views ----------
 
 function bindViewControls() {
+  bindMenu();
   document.addEventListener('click', async (e) => {
     const t = e.target.closest('button, [data-period], [data-edition-shift]');
     if (!t) return;
     if (t.dataset.siteCheck) { invoke('open_site_check', { source: t.dataset.siteCheck }).catch((err) => toast(String(err))); return; }
-    if (t.dataset.period) { state.briefing.period = t.dataset.period; state.briefing.data = null; render(); return; }
-    if (t.dataset.editionShift) { setEdition(shiftDay(isoDate(Date.now()), -Number(t.dataset.editionShift))); return; }
+    if (t.dataset.period) { state.briefing.period = t.dataset.period; reloadBriefing(); return; }
+    if (t.dataset.editionShift) { setEdition(shiftDay(isoDay(Date.now()), -Number(t.dataset.editionShift), Number(t.dataset.years))); return; }
+    if (t.dataset.bsrc) { pickOutlet(state.briefing, t.dataset.bsrc); return; }
+    if (t.dataset.esrc) { pickOutlet(state.edition, t.dataset.esrc); return; }
     switch (t.id) {
-      case 'brief-copy': if (state.briefing.data) copyText(state.briefing.data.markdown, 'Briefing copiat (Markdown)'); break;
-      case 'brief-export': {
-        const b = state.briefing.data;
-        if (!b) break;
-        const path = await invoke('save_markdown', { name: `Briefing NewsRO ${b.briefing.day} ${b.briefing.periodLabel}`, content: b.markdown }).catch((err) => { toast(String(err)); return null; });
-        if (path) toast('Exportat: ' + path);
-        break;
-      }
+      case 'brief-prev': case 'brief-next': state.briefing.day = clampDay(shiftDay(briefingDay(), t.id === 'brief-next' ? 1 : -1)); reloadBriefing(); break;
       case 'edition-prev': setEdition(shiftDay(state.edition.day, -1)); break;
       case 'edition-next': setEdition(shiftDay(state.edition.day, 1)); break;
-      case 'edition-retry': state.edition.data = null; state.edition.error = null; loadEdition(); render(); break;
+      case 'edition-more': state.edition.shown += 200; render(); break;
+      case 'page-retry': if (state.view === 'date') reloadEdition(); else reloadBriefing(); break;
       case 'clean-now': {
         t.disabled = true;
         const r = await invoke('clean_cache_now').catch((err) => { toast(String(err)); return null; });
@@ -559,8 +678,12 @@ function bindViewControls() {
   });
   document.addEventListener('change', async (e) => {
     const id = e.target.id;
-    if (id === 'brief-day') { state.briefing.day = e.target.value || null; state.briefing.data = null; render(); }
-    else if (id === 'edition-day' && e.target.value) setEdition(e.target.value);
+    // A year typed digit by digit is a real date long before it is the wanted one.
+    if (id === 'brief-day' || id === 'edition-day') {
+      if (!e.target.value || !e.target.validity.valid) return;
+      if (id === 'edition-day') setEdition(e.target.value);
+      else { state.briefing.day = e.target.value; reloadBriefing(); }
+    }
     else if (id === 'set-interval') state.storage = await invoke('set_storage_settings', { interval: e.target.value }).catch(() => state.storage);
     else if (id === 'set-limit') { state.storage = await invoke('set_storage_settings', { limitMb: Number(e.target.value) }).catch(() => state.storage); renderSettings(); }
   });

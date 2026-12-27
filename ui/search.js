@@ -110,10 +110,11 @@ function fill(selector, html) {
 
 const pill = (attributes, isOn, html) => `<button class="pill ${isOn ? 'active' : ''}" aria-pressed="${!!isOn}" ${attributes}>${html}</button>`;
 
-function sourceChips(total, count, isFailed = () => false) {
+/** One pill per outlet; none chosen means all of them. `name`: the data attribute that is clicked. */
+function outletChips(name, chosen, total = null, count = () => null, isFailed = () => false) {
   const n = (x) => (x == null ? '' : ` (${x})`);
-  return `<div class="pills">${pill('data-ssrc="all"', !search.sources.size, `Toate${n(total)}`)}${SOURCE_IDS.map((s) =>
-    pill(`data-ssrc="${s}"${isFailed(s) ? ' title="Arhiva nu a răspuns"' : ''}`, search.sources.has(s), `${mark(s)}${esc(SOURCES[s].name)}${n(count(s))}${isFailed(s) ? ' ⚠' : ''}`)).join('')}</div>`;
+  return `<div class="pills" role="group" aria-label="Surse">${pill(`data-${name}="all"`, !chosen.size, `Toate${n(total)}`)}${SOURCE_IDS.map((s) =>
+    pill(`data-${name}="${esc(s)}"${isFailed(s) ? ' title="Arhiva nu a răspuns"' : ''}`, chosen.has(s), `${mark(s)}${esc(SOURCES[s].name)}${n(count(s))}${isFailed(s) ? ' ⚠' : ''}`)).join('')}</div>`;
 }
 
 const sortMenu = () => `<select class="select" id="search-sort" aria-label="Sortare">${SORTS.map(([k, label]) => `<option value="${k}" ${search.sort === k ? 'selected' : ''}>${label}</option>`).join('')}</select>`;
@@ -128,7 +129,7 @@ function periodBar() {
 }
 
 function renderSearch() {
-  $('#toolbar-actions').innerHTML = `${sortMenu()}${search.date ? '' : '<button class="btn" id="search-folder">Salvează ca dosar</button>'}`;
+  $('#toolbar-actions').innerHTML = sortMenu();
   if (search.date) { renderDateSearch(); return; }
   if (!$('#search-list')) {
     $('#page').innerHTML = `<div class="pills"><span class="group" id="search-kind"></span><span id="search-dossier"></span></div>
@@ -148,7 +149,7 @@ function drawSearch() {
     <span class="divider"></span>${pill('data-layout="list"', !search.timeline, 'Listă')}${pill('data-layout="timeline"', search.timeline, 'Cronologie')}`);
   const outlet = (s) => d?.outlets.find((o) => o.source === s);
   fill('#search-filters', `${periodBar()}<div class="pills">${pill('id="search-video"', search.videoOnly, `${PLAY}Doar video`)}${pill('id="search-deep" title="Citește mai adânc în arhive: mai multe pagini și anii trecuți"', d?.isDeep ?? search.deep, 'Cercetare profundă')}</div>
-    ${sourceChips(d?.total, (s) => outlet(s)?.count, (s) => outlet(s)?.state === 'failed')}`);
+    ${outletChips('ssrc', search.sources, d?.total, (s) => outlet(s)?.count, (s) => outlet(s)?.state === 'failed')}`);
   fill('#search-status', statusHtml(d));
   $('#search-list').hidden = $('#search-foot').hidden = search.timeline;
   $('#timeline').hidden = !search.timeline;
@@ -269,15 +270,15 @@ const UNKNOWN_PERIOD = 'Nu am recunoscut perioada. Încearcă „mai 2022”, �
 function openPeriodSheet() {
   const { period } = search.when;
   const iso = (d) => `${d.year}-${String(d.month).padStart(2, '0')}-${String(d.day).padStart(2, '0')}`;
-  const today = isoDay(Date.now()).split('.').reverse().join('-');
+  const today = isoDay(Date.now());
   const from = period.kind === 'range' ? iso(period.from) : period.kind === 'year' ? `${period.year}-01-01` : '';
   const to = period.kind === 'range' ? iso(period.to) : period.kind === 'year' ? `${period.year}-12-31` : '';
   const isDay = period.kind === 'range' && from === to;
   openSheet(`<h2>Interval de date</h2>
     <input class="field" id="period-text" type="text" maxlength="80" placeholder="Scrie o perioadă: mai 2022 sau 14.08.2023" aria-label="Scrie o perioadă" spellcheck="false" autocomplete="off">
     <label class="toggle"><span>O singură zi</span><input type="checkbox" id="period-day" ${isDay ? 'checked' : ''}></label>
-    <label><span id="period-from-label">${isDay ? 'Ziua' : 'De la'}</span><input class="field" id="period-from" type="date" min="2008-01-01" max="${today}" value="${from}"></label>
-    <label id="period-to-row" ${isDay ? 'hidden' : ''}>Până la<input class="field" id="period-to" type="date" min="2008-01-01" max="${period.kind === 'year' && to > today ? to : today}" value="${to}"></label>`,
+    <label><span id="period-from-label">${isDay ? 'Ziua' : 'De la'}</span><input class="field" id="period-from" type="date" min="${FIRST_DAY}" max="${today}" value="${from}"></label>
+    <label id="period-to-row" ${isDay ? 'hidden' : ''}>Până la<input class="field" id="period-to" type="date" min="${FIRST_DAY}" max="${period.kind === 'year' && to > today ? to : today}" value="${to}"></label>`,
   'Aplică', async () => {
     const day = (id) => $(id).value.split('-').reverse().join('.');
     const [first, last] = [day('#period-from'), $('#period-day').checked ? '' : day('#period-to')];
@@ -358,7 +359,7 @@ function renderDateSearch() {
   const d = search.date;
   const counts = {};
   for (const a of d.articles ?? []) counts[a.source] = (counts[a.source] ?? 0) + 1;
-  const chips = sourceChips(d.articles?.length, (s) => (d.articles ? counts[s] ?? 0 : null));
+  const chips = outletChips('ssrc', search.sources, d.articles?.length, (s) => (d.articles ? counts[s] ?? 0 : null));
   setTitle('Arhivă', d.keywords?.length ? `„${[].concat(d.keywords).join(' ')}”` : '', true);
   let html = `<div class="search-head"><span class="date-pill">📅 Arhiva: ${esc(d.title)}</span>
     <span class="day-nav"><button class="btn" id="day-prev" ${d.previousQuery ? '' : 'disabled'}>◀ Ziua anterioară</button>

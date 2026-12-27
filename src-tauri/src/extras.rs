@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use newsro_core::backup::{self, Backup, Mode};
 use newsro_core::briefing::BriefingPeriod;
 use newsro_core::citation::ExportEntry;
-use newsro_core::dates::now_ms;
+use newsro_core::dates::{now_ms, CalendarDay};
 use newsro_core::health::Report;
 use newsro_core::model::{Article, ExtractedArticle};
 use newsro_core::review::{self, Format};
@@ -30,24 +30,25 @@ fn text(e: impl std::fmt::Display) -> String {
 
 // ---------- Revista presei, statistics, health ----------
 
+/// The picked articles, or with `day` everything shown of one day's edition.
 #[tauri::command]
-pub async fn export_review(app: AppHandle, state: State<'_, AppState>, articles: Vec<Article>, format: Format) -> CmdResult<Option<String>> {
+pub async fn export_review(app: AppHandle, state: State<'_, AppState>, articles: Vec<Article>, format: Format, day: Option<String>) -> CmdResult<Option<String>> {
     let store = state.engine.store();
     let entries: Vec<ExportEntry> =
         articles.into_iter().map(|article| ExportEntry { author: store.author(&article.id).ok().flatten().flatten(), article, date: None }).collect();
     if entries.is_empty() {
         return Err("Selectează cel puțin un articol.".into());
     }
-    let now = now_ms();
-    dialogs::save_text(&app, format.label(), format.extension(), &review::file_name(format, now), review::render(format, &entries, now)).await
+    let (now, edition) = (now_ms(), day.as_deref().and_then(CalendarDay::parse_iso));
+    dialogs::save_text(&app, format.label(), format.extension(), &review::file_name(format, edition, now), review::render(format, &entries, edition, now)).await
 }
 
-/// The Briefing on screen as a table for Excel, a page to print or Markdown. `day` and `period` name
-/// it, so a Briefing loaded meanwhile is never saved in its place.
+/// The Briefing on screen as a table for Excel, a page to print or Markdown. `day`, `period` and
+/// `generated_at` name it, so a Briefing loaded meanwhile is never saved in its place.
 #[tauri::command]
-pub async fn export_briefing(app: AppHandle, state: State<'_, AppState>, day: String, period: BriefingPeriod, format: Format) -> CmdResult<Option<String>> {
-    let shown = state.briefing.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let briefing = shown.filter(|b| b.day == day && b.period == period).ok_or("Briefingul s-a schimbat între timp. Încearcă din nou.")?;
+pub async fn export_briefing(app: AppHandle, state: State<'_, AppState>, day: String, period: BriefingPeriod, generated_at: i64, format: Format) -> CmdResult<Option<String>> {
+    let shown = state.briefing.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(_, b)| b.clone());
+    let briefing = shown.filter(|b| b.day == day && b.period == period && b.generated_at == generated_at).ok_or("Briefingul s-a schimbat între timp. Încearcă din nou.")?;
     if briefing.story_count == 0 {
         return Err("Briefingul este gol.".into());
     }

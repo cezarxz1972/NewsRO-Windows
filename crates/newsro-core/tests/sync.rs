@@ -126,7 +126,7 @@ fn two_computers_meet_and_the_third_run_writes_nothing() {
     for s in [&a, &b] {
         assert_eq!(ids(s, Shelf::Saved), [article(4).id, article(1).id]);
         assert_eq!(s.offline_copy(&article(1).id).unwrap().unwrap().blocks, text("Textul salvat pe primul calculator").blocks);
-        assert_eq!(s.folders().unwrap(), [folder.clone()]);
+        assert_eq!(s.folders().unwrap(), std::slice::from_ref(&folder));
         assert_eq!(s.setting("readerSize").unwrap().as_deref(), Some("22"));
     }
     let here = b.custom_sources().unwrap();

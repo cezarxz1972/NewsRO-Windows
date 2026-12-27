@@ -3,7 +3,7 @@
 // Loaded BEFORE app.js, like views.js: everything here runs only after app.js defined its helpers.
 'use strict';
 
-const extras = { period: 30, stats: null, health: null, checking: false, backup: { text: '', error: false, busy: false } };
+const extras = { period: 30, stats: null, health: null, checking: false, sync: null, backup: { text: '', error: false, busy: false } };
 
 // ---------- Revista presei: pick articles, then export ----------
 
@@ -11,15 +11,17 @@ const picking = { on: false, articles: new Map() };
 const pickable = () => state.view === 'saved' || state.view === 'date' || (state.view === 'search' && !search.timeline);
 const shownIds = () => [...new Set($$('#page [data-id]').map((el) => el.dataset.id))];
 
-/** Called after every render: the header button, the bar and the ticks follow the new page. */
+/** Called after every render: the bar and the ticks follow the new page. */
 function drawPicking() {
   if (picking.on && !pickable()) { picking.on = false; picking.articles.clear(); }
-  $('#pick-start')?.remove();
-  if (pickable()) {
-    $('#toolbar-actions').insertAdjacentHTML('afterbegin', `<button class="btn" id="pick-start" title="${picking.on ? 'Încheie selecția' : 'Selectează articole pentru Revista presei (CSV, HTML / PDF, Markdown)'}">${picking.on ? 'Gata' : 'Selectează'}</button>`);
-  }
   $('#page').classList.toggle('picking', picking.on);
   drawTicks();
+}
+
+function togglePicking() {
+  picking.on = !picking.on;
+  picking.articles.clear();
+  drawPicking();
 }
 
 function drawTicks() {
@@ -54,12 +56,7 @@ function pickAll() {
   drawTicks();
 }
 
-async function exportReview(format) {
-  try {
-    const path = await invoke('export_review', { articles: [...picking.articles.values()], format });
-    if (path) toast(`Exportat: ${path}`);
-  } catch (e) { toast(String(e)); }
-}
+const exportReview = (format) => exported(() => invoke('export_review', { articles: [...picking.articles.values()], format, day: null }));
 
 // ---------- Statistici redacții ----------
 
@@ -112,10 +109,62 @@ function backupHtml() {
     ${b.text ? `<p class="notice ${b.error ? 'warn' : ''}" role="status">${esc(b.text)}</p>` : ''}`;
 }
 
-const extraSettings = () => `<h2 class="section-title">Copie de rezervă într-un fișier</h2><div class="card-flat form" id="backup-box">${backupHtml()}</div>
+// ---------- Settings: one folder for all computers ----------
+
+function syncHtml() {
+  const s = extras.sync;
+  if (!s) return '<div class="skeleton sk-line"></div>';
+  const off = s.running ? 'disabled' : '';
+  const folder = s.folder
+    ? `<div class="stor-row"><span>Folder conectat</span><span class="path" title="${esc(s.folder)}">${esc(s.folder)}</span></div>
+      <div class="scan"><button class="btn" id="sync-choose" ${off}>Alege alt folder…</button><button class="btn" id="sync-reveal">Arată în Explorer</button><button class="btn danger end" id="sync-off" ${off}>Deconectează folderul</button></div>`
+    : `<div><button class="btn primary" id="sync-choose" ${off}>Alege folderul de sincronizare…</button></div>`;
+  const status = s.folder ? `<label class="toggle wide"><span>Sincronizează automat</span><input type="checkbox" id="sync-auto" ${s.automatic ? 'checked' : ''}></label>
+    <p class="notice">La pornire și la câteva secunde după o modificare. Nu există verificări periodice în fundal.</p>
+    <div class="stor-row"><span>Ultima sincronizare</span><span>${s.lastAt ? esc(cap(longFmt.format(s.lastAt))) : 'niciodată'}</span></div>
+    ${s.lastSummary ? `<div class="stor-row"><span>Rezultat</span><span>${esc(s.lastSummary)}</span></div>` : ''}
+    ${s.error ? `<p class="notice warn" role="alert">⚠ ${esc(s.error)}</p>` : ''}
+    <div class="scan"><button class="btn primary" id="sync-now" ${off}>Sincronizează acum</button>${s.running ? '<span class="spinner small"></span><span role="status">Se sincronizează…</span>' : ''}</div>` : '';
+  return `${folder}<p class="notice">Alege același folder (OneDrive, iCloud Drive, Dropbox, disc partajat) pe fiecare calculator, Windows sau Mac. NewsRO păstrează acolo un singur fișier, NewsRO-Sync.json, care este și copia ta de siguranță.</p>${status}
+    <p class="notice">Se sincronizează articolele salvate cu textul lor offline, ultimele 2.000 de articole citite, site-urile adăugate, dosarele, alertele și preferințele. Când același lucru a fost schimbat pe două calculatoare, rămâne ultima modificare.</p>`;
+}
+
+function drawSync() {
+  const box = $('#sync-box');
+  if (box) box.innerHTML = syncHtml();
+}
+
+async function steerSync(command, args) {
+  try { extras.sync = await invoke(command, args) ?? extras.sync; } catch (e) { toast(String(e)); }
+  drawSync();
+}
+
+/** A run began or ended. `changes`: what came from the other computers. */
+async function onSync({ status, changes }) {
+  extras.sync = status;
+  drawSync();
+  if (!Object.values(changes).some(Boolean)) return;
+  await reloadKept();
+  $$('[data-id]').forEach((el) => el.classList.toggle('read', state.read.has(el.dataset.id)));
+  if (changes.sources) { sourcesChanged(personal.sources); return; }
+  // What is being typed stays: Settings catches up when it is opened again.
+  if (state.view === 'settings') { if (changes.alerts && document.activeElement?.id !== 'al-word') renderAlerts(); }
+  else if (state.view.startsWith('folder:')) loadFolder(state.view.slice(7));
+  else if (state.view === 'saved' || state.view === 'history') atRest(render);
+}
+
+const extraSettings = () => `<h2 class="section-title">Sincronizare</h2><div class="card-flat form" id="sync-box">${syncHtml()}</div>
+  <h2 class="section-title">Copie de rezervă într-un fișier</h2><div class="card-flat form" id="backup-box">${backupHtml()}</div>
   <h2 class="section-title">Statistici redacții</h2><div class="card-flat form"><p class="notice">Cine publică primul, despre ce se scrie și cine semnează cel mai des, din arhiva de pe acest calculator.</p>
     <div><button class="btn" id="stats-open">Deschide statisticile</button></div></div>
-  <h2 class="section-title">Stare surse &amp; endpoint-uri</h2><div class="card-flat form" id="health-box">${healthHtml()}</div>`;
+  <h2 class="section-title">Stare surse &amp; endpoint-uri</h2><div class="card-flat form" id="health-box">${healthHtml()}</div>
+  <h2 class="section-title">Tastatură</h2><div class="card-flat form"><div><button class="btn" id="shortcuts-open">Vezi scurtăturile (F1)</button></div></div>`;
+
+/** Settings are on screen: what they show is read now. */
+function refreshSettings() {
+  refreshHealth();
+  steerSync('sync_status');
+}
 
 async function refreshHealth() {
   extras.health = await invoke('source_health').catch(() => extras.health);
@@ -307,14 +356,15 @@ function bindExtras() {
     else if (d.stats) openStats(Number(d.stats));
     else if (d.restore) restoreBackup(d.restore);
     else switch (t.id) {
-      case 'pick-start': case 'pick-done':
-        picking.on = !picking.on;
-        picking.articles.clear();
-        drawPicking();
-        break;
+      case 'pick-done': togglePicking(); break;
       case 'pick-all': pickAll(); break;
       case 'stats-open': openStats(); break;
       case 'health-check': checkSources(); break;
+      case 'sync-choose': steerSync('sync_choose_folder'); break;
+      case 'sync-off': steerSync('sync_disconnect'); break;
+      case 'sync-now': steerSync('sync_now'); break;
+      case 'sync-reveal': steerSync('sync_reveal'); break;
+      case 'shortcuts-open': openShortcuts(); break;
       case 'backup-export': exportBackup(); break;
       case 'backup-import': importBackup(); break;
       case 'nav-open-link': openLinkSheet(); break;
@@ -328,5 +378,6 @@ function bindExtras() {
   });
   document.addEventListener('change', (e) => {
     if (e.target.id === 'changes-all') $('#changes-text').classList.toggle('all', e.target.checked);
+    else if (e.target.id === 'sync-auto') steerSync('sync_set_automatic', { on: e.target.checked });
   });
 }

@@ -44,7 +44,9 @@ pub struct AppState {
     /// Wakes the background check when the alert settings change.
     pub alerts_changed: Arc<tokio::sync::Notify>,
     /// The Briefing on screen, for its export.
-    pub briefing: Mutex<Option<DailyBriefing>>,
+    /// The Briefing on screen and the turn it was asked in.
+    pub briefing: Mutex<Option<(u64, DailyBriefing)>>,
+    pub briefing_turn: AtomicU64,
     /// Told once by the window: a damaged database was set aside.
     pub startup_notice: Mutex<Option<String>>,
 }
@@ -99,6 +101,7 @@ fn commands() -> Commands {
         commands::power_status,
         commands::startup_notice,
         commands::app_info,
+        commands::toggle_fullscreen,
         commands::open_external,
         commands::set_active,
         personal::list_sources,
@@ -203,6 +206,7 @@ fn main() {
                 last_alert_check: AtomicI64::new(0),
                 alerts_changed: Arc::default(),
                 briefing: Mutex::default(),
+                briefing_turn: AtomicU64::default(),
                 startup_notice: Mutex::new(startup_notice),
             });
             // Launch + 5 s, low priority: never competes with the first feed load.

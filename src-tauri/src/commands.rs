@@ -192,9 +192,15 @@ pub async fn get_briefing(state: State<'_, AppState>, day: Option<String>, perio
         None => CalendarDay::containing(now),
     };
     let period = period.unwrap_or_else(|| BriefingPeriod::current(now));
+    let turn = state.briefing_turn.fetch_add(1, Ordering::SeqCst) + 1;
     let briefing = state.engine.briefing(day, period, &self::sources(sources)).await;
     let markdown = briefing.markdown();
-    *state.briefing.lock().unwrap_or_else(|e| e.into_inner()) = Some(briefing.clone());
+    let mut shown = state.briefing.lock().unwrap_or_else(|e| e.into_inner());
+    // A slow old day never takes the place of the one asked for after it.
+    if shown.as_ref().is_none_or(|(at, _)| *at < turn) {
+        *shown = Some((turn, briefing.clone()));
+    }
+    drop(shown);
     Ok(BriefingView { markdown, briefing })
 }
 
@@ -411,6 +417,14 @@ pub fn app_info(window: WebviewWindow, state: State<'_, AppState>) -> AppInfo {
         today: CalendarDay::containing(newsro_core::dates::now_ms()).iso(),
         cached_articles: state.engine.store().article_count().unwrap_or(0),
     }
+}
+
+/// F11. Returns whether the window fills the screen now.
+#[tauri::command]
+pub fn toggle_fullscreen(window: WebviewWindow) -> CmdResult<bool> {
+    let on = !window.is_fullscreen().map_err(|e| e.to_string())?;
+    window.set_fullscreen(on).map_err(|e| e.to_string())?;
+    Ok(on)
 }
 
 /// Opens an outlet page in the default browser (https only).

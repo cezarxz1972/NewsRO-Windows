@@ -33,6 +33,17 @@ jobs:
         run: cargo test -p newsro-core --locked
       - name: cargo clippy (newsro-core)
         run: cargo clippy -p newsro-core --all-targets --locked -- -D warnings
+      - name: The interface against a stand-in backend (Chrome)
+        env:
+          UI_BROWSER: chrome
+        run: |
+          npm install --no-save --no-package-lock --prefix tests/ui playwright-core@1
+          node tests/ui/ui.mjs ui-report
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Interface-pictures
+          path: ui-report/
 
   build:
     name: NewsRO.exe + NewsRO-Setup.exe (windows-latest)
