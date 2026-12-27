@@ -138,7 +138,7 @@ pub(crate) fn jobs(now: i64) -> Vec<Job> {
     // robots.txt asks for ten seconds between requests.
     out.extend(sitemap_jobs(Source::Kanald, plan::kanald_volumes(Period::All, now), Duration::from_secs(10), now));
 
-    for month in protv::months(day(2015, 1, 1), Period::All, now, |_| String::new()) {
+    for month in protv::months(day(EARLIEST_YEAR, 1, 1), Period::All, now, |_| String::new()) {
         let window = plan::window(Period::Range { from: month.first, to: month.last });
         let pages: plan::Pages = Arc::new(move |page| {
             vec![Endpoint::new(Format::Json, format!("https://hotnews.ro/wp-json/wp/v2/posts?per_page=100&page={page}&orderby=date&order=desc{window}&_fields=date,date_gmt,link,title"))]
