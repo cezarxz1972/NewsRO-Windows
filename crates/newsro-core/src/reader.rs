@@ -99,6 +99,8 @@ pub struct Paced {
     pub budget: Duration,
     /// Pages of a site's allowance this reader leaves to others (see [`crate::gate::COURTESY`]).
     pub spare: usize,
+    /// Pages it may ask for at once before they follow each other at the site's pace.
+    pub burst: i64,
 }
 
 /// How long a page waits before it is asked for once more after "too many requests", a server out
@@ -114,7 +116,7 @@ impl Paced {
     {
         let mut is_first = true;
         loop {
-            self.http.wait_paced(url, self.spare).await;
+            self.http.wait_paced(url, self.spare, self.burst).await;
             let answer = tokio::time::timeout(limit, work()).await;
             let error = match answer {
                 Ok(Ok(found)) => return Ok(found),
@@ -186,10 +188,10 @@ pub struct Step {
 
 /// One listing page as read.
 #[derive(Clone)]
-struct Loaded {
-    articles: Vec<Article>,
-    has_more: bool,
-    last_page: Option<u32>,
+pub(crate) struct Loaded {
+    pub articles: Vec<Article>,
+    pub has_more: bool,
+    pub last_page: Option<u32>,
     endpoint: usize,
     /// Known dates of all its stories, in the order of the page (newest first).
     dates: Vec<i64>,
@@ -197,7 +199,7 @@ struct Loaded {
 
 impl Loaded {
     /// Listings now and then pin or re-date one story, so the extreme of the last three counts.
-    fn oldest(&self) -> Option<i64> {
+    pub fn oldest(&self) -> Option<i64> {
         self.dates.iter().rev().take(3).max().copied()
     }
 }
@@ -650,7 +652,7 @@ fn hotnews_term(json: &[u8], name: &str) -> Option<i64> {
 }
 
 /// "sep – dec 2021", "2023", "2021–2022".
-fn span(first: CalendarDay, last: CalendarDay) -> String {
+pub(crate) fn span(first: CalendarDay, last: CalendarDay) -> String {
     match (first, last) {
         _ if first.year != last.year => format!("{}–{}", first.year, last.year),
         _ if (first.month, last.month) == (1, 12) => first.year.to_string(),
@@ -660,7 +662,7 @@ fn span(first: CalendarDay, last: CalendarDay) -> String {
 }
 
 /// None when the answer is not the listing asked for.
-fn parse(data: &[u8], page: u32, listing: &Listing, endpoint: &Endpoint, route: &ArchiveRoute, source: Source, now: i64) -> Option<Loaded> {
+pub(crate) fn parse(data: &[u8], page: u32, listing: &Listing, endpoint: &Endpoint, route: &ArchiveRoute, source: Source, now: i64) -> Option<Loaded> {
     let text = String::from_utf8_lossy(data);
     let (mut last_page, mut has_more) = (None, None);
     let mut credited = None;

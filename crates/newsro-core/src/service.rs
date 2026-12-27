@@ -21,7 +21,7 @@ use crate::day_archive::DayArchive;
 use crate::external;
 use crate::extract::{extract_article, extract_page_meta, PageMeta};
 use crate::feed::{feed_articles, parse_feed, Feed};
-use crate::gate::{asks_for_crawl_delay, is_slow, COURTESY, VISIBLE_COURTESY};
+use crate::gate::{asks_for_crawl_delay, is_slow, COURTESY, PACED_BURST, VISIBLE_COURTESY};
 use crate::health::{Channel, Route, Tracker};
 use crate::images::{self, DiskCache, MemoryCache};
 use crate::model::{Article, ExtractedArticle, ExtractionMethod, Precision, RankedStory, Source};
@@ -36,12 +36,15 @@ use crate::ranking::{rank, RankingConfig};
 use crate::reader::{ArchiveReader, Fetch, Paced, State, Step};
 use crate::rss::parse_rss;
 use crate::search::{self, latest_endpoint, merge_wire, Format};
+use crate::names::NameIndex;
+use crate::side_index::INDEX_FOLDER;
 use crate::store::{Shelf, Store};
 use crate::text::{canonical, slug, truncate};
+use crate::titles::TitleArchive;
 use crate::trends::{self, BreakingSpike, TrendingTopic};
 use crate::video::observator;
 use crate::wayback::{self, Snapshot};
-use crate::wayback_list::ArchiveOrg;
+use crate::wayback_list::{ArchiveOrg, PATIENCE, YEAR_PATIENCE};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -97,6 +100,11 @@ impl Default for EngineConfig {
 pub const THUMBNAIL_FOLDER: &str = "thumbs";
 pub const SITEMAP_FOLDER: &str = "sitemaps";
 
+/// Time a page read in the background may take, and the most of one processor core that reading may
+/// use on average.
+const QUIET_BUDGET: Duration = Duration::from_secs(30);
+const BACKGROUND_EFFORT: f64 = 0.1;
+
 /// The ways an engine reads what it does not get from the feeds (tests answer without a network).
 pub struct Fetchers {
     /// The outlets' archives.
@@ -105,6 +113,18 @@ pub struct Fetchers {
     pub stories: Arc<dyn Fetch>,
     /// web.archive.org, for stories an outlet lost.
     pub copies: Arc<dyn Fetch>,
+    /// The outlets' lists and pages read in the background, by the headline archive and the name
+    /// index.
+    pub quiet: Arc<dyn Fetch>,
+    /// web.archive.org's lists of whole years.
+    pub years: Arc<dyn Fetch>,
+}
+
+impl Fetchers {
+    /// One way for everything (tests).
+    pub fn only(fetch: Arc<dyn Fetch>) -> Fetchers {
+        Fetchers { listings: fetch.clone(), stories: fetch.clone(), copies: fetch.clone(), quiet: fetch.clone(), years: fetch }
+    }
 }
 
 pub struct Engine {
@@ -117,6 +137,10 @@ pub struct Engine {
     stories: Arc<dyn Fetch>,
     /// Saved copies of pages an outlet lost.
     copies: Arc<dyn Fetch>,
+    /// The headlines of all years and the names in Știrile ProTV's stories, None without a folder to
+    /// keep them in.
+    titles: Option<Arc<TitleArchive>>,
+    names: Option<Arc<NameIndex>>,
     pub(crate) store: Arc<Store>,
     budget: Duration,
     /// At most 4 concurrent page / feed / sitemap fetches (battery- and socket-friendly).
@@ -206,18 +230,25 @@ const EDIT_CHECK_AGE_MS: i64 = 24 * 3_600_000;
 
 impl Engine {
     /// `cache_dir`: the app's cache folder. Pictures go to its `thumbs`, the outlets' sitemaps to
-    /// its `sitemaps`; without one nothing is kept on disk.
+    /// its `sitemaps`, the headline archive and the name index to its `index`; without one nothing
+    /// is kept on disk.
     pub fn new(store: Arc<Store>, cache_dir: Option<&Path>, config: EngineConfig) -> Engine {
         let http = Http::new(config.source_budget);
-        let listings = Arc::new(Paced { http: http.clone(), budget: config.source_budget, spare: 0 });
-        let stories = Arc::new(Paced { http: http.clone(), budget: config.source_budget, spare: COURTESY });
-        let copies = Arc::new(ArchiveOrg { http: http.clone() });
-        Engine::with_fetch(store, cache_dir, config, http, Fetchers { listings, stories, copies })
+        let paced = |budget, spare, burst| Arc::new(Paced { http: http.clone(), budget, spare, burst });
+        let fetch = Fetchers {
+            listings: paced(config.source_budget, 0, PACED_BURST),
+            stories: paced(config.source_budget, COURTESY, PACED_BURST),
+            copies: Arc::new(ArchiveOrg { http: http.clone(), patience: PATIENCE }),
+            quiet: paced(QUIET_BUDGET, COURTESY, 1),
+            years: Arc::new(ArchiveOrg { http: http.clone(), patience: YEAR_PATIENCE }),
+        };
+        Engine::with_fetch(store, cache_dir, config, http.clone(), fetch)
     }
 
     /// With other ways to read archives and results (tests answer them without a network).
     pub fn with_fetch(store: Arc<Store>, cache_dir: Option<&Path>, config: EngineConfig, http: Http, fetch: Fetchers) -> Engine {
-        let Fetchers { listings, stories, copies } = fetch;
+        let Fetchers { listings, stories, copies, quiet, years } = fetch;
+        let index = cache_dir.map(|d| d.join(INDEX_FOLDER));
         let reader = Arc::new(ArchiveReader::new(listings.clone(), cache_dir.map(|d| d.join(SITEMAP_FOLDER))));
         let protv = ProTvArchive::new(listings.clone(), reader.clone(), Some(store.clone()), Some(Recovery::new(listings.clone(), copies.clone())));
         Engine {
@@ -226,6 +257,8 @@ impl Engine {
             reader,
             stories,
             copies,
+            titles: index.as_ref().map(|d| Arc::new(TitleArchive::new(&d.join("titles.sqlite"), quiet.clone(), years, BACKGROUND_EFFORT))),
+            names: index.map(|d| Arc::new(NameIndex::new(&d.join("names.sqlite"), quiet))),
             store,
             budget: config.source_budget,
             net: Arc::new(Semaphore::new(config.enrichment_concurrency.max(1))),
@@ -248,6 +281,16 @@ impl Engine {
             memory: MemoryCache::new(images::MEMORY_BUDGET),
             disk: cache_dir.and_then(|d| DiskCache::new(&d.join(THUMBNAIL_FOLDER), images::DISK_BUDGET).ok()),
         }
+    }
+
+    /// The headlines of all years.
+    pub fn titles(&self) -> Option<&Arc<TitleArchive>> {
+        self.titles.as_ref()
+    }
+
+    /// The names in Știrile ProTV's stories.
+    pub fn names(&self) -> Option<&Arc<NameIndex>> {
+        self.names.as_ref()
     }
 
     /// One bounded fetch: waits for its turn on polite sites and for one of the 4 permits, then

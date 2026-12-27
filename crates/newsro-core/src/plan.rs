@@ -70,7 +70,7 @@ pub struct Endpoint {
 }
 
 impl Endpoint {
-    fn new(format: Format, url: String) -> Endpoint {
+    pub(crate) fn new(format: Format, url: String) -> Endpoint {
         Endpoint { url, format, is_date_filtered: format == Format::Json }
     }
 }
@@ -252,11 +252,11 @@ fn numbered(url: &str, separator: &str, page: u32) -> String {
     if page > 1 { format!("{url}{separator}={page}") } else { url.to_string() }
 }
 
-fn html(url: impl Fn(u32) -> String + Send + Sync + 'static) -> Pages {
+pub(crate) fn html(url: impl Fn(u32) -> String + Send + Sync + 'static) -> Pages {
     Arc::new(move |page| vec![Endpoint::new(Format::Html, url(page))])
 }
 
-fn listing(endpoints: Pages, pager: Option<(&'static str, &str)>, full_page: usize) -> Listing {
+pub(crate) fn listing(endpoints: Pages, pager: Option<(&'static str, &str)>, full_page: usize) -> Listing {
     Listing {
         endpoints,
         pager: pager.map(|(parameter, path)| (parameter, path.to_string())),
@@ -272,7 +272,7 @@ fn listing(endpoints: Pages, pager: Option<(&'static str, &str)>, full_page: usi
     }
 }
 
-fn route(kind: Kind) -> ArchiveRoute {
+pub(crate) fn route(kind: Kind) -> ArchiveRoute {
     ArchiveRoute { label: "pagina".into(), kind, author: None, words: Vec::new(), is_deep: false, group: None, stands_in_for: None, pause: None, before: None, turns: 1, tagged_person: None }
 }
 

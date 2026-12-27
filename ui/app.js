@@ -1041,6 +1041,7 @@ function bind() {
   bindPersonal();
   bindEditorial();
   bindExtras();
+  bindGathered();
   bindSearch();
 
   const input = $('#search-input');
@@ -1169,6 +1170,7 @@ async function start() {
     else {
       rowsAskedAgain();
       goOnReading();
+      if (state.view === 'settings') refreshGathered();
       if (state.wasOffline) connectionReturned();
     }
     updateAutoRefresh();

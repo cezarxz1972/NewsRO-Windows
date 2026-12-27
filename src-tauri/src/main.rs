@@ -14,6 +14,7 @@ mod days;
 mod dialogs;
 mod editorial;
 mod extras;
+mod gathering;
 mod personal;
 mod power;
 mod protocols;
@@ -39,6 +40,7 @@ pub struct AppState {
     pub maintenance: Arc<CacheMaintenanceService>,
     pub research: research::Research,
     pub days: days::Days,
+    pub gathering: gathering::Gathering,
     /// "Extinde indexul local" while it runs.
     pub extending: Mutex<Option<(u64, Stopper)>>,
     pub hydration_epoch: AtomicU64,
@@ -122,6 +124,9 @@ fn commands() -> Commands {
         personal::get_alert_settings,
         personal::set_alert_settings,
         personal::test_alert,
+        gathering::gathered,
+        gathering::set_gathering,
+        gathering::delete_gathered,
         extras::export_review,
         extras::export_briefing,
         extras::pressroom_stats,
@@ -205,6 +210,7 @@ fn main() {
                 maintenance,
                 research: research::Research::default(),
                 days: days::Days::default(),
+                gathering: gathering::Gathering::default(),
                 extending: Mutex::default(),
                 hydration_epoch: AtomicU64::new(0),
                 video_active: AtomicBool::new(false),
@@ -225,6 +231,7 @@ fn main() {
             if let Some(window) = app.get_webview_window("main") {
                 webview::configure(&window);
                 let _ = window.show();
+                gathering::set_in_front(app.handle(), window.is_focused().unwrap_or(false));
             }
             Ok(())
         })
@@ -244,6 +251,7 @@ fn main() {
                     // Focus changes only pause the frontend's timers; suspension is for minimize.
                     // Regaining focus always guarantees a resumed renderer.
                     let _ = app.emit("app-focus", *focused);
+                    gathering::set_in_front(app, *focused);
                     if *focused && !window.is_minimized().unwrap_or(false) {
                         set_active(app, &state, window.label(), true);
                     }
@@ -292,6 +300,7 @@ pub fn set_active(app: &tauri::AppHandle, state: &AppState, label: &str, active:
     }
     state.research.send(Command::Hidden(!active));
     if !active {
+        gathering::set_in_front(app, false);
         let _ = app.emit("app-active", false);
         sync::flush(app);
         run_maintenance(app, Trigger::Hide);
@@ -332,6 +341,7 @@ pub fn going_to_sleep(app: &tauri::AppHandle) {
     let Some(state) = app.try_state::<AppState>() else { return };
     state.research.send(Command::Pause);
     state.days.interrupt();
+    gathering::set_in_front(app, false);
 }
 
 /// Awake again: they go on from the same place, once the network has had a moment to return.
@@ -346,6 +356,9 @@ pub fn woke_up(app: &tauri::AppHandle) {
             webview::set_page(&window, Page::Hidden);
         }
         state.research.send(Command::Resume);
+        if let Some(window) = app.get_webview_window("main") {
+            gathering::set_in_front(&app, window.is_focused().unwrap_or(false));
+        }
         let _ = app.emit("awake", ());
         reading_ended(&app);
     });

@@ -19,7 +19,9 @@ pub const USER_AGENT: &str = "NewsRo/1.0 (Windows; personal news archive)";
 /// Addresses per request, for a day and for a year.
 const DAY_SIZE: usize = 3000;
 pub const YEAR_SIZE: usize = 5000;
-const PATIENCE: Duration = Duration::from_secs(25);
+/// How long the list of a few days and a saved page may take, and that of a whole year.
+pub const PATIENCE: Duration = Duration::from_secs(25);
+pub const YEAR_PATIENCE: Duration = Duration::from_secs(90);
 
 /// One saved page: its address as the outlet writes it today, the one that was saved, and when.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -121,11 +123,12 @@ fn clean(address: &str) -> Option<String> {
 /// Reads web.archive.org, slowly and by name.
 pub struct ArchiveOrg {
     pub http: Http,
+    pub patience: Duration,
 }
 
 impl Fetch for ArchiveOrg {
     fn page<'a>(&'a self, url: &'a str) -> BoxFuture<'a, Result<Vec<u8>, Refusal>> {
-        Box::pin(async move { self.http.get_within(url, &[("user-agent", USER_AGENT)], PATIENCE, MAX_TEXT).await.map_err(Refusal::from) })
+        Box::pin(async move { self.http.get_within(url, &[("user-agent", USER_AGENT)], self.patience, MAX_TEXT).await.map_err(Refusal::from) })
     }
 }
 

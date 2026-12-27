@@ -508,6 +508,7 @@ async function renderSettings() {
       <p class="notice">Se rulează la pornire (după 5 secunde) și când fereastra se ascunde sau se închide; nu rulează în Battery Saver decât peste 120% din limită. Articolele salvate, siglele proprii, sursele proprii, regulile de alertă și setările nu se șterg niciodată.${u.lastCleanup ? ` Ultima curățare: ${esc(cap(longFmt.format(u.lastCleanup)))}.` : ''}</p>
       <div><button class="btn primary" id="clean-now">Curăță cache-ul acum</button></div>
     </div>
+    ${gatheredSettings()}
     <h2 class="section-title">Index local</h2>
     <div class="card-flat form">
       <p class="notice">Adaugă în indexul local titlurile ultimelor 14 zile din arhivele publicațiilor, pentru căutare offline mai departe în timp.</p>

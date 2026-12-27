@@ -10,7 +10,7 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, ACCEPT_LANGUAG
 
 use crate::breaker::{retry_after, Breaker};
 use crate::dates::now_ms;
-use crate::gate::SiteGate;
+use crate::gate::{SiteGate, PACED_BURST};
 use crate::sitemap_cache::Validators;
 
 pub const USER_AGENT: &str =
@@ -185,7 +185,7 @@ impl Http {
     /// Waits for the next free moment of a long reading of this site (see
     /// [`SiteGate::reserve_paced`]), for room in the site's allowance, leaving `spare` pages of it to
     /// others, and for the pause its robots.txt asks for.
-    pub async fn wait_paced(&self, url: &str, spare: usize) {
+    pub async fn wait_paced(&self, url: &str, spare: usize, burst: i64) {
         /// Gives the turn back when the reading is dropped while it waits.
         struct Turn<'a>(&'a SiteGate, &'a str, bool);
         impl Drop for Turn<'_> {
@@ -195,7 +195,7 @@ impl Http {
                 }
             }
         }
-        let wait = self.gate.reserve_paced(url, now_ms());
+        let wait = self.gate.reserve_paced(url, burst, now_ms());
         let mut turn = Turn(&self.gate, url, false);
         if !wait.is_zero() {
             tokio::time::sleep(wait).await;
@@ -222,7 +222,7 @@ impl Http {
         if self.gate.pause(url, spare, now_ms()) > patience {
             return false;
         }
-        self.wait_paced(url, spare).await;
+        self.wait_paced(url, spare, PACED_BURST).await;
         true
     }
 

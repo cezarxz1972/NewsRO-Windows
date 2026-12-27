@@ -41,7 +41,7 @@ fn background_delay_ms(site: &str) -> i64 {
 /// second. Asked for hundreds at once, sites answer with a check meant for a person (seen on
 /// stirileprotv.ro in Dec 2026 after some 60 pages in half a minute, and again after about 25 in a
 /// minute and a half, so its pages are five times as far apart).
-const PACED_BURST: i64 = 10;
+pub const PACED_BURST: i64 = 10;
 
 fn paced_interval_ms(site: &str) -> i64 {
     if site == "stirileprotv.ro" { 5_000 } else { 1_000 }
@@ -231,11 +231,17 @@ impl SiteGate {
         Duration::from_millis((start - now) as u64)
     }
 
-    /// Takes the next free moment for a page of an archive being read through; returns how long to
-    /// wait for it. Articles the person opens do not go through here and never wait.
-    /// Listings and the pages of single results share one allowance: the site counts them together.
-    pub fn reserve_paced(&self, url: &str, now: i64) -> Duration {
-        self.reserve_burst(url, PACED_BURST, now)
+    /// Takes the next free moment for a page of an archive being read through, `burst` of them at
+    /// once at most; returns how long to wait for it. Articles the person opens do not go through
+    /// here and never wait. Listings and the pages of single results share one allowance: the site
+    /// counts them together.
+    pub fn reserve_paced(&self, url: &str, burst: i64, now: i64) -> Duration {
+        let key = site(url);
+        let interval = paced_interval_ms(&key);
+        let mut state = self.state();
+        let full = now.max(state.full_at.get(&key).copied().unwrap_or(now)) + interval;
+        state.full_at.insert(key, full);
+        Duration::from_millis((full - now - burst * interval).max(0) as u64)
     }
 
     /// A page nobody waits for any more takes no one's turn.
@@ -245,15 +251,6 @@ impl SiteGate {
         if let Some(full) = self.state().full_at.get_mut(&key) {
             *full -= interval;
         }
-    }
-
-    fn reserve_burst(&self, url: &str, burst: i64, now: i64) -> Duration {
-        let key = site(url);
-        let interval = paced_interval_ms(&key);
-        let mut state = self.state();
-        let full = now.max(state.full_at.get(&key).copied().unwrap_or(now)) + interval;
-        state.full_at.insert(key, full);
-        Duration::from_millis((full - now - burst * interval).max(0) as u64)
     }
 }
 
@@ -329,13 +326,13 @@ mod tests {
     fn a_long_reading_is_spaced_out_after_the_first_pages_protvs_five_times_as_far() {
         let gate = SiteGate::default();
         let page = "https://stirileprotv.ro/autor/sabrina-saghin/";
-        let waits = |url: &str| -> Vec<u128> { (0..5).map(|_| gate.reserve_burst(url, 3, T).as_millis()).collect() };
+        let waits = |url: &str| -> Vec<u128> { (0..5).map(|_| gate.reserve_paced(url, 3, T).as_millis()).collect() };
         assert_eq!(waits(page), [0, 0, 0, 5_000, 10_000]);
         assert_eq!(waits(OTHER), [0, 0, 0, 1_000, 2_000]);
         // A result's own page waits behind the listings, and the subdomains count too.
-        assert_eq!(gate.reserve_burst("https://www.stirileprotv.ro/stiri/a.html", 3, T).as_millis(), 15_000);
+        assert_eq!(gate.reserve_paced("https://www.stirileprotv.ro/stiri/a.html", 3, T).as_millis(), 15_000);
         // The allowance fills up again.
-        assert!(gate.reserve_burst(page, 3, T + 60_000).is_zero());
+        assert!(gate.reserve_paced(page, 3, T + 60_000).is_zero());
     }
 
     #[test]
@@ -355,10 +352,10 @@ mod tests {
         assert!(gate.pause(OTHER, 0, T).is_zero() && is_slow(page) && !is_slow(OTHER));
         // Given back when nobody waits for the page any more.
         let gate = SiteGate::default();
-        (0..PACED_BURST).for_each(|_| assert!(gate.reserve_paced(page, T).is_zero()));
-        assert_eq!(gate.reserve_paced(page, T).as_millis(), 5_000);
+        (0..PACED_BURST).for_each(|_| assert!(gate.reserve_paced(page, PACED_BURST, T).is_zero()));
+        assert_eq!(gate.reserve_paced(page, PACED_BURST, T).as_millis(), 5_000);
         gate.release_paced(page);
-        assert_eq!(gate.reserve_paced(page, T).as_millis(), 5_000);
+        assert_eq!(gate.reserve_paced(page, PACED_BURST, T).as_millis(), 5_000);
     }
 
     #[test]

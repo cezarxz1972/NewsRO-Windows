@@ -47,6 +47,8 @@ const QUICK_PAGES: u32 = 3;
 const DEEP_PAGES: u32 = 12;
 const OLDER_PAGES: u32 = 3;
 const LOCAL_PAGE: usize = 200;
+/// Most matches taken from the headline archive, and from the name index.
+const GATHERED: usize = 500;
 /// Rows sent to the window at once.
 pub const SHOWN_STEP: usize = 60;
 /// Rows read as soon as results land; the rest follow as they scroll into view.
@@ -78,7 +80,7 @@ pub struct Results {
     /// Oldest and newest known day among `articles`.
     pub days: Option<(CalendarDay, CalendarDay)>,
     /// Left out only because a fact is missing (date in a period, video in "Doar video", byline in
-    /// an author search), newest first.
+    /// an author search), the likeliest first.
     pub undecided: Vec<Article>,
 }
 
@@ -138,7 +140,13 @@ pub fn build<'a>(found: impl Iterator<Item = &'a Article>, local: &HashSet<Strin
         results.articles.push(a.clone());
     }
     results.articles = sort_results(std::mem::take(&mut results.articles), &query.text, query.sort);
-    results.undecided = sort_results(std::mem::take(&mut results.undecided), "", Sort::Newest);
+    // An undated story carries the last moment it can have been published at: the closer to the
+    // period, the likelier it belongs in it.
+    let end = query.period.end();
+    results.undecided.sort_by_cached_key(|a| match end {
+        Some(end) if !a.has_verified_date() => (true, (a.published_at - end).abs(), a.id.clone()),
+        _ => (false, -a.published_at, a.id.clone()),
+    });
     results
 }
 
@@ -313,6 +321,9 @@ struct Reading {
 enum Event {
     /// `asked`: the filters it answers.
     Local { hits: Vec<Article>, asked: (bool, bool) },
+    /// Matches of what was gathered beforehand. `is_sure`: they are about the query, whatever their
+    /// headline says.
+    Gathered { hits: Vec<Article>, is_sure: bool },
     /// The debounce is over: the archives may be asked.
     Begin,
     Page { run: u64, source: Source, step: Box<Step>, goes_on: bool },
@@ -503,6 +514,7 @@ impl Search {
                 tokio::time::sleep(LOCAL_DELAY).await;
                 let hits = local_page(&engine, &query, 0).await;
                 let _ = events.send(Event::Local { hits, asked: local_filters(&query) });
+                gathered(&engine, &query, &events).await;
                 tokio::time::sleep(ARCHIVE_DELAY).await;
                 let _ = events.send(Event::Begin);
             };
@@ -516,6 +528,9 @@ impl Search {
             let work = async {
                 let hits = local_page(&engine, &query, offset).await;
                 let _ = events.send(Event::Local { hits, asked: local_filters(&query) });
+                if offset == 0 {
+                    gathered(&engine, &query, &events).await;
+                }
             };
             stop.run_until_cancelled(work).await;
         });
@@ -706,6 +721,17 @@ impl Search {
                 self.local_has_more = hits.len() >= LOCAL_PAGE;
                 for a in hits {
                     self.local.insert(a.id.clone());
+                    self.merge(a);
+                }
+            }
+            Event::Gathered { hits, is_sure } => {
+                for a in hits {
+                    if self.evicted.contains(&a.id) {
+                        continue;
+                    }
+                    if is_sure {
+                        self.local.insert(a.id.clone());
+                    }
                     self.merge(a);
                 }
             }
@@ -932,6 +958,25 @@ async fn local_page(engine: &Arc<Engine>, query: &Query, offset: usize) -> Vec<A
         store.search_filtered(&query.text, &filter, LOCAL_PAGE, offset).unwrap_or_default()
     };
     tokio::task::spawn_blocking(work).await.unwrap_or_default()
+}
+
+/// The headlines of all years and the names in Știrile ProTV's stories, as far as they were
+/// gathered. Headlines never carry the reporter's name.
+async fn gathered(engine: &Arc<Engine>, query: &Query, events: &UnboundedSender<Event>) {
+    if query.is_browsing {
+        return;
+    }
+    if let Some(titles) = engine.titles().filter(|_| query.mode != MatchMode::Author).cloned() {
+        let query = Query { sources: Vec::new(), ..query.clone() };
+        let hits = tokio::task::spawn_blocking(move || titles.search(&query, GATHERED)).await.unwrap_or_default();
+        let _ = events.send(Event::Gathered { hits, is_sure: true });
+    }
+    if let Some(names) = engine.names().filter(|_| query.mode != MatchMode::Title).cloned() {
+        let (text, period) = (query.text.clone(), query.period);
+        let hits = tokio::task::spawn_blocking(move || names.search(&text, period, GATHERED)).await.unwrap_or_default();
+        // A story that names a journalist is not signed by them.
+        let _ = events.send(Event::Gathered { hits, is_sure: query.mode != MatchMode::Author });
+    }
 }
 
 /// Reads the pages of one outlet's rows, two at a time; false when none of them loaded.

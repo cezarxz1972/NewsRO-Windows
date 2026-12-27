@@ -72,6 +72,10 @@
 
   const settings = new Map();
   let sync = { folder: null, automatic: true, running: false, lastAt: null, lastSummary: null, error: null };
+  let gathered = {
+    titlesOn: true, titles: { stories: 412345, bytes: 9.1e7, done: 131, total: 652, current: 'Știrile ProTV, Ultimele știri, pagina 7420' },
+    namesOn: false, names: { stories: 0, bytes: 0, oldest: null },
+  };
   const saved = new Set();
   const read = new Set();
 
@@ -98,6 +102,9 @@
     source_health: () => outlets.map((source) => ({ source, level: 'healthy', items: 30, strategy: 'RSS', checkedAt: now, details: [] })),
     citation: ({ kind }) => `citare ${kind}`, export_collection: () => '# Lista', save_markdown: () => 'C:\\f.md', export_review: () => 'C:\\r.csv', export_briefing: () => 'C:\\b.html',
     toggle_fullscreen: () => (backend.fullscreen = !backend.fullscreen),
+    gathered: () => gathered,
+    set_gathering: ({ kind, isOn }) => (gathered = { ...gathered, [`${kind}On`]: isOn }),
+    delete_gathered: ({ kind }) => (gathered = { ...gathered, [`${kind}On`]: false, [kind]: { stories: 0, bytes: 0, done: 0, total: 0, current: null, oldest: null } }),
     sync_status: () => sync, sync_choose_folder: () => (sync = { ...sync, folder: 'C:\\Users\\Ana\\OneDrive\\Știri', lastAt: now, lastSummary: '3 preluate, 5 trimise' }),
     sync_disconnect: () => (sync = { ...sync, folder: null, lastAt: null, lastSummary: null }), sync_now: () => (sync = { ...sync, error: 'Folderul nu poate fi găsit.' }),
     sync_set_automatic: ({ on }) => (sync = { ...sync, automatic: on }),

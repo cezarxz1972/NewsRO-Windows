@@ -534,3 +534,4 @@ ins { color: #1e7d3c; background: rgba(52, 168, 83, 0.16); text-decoration: none
 #search-filters .pills { margin-bottom: 10px; }
 #search-list:empty { display: none; }
 .empty .btn { margin-top: 12px; }
+.facts p { margin: 2px 0; font-variant-numeric: tabular-nums; }

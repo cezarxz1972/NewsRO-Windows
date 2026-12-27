@@ -413,6 +413,23 @@ await check('Sync through a folder', async (page) => {
   await page.waitForSelector('#sync-choose:has-text("Alege folderul")');
 });
 
+await check('What is gathered little by little, in Settings', async (page) => {
+  await view(page, 'settings');
+  await page.waitForSelector('#gathered-titles-facts');
+  same(await page.locator('#gathered-titles-facts p').allTextContents(), ['Titluri: 412.345, 87 MB', 'Citit: 131 din 652 de liste', 'Acum: Știrile ProTV, Ultimele știri, pagina 7420'], 'headlines');
+  await page.locator('#gathered-names').scrollIntoViewIfNeeded();
+  await shot(page, 'arhive-adunate');
+  await page.click('[data-gather="names"]');
+  same(await asked(page, 'set_gathering'), [{ kind: 'names', isOn: true }], 'switched on');
+  need(await page.locator('[data-gather="names"]').isChecked(), 'the switch stays on');
+  // Deleting asks once more.
+  await page.click('[data-gather-delete="titles"]');
+  same(await asked(page, 'delete_gathered'), [], 'not deleted at the first click');
+  await page.click('[data-gather-delete="titles"]:has-text("Sigur o ștergi?")');
+  await page.waitForSelector('#gathered-titles-facts', { state: 'detached' });
+  need(!(await page.locator('[data-gather="titles"]').isChecked()), 'nothing more is gathered');
+});
+
 await check('Folders and lists keep their actions in the menu', async (page) => {
   await view(page, 'folder:f1');
   await page.waitForSelector('#page .row');

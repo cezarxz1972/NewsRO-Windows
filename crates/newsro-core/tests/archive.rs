@@ -718,7 +718,7 @@ fn a_past_month_is_read_once_survives_a_restart_and_answers_offline() {
 fn engine(stub: Arc<Stub>) -> Arc<Engine> {
     let config = EngineConfig::default();
     let http = Http::new(config.source_budget);
-    Arc::new(Engine::with_fetch(Arc::new(Store::in_memory().unwrap()), None, config, http, Fetchers { listings: stub.clone(), stories: stub.clone(), copies: stub }))
+    Arc::new(Engine::with_fetch(Arc::new(Store::in_memory().unwrap()), None, config, http, Fetchers::only(stub)))
 }
 
 struct Running {
