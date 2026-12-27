@@ -10,25 +10,6 @@ permissions:
   actions: read
 
 jobs:
-  names:
-    runs-on: windows-2025
-    timeout-minutes: 10
-    steps:
-      - shell: pwsh
-        run: |
-          $root = Get-ChildItem 'C:\Program Files (x86)\Microsoft\EdgeWebView\Application' -Directory | Where-Object Name -match '^\d' | Select-Object -Last 1
-          $root.FullName
-          @"
-          import re, sys
-          data = open(sys.argv[1], 'rb').read()
-          names = {m.group().decode() for m in re.finditer(rb'(?<![A-Za-z0-9_])ms[A-Z][A-Za-z0-9]{4,70}(?![A-Za-z0-9_])', data)}
-          want = re.compile(r'sign|token|sso|identity|msa|oneauth|ticket|d3d|shader|beacon|registry|account|speech|voice|webview|smartscreen|telemetry|warp', re.I)
-          print(len(names)); print('\n'.join(sorted(n for n in names if want.search(n))))
-          sw = {m.group().decode() for m in re.finditer(rb'(?<![A-Za-z0-9_-])(disable|enable|no|use|edge|ms|webview)-[a-z0-9-]{5,60}(?![A-Za-z0-9_-])', data)}
-          print('--switches'); print('\n'.join(sorted(n for n in sw if re.search(r'sign|token|sso|ident|account|shader|d3d|regist|beacon|speech|webview|metric|temp|edge|skip|component|telemet|first-run|mac', n))))
-          "@ | Set-Content names.py
-          python names.py "$($root.FullName)\msedge.dll"
-
   try:
     name: ${{ matrix.name }}
     runs-on: windows-2025
@@ -37,17 +18,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: as it is, flags: '', features: '' }
-          - { name: no SmartScreen, flags: '', features: ',msSmartScreenProtection' }
-          - { name: no GPU, flags: '--disable-gpu', features: '' }
-          - { name: no speech or shader cache, flags: '--disable-speech-api --disable-speech-synthesis-api --disable-gpu-shader-disk-cache --no-first-run --disable-extensions', features: '' }
+          - { name: crash reporter off, flags: '--disable-crash-reporter', features: '' }
+          - { name: crashpad off, flags: '--disable-crashpad-for-testing', features: '' }
+          - { name: both and no SmartScreen, flags: '--disable-crash-reporter --disable-crashpad-for-testing', features: ',msSmartScreenProtection' }
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
           name: zip
           path: zip
-          run-id: 52047635253
+          run-id: 52050840796
           github-token: ${{ github.token }}
       - shell: pwsh
         run: |

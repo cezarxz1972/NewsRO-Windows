@@ -2,6 +2,7 @@
 # again. Then: did anything land outside the folder?
 param([Parameter(Mandatory)][string]$Zip)
 . "$PSScriptRoot/tester.ps1"
+. "$PSScriptRoot/monitor.ps1"
 New-Tester
 $exe = Expand-App $Zip 'C:\Lucru\NewsRO test'
 $folder = Split-Path $exe
@@ -11,6 +12,7 @@ Start-Sleep -Seconds 3
 $before = & $list
 $programs = @("$env:ProgramData", $env:ProgramFiles, ${env:ProgramFiles(x86)}) | ForEach-Object { Get-ChildItem $_ -Force -Name }
 
+Start-Monitor
 $clock = [Diagnostics.Stopwatch]::StartNew()
 $p = Start-App $exe
 $window = Wait-Window $p
@@ -34,6 +36,7 @@ if (-not $second.WaitForExit(15000)) { throw 'A second copy stayed open' }
 
 Close-App $p
 Start-Sleep -Seconds 4
+$isolated = Stop-Monitor $folder
 
 $data = Join-Path $folder 'data'
 foreach ($f in 'newsro.sqlite', 'cache\thumbs', 'cache\sitemaps', 'web\EBWebView', 'temp') { if (-not (Test-Path (Join-Path $data $f))) { throw "Missing from the portable folder: $f" } }
@@ -64,6 +67,8 @@ foreach ($hive in "HKU\$Sid", "HKU\${Sid}_Classes") {
   }
 }
 Say 'Nothing of NewsRO in the account profile, its Temp folder, its registry, Program Files or ProgramData'
+
+if (-not $isolated) { throw 'NewsRO.exe wrote outside its folder' }
 
 # The folder is moved (another laptop, a stick) and still works with its data.
 Move-Item $folder 'C:\Lucru\Mutat'

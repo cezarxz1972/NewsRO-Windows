@@ -55,8 +55,13 @@ const windowShown = () => powershell(`Add-Type -Namespace N -Name W -MemberDefin
 /** What the X button does. taskkill may pick another window of the process. */
 const closeWindow = () => powershell(`Add-Type -Namespace N -Name C -MemberDefinition '[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowW(IntPtr c, string t); [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr h, uint m, IntPtr w, IntPtr l);'; [N.C]::PostMessageW([N.C]::FindWindowW([IntPtr]::Zero, 'NewsRO'), 16, [IntPtr]::Zero, [IntPtr]::Zero)`);
 const registered = () => spawnSync('reg', ['query', 'HKCU\\Software\\Classes\\AppUserModelId\\ro.newsro.portable']).status === 0;
-/** Types a path into the open or save window that Windows shows for NewsRO, and confirms it. */
-const answerDialog = (path) => powershell(`Add-Type -AssemblyName System.Windows.Forms; Add-Type -Namespace N -Name D -MemberDefinition '[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowW(string c, IntPtr t); [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);'; for ($i = 0; $i -lt 50; $i++) { $h = [N.D]::FindWindowW('#32770', [IntPtr]::Zero); if ($h -ne [IntPtr]::Zero) { break }; Start-Sleep -Milliseconds 200 }; if ($h -eq [IntPtr]::Zero) { 'no window' } else { Start-Sleep 2; [void][N.D]::SetForegroundWindow($h); [Windows.Forms.SendKeys]::SendWait('${path}{ENTER}'); Start-Sleep 2; 'answered' }`);
+/** Answers NewsRO's own "Salvează ca" or "Alege fișierul" window with a whole path. */
+async function answerFiles(path) {
+  await page.waitForSelector('#file-window[open]');
+  await page.fill('#file-name', path);
+  await page.click('#file-ok');
+  await page.waitForSelector('#file-window', { state: 'hidden' });
+}
 const invoke = (cmd, args = {}) => page.evaluate(([c, a]) => window.__TAURI__.core.invoke(c, a), [cmd, args]);
 function need(ok, message) { if (!ok) throw new Error(message); }
 
@@ -325,8 +330,11 @@ await check('Statistics, source health and picking for the press review', async 
   await shot('revista-presei');
   const csv = join(resolve(out), 'revista-presei.csv');
   await page.click('[data-review="csv"]');
-  const said = answerDialog(csv);
-  need(existsSync(csv), `the file was not saved: ${said}`);
+  await page.waitForSelector('#file-window[open]');
+  await page.waitForSelector('#file-list .file-row');
+  await shot('salveaza-ca');
+  await answerFiles(csv);
+  await page.waitForFunction(() => /revista-presei/.test(document.querySelector('#toast').textContent));
   need(readFileSync(csv).subarray(0, 3).equals(Buffer.from([0xef, 0xbb, 0xbf])), 'Excel would not see the diacritics');
   await page.click('#pick-done');
   return `${healthy} healthy outlets`;
@@ -416,11 +424,11 @@ await check('Backup file is written and read back', async () => {
   const begin = (cmd) => page.evaluate((c) => { window.answer = null; window.__TAURI__.core.invoke(c).then((r) => { window.answer = { r }; }, (e) => { window.answer = { e: String(e) }; }); }, cmd);
   const end = () => page.waitForFunction(() => window.answer, null, { timeout: 15000 }).then((h) => h.jsonValue());
   await begin('export_backup');
-  answerDialog(file);
+  await answerFiles(file);
   const written = await end();
   need(existsSync(file) && written.r, `not written: ${JSON.stringify(written)}`);
   await begin('choose_backup');
-  answerDialog(file);
+  await answerFiles(file);
   const read = await end();
   need(read.r?.contents, `not read: ${JSON.stringify(read)}`);
   return read.r.contents;

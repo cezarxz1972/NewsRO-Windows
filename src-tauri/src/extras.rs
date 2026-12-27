@@ -27,11 +27,9 @@ fn text(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
-/// The Windows "Save as" window; the chosen path, or None when cancelled.
+/// The "Save as" window; the chosen path, or None when cancelled.
 async fn save_as(app: AppHandle, kind: &str, extension: &str, name: String, content: String) -> CmdResult<Option<String>> {
-    let Some(path) = dialogs::save(&app, kind, extension, &name).await? else { return Ok(None) };
-    std::fs::write(&path, content).map_err(|e| format!("Fișierul nu a putut fi salvat: {e}"))?;
-    Ok(Some(path.display().to_string()))
+    dialogs::save_text(&app, kind, extension, &name, content).await
 }
 
 // ---------- Revista presei, statistics, health ----------

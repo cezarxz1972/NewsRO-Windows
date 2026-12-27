@@ -46,6 +46,10 @@ type Commands = Box<dyn Fn(tauri::ipc::Invoke) -> bool + Send + Sync>;
 
 fn commands() -> Commands {
     Box::new(tauri::generate_handler![
+        dialogs::files_list,
+        dialogs::files_choose,
+        dialogs::files_new_folder,
+        dialogs::files_cancel,
         commands::get_feed,
         commands::get_latest,
         commands::detect_date,
@@ -217,6 +221,7 @@ fn start(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let web = ["Cache", "Code Cache", "GPUCache"].iter().map(|d| ebwebview.join(d)).collect();
     let maintenance = Arc::new(CacheMaintenanceService::new(store.clone(), Some(cache.join(THUMBNAIL_FOLDER)), web, Some(cache)));
     app.manage(extras::PendingBackup::default());
+    app.manage(dialogs::Files::default());
     app.manage(AppState {
         engine,
         maintenance,

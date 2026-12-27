@@ -480,3 +480,13 @@ ins { color: #1e7d3c; background: rgba(52, 168, 83, 0.16); text-decoration: none
 #search-filters .pills { margin-bottom: 10px; }
 #search-list:empty { display: none; }
 .empty .btn { margin-top: 12px; }
+
+/* "Salvează ca" and "Alege fișierul" (files.js) */
+.files[open] { display: flex; flex-direction: column; gap: 10px; }
+.files .file-path { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.files .file-path span { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-2); }
+.files .file-list { height: min(340px, 40vh); overflow-y: auto; border: 1px solid var(--sep); border-radius: 9px; padding: 4px; }
+.files .file-row { display: flex; gap: 9px; width: 100%; padding: 6px 9px; border-radius: 6px; text-align: left; }
+.files .file-row:hover, .files .file-row:focus-visible { background: var(--hover); }
+.files #file-new-name { width: 100%; margin-bottom: 4px; }
+.files .file-list .notice { padding: 8px 9px; }

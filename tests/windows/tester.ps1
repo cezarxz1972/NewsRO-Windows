@@ -76,6 +76,8 @@ function Read-Message([int]$Seconds = 20) {
     if ($box -ne [IntPtr]::Zero) {
       $text = New-Object System.Text.StringBuilder 2000
       [NewsRO.Win32]::GetWindowTextW([NewsRO.Win32]::GetDlgItem($box, 0xFFFF), $text, 2000) | Out-Null
+      # The box appears a moment before its text.
+      if (-not $text.Length) { Start-Sleep -Milliseconds 100; continue }
       [NewsRO.Win32]::PostMessageW($box, 0x10, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
       return $text.ToString()
     }

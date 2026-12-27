@@ -47,7 +47,7 @@ pub fn places(app: &tauri::AppHandle) -> Result<Places, Box<dyn std::error::Erro
     }
     let found = if PORTABLE {
         let dir = portable::settle(&base()?)?;
-        match portable::hold(&dir) {
+        match hold(&dir) {
             Ok(file) => drop(HELD.set(file)),
             Err(e) if e.raw_os_error() == Some(SHARING_VIOLATION) => {
                 return Err("Folderul lui este deja folosit de un NewsRO deschis pe alt calculator sau în alt cont Windows. Închide-l acolo și pornește din nou.".into());
@@ -65,6 +65,18 @@ pub fn places(app: &tauri::AppHandle) -> Result<Places, Box<dyn std::error::Erro
 
 /// Windows' code for a file that another program keeps for itself.
 const SHARING_VIOLATION: i32 = 32;
+
+/// The copy that was just closed, or that restarts itself, may need a moment to let go.
+fn hold(dir: &Path) -> std::io::Result<std::fs::File> {
+    let mut tries = 0;
+    loop {
+        match portable::hold(dir) {
+            Err(e) if e.raw_os_error() == Some(SHARING_VIOLATION) && tries < 20 => tries += 1,
+            answer => return answer,
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+}
 
 /// Opens the database. The portable one may be damaged by a stick pulled out too early, or have an
 /// older folder beside it; the person hears about both.

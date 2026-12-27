@@ -97,19 +97,12 @@ jobs:
           New-Item -Path $policy -Force | Out-Null
           Set-ItemProperty -Path $policy -Name 'NewsRO.exe' -Value '--remote-debugging-port=9333'
           npm install --no-save --no-package-lock --prefix tests/windows playwright-core@1
-          # Process Monitor writes down every change that NewsRO and WebView2 make meanwhile.
-          Invoke-WebRequest https://download.sysinternals.com/files/ProcessMonitor.zip -OutFile monitor.zip
-          Expand-Archive monitor.zip C:\monitor
-          python -m pip install -q procmon-parser==0.4.0
-          python tests/windows/isolation.py filter C:\monitor\filter.pmc
-          Start-Process C:\monitor\Procmon64.exe '/AcceptEula /Quiet /Minimized /LoadConfig C:\monitor\filter.pmc /BackingFile C:\monitor\log.pml'
-          & C:\monitor\Procmon64.exe /WaitForIdle | Out-Default
+          . ./tests/windows/monitor.ps1
+          Start-Monitor
           $folder = Resolve-Path app/NewsRO
           node tests/windows/smoke.mjs "$folder\NewsRO.exe" report
           $smoke = $LASTEXITCODE
-          Start-Process C:\monitor\Procmon64.exe /Terminate -Wait
-          python tests/windows/isolation.py report C:\monitor\log.pml $folder | Tee-Object report/izolare.txt
-          if ($LASTEXITCODE) { $smoke = 1 }
+          if (-not (Stop-Monitor $folder, "$PWD\report")) { $smoke = 1 }
           exit $smoke
       - uses: actions/upload-artifact@v7
         if: always()
