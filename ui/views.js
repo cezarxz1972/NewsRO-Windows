@@ -54,10 +54,11 @@ function hydrationTargets() {
 function hydrateVisible(reset = false) {
   if (!state.active || document.visibilityState !== 'visible') return;
   if (reset === true) resetHydration();
-  const fresh = hydrationTargets().filter((a) => !hydrateSent.has(a.id) && (!a.author || !hasTime(a) || !a.imageUrl));
+  // The rest of a very long day is asked at the next drawing.
+  const fresh = hydrationTargets().filter((a) => !hydrateSent.has(a.id) && (!a.author || !hasTime(a) || !a.imageUrl)).slice(0, 400);
   if (!fresh.length) return;
   fresh.forEach((a) => hydrateSent.add(a.id));
-  const args = { articles: fresh.slice(0, 400), reset: hydrateReset };
+  const args = { articles: fresh, reset: hydrateReset };
   hydrateReset = false;
   invoke('hydrate_visible', args).catch(() => {});
 }

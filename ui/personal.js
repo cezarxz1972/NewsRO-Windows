@@ -21,7 +21,7 @@ function applySources(list) {
     SOURCES[c.id] = { name: c.name, custom: true, data: c.logo, light: c.logoIsLight };
     if (c.isEnabled) SOURCE_IDS.push(c.id);
   }
-  for (const id of search.sources) if (!SOURCE_IDS.includes(id)) search.sources.delete(id);
+  for (const { sources } of [search, state.briefing, state.edition]) for (const id of sources) if (!SOURCE_IDS.includes(id)) sources.delete(id);
   if (state.latestFilter !== 'all' && !SOURCE_IDS.includes(state.latestFilter)) state.latestFilter = 'all';
 }
 

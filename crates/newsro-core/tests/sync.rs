@@ -413,3 +413,57 @@ fn a_restored_backup_outlives_the_deletions_before_it() {
     run(&b, &dir.0);
     assert_eq!((ids(&a, Shelf::Saved).len(), ids(&b, Shelf::Saved).len()), (1, 1));
 }
+
+/// A story of a part of the ProTV site, read from a copy because the site lost it, arrives with
+/// everything the searches of the other computer ask about.
+#[test]
+fn a_recovered_protv_story_arrives_whole() {
+    let dir = TempFolder::new("recovered");
+    let (a, b) = (store(), store());
+    let url = "https://stirileprotv.ro/emisiuni/inspectorul-pro/reportaj-vechi.html";
+    let copy = format!("https://web.archive.org/web/20130105101010id_/{url}");
+    let story = Article {
+        id: url.into(),
+        source: Source::Protv,
+        url: url.into(),
+        title: "Reportaj vechi despre spitale".into(),
+        published_at: 1_357_300_000_000,
+        precision: Some(Precision::Day),
+        has_video: Some(true),
+        video_duration: Some(95),
+        archived_copy_url: Some(copy.clone()),
+        ..article(1)
+    };
+    let part = newsro_core::subsites::of_url(url).expect("a known part of the site").id;
+    a.upsert_articles(&mut [story.clone()]).unwrap();
+    a.add(Shelf::Saved, &story, now_ms()).unwrap();
+    let words = ExtractedArticle { published_at: Some(story.published_at), published_precision: Some(Precision::Day), archived_copy_url: Some(copy.clone()), ..text("Textul din copie") };
+    a.save_content(&story.id, &words).unwrap();
+    run(&a, &dir.0);
+    run(&b, &dir.0);
+
+    let here = b.get(&story.id).unwrap().unwrap();
+    assert_eq!((here.has_video, here.video_duration, here.archived_copy_url.as_deref(), here.precision), (Some(true), Some(95), Some(copy.as_str()), Some(Precision::Day)));
+    assert_eq!(b.subsite_counts().unwrap().get(part), Some(&1), "found under its part of the site");
+    let kept = b.offline_copy(&story.id).unwrap().unwrap();
+    assert_eq!((kept.published_precision, kept.archived_copy_url), (Some(Precision::Day), Some(copy)), "the reader says it is a copy, and only the day");
+    let before = dir.text();
+    for s in [&a, &b] {
+        assert_eq!(run(s, &dir.0), Report::default());
+    }
+    assert_eq!(dir.text(), before);
+}
+
+/// Only a page of the Wayback Machine is ever taken for a copy.
+#[test]
+fn another_address_is_not_a_copy() {
+    let dir = TempFolder::new("fake-copy");
+    let now = now_ms();
+    let file = mac_file(now).replace(r#""title":"Pensiile cresc","url""#, r#""archivedCopyURL":"https://alt.example/web/20130105101010id_/https://www.alt.ro/a","title":"Pensiile cresc","url""#);
+    assert!(file.contains("alt.example"));
+    std::fs::write(dir.file(), &file).unwrap();
+    let s = store();
+    run(&s, &dir.0);
+    assert_eq!(s.list(Shelf::Saved).unwrap()[0].archived_copy_url, None);
+    assert_eq!(dir.text(), file, "and the file keeps what the Mac wrote");
+}

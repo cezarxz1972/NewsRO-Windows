@@ -304,7 +304,9 @@ impl SavedArticle {
             blocks,
             gallery: self.gallery.clone().unwrap_or_default().into_iter().filter(|u| is_web(u)).collect(),
             video: None,
-            method: ExtractionMethod::SourceRules, published_precision: None, archived_copy_url: None,
+            method: ExtractionMethod::SourceRules,
+            published_precision: article.precision.filter(|_| self.has_verified_date),
+            archived_copy_url: None,
         })
     }
 }
@@ -769,7 +771,9 @@ mod tests {
             blocks: vec![Block::Heading { text: "Titlu mic".into() }, Block::Paragraph { text: "Textul.".into() }, Block::Image { url: "https://a.ro/i.jpg".into(), caption: None }],
             gallery: vec![],
             video: None,
-            method: ExtractionMethod::SourceRules, published_precision: None, archived_copy_url: None,
+            method: ExtractionMethod::SourceRules,
+            published_precision: article.precision,
+            archived_copy_url: None,
         };
         a.save_content(&article.id, &content).unwrap();
         a.put_folder(Folder { query: "buget".into(), ..Default::default() }, 5).unwrap();

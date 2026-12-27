@@ -1000,7 +1000,7 @@ function closeReader() {
   state.reader = null;
   drawTabs();
   reader.classList.remove('open');
-  setTimeout(() => { if (!reader.classList.contains('open')) { reader.hidden = true; $('#reader-body').innerHTML = ''; } }, 230);
+  setTimeout(() => { if (!state.reader) { reader.hidden = true; $('#reader-body').innerHTML = ''; } }, 230);
 }
 
 async function setReaderSize(delta) {

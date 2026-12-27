@@ -1330,9 +1330,29 @@ impl Store {
     /// story found here.
     pub(crate) fn write_library(conn: &Connection, shelf: Shelf, a: &Article, at: i64) -> Result<()> {
         conn.execute(
-            "INSERT OR IGNORE INTO articles (id, source, title, summary, url, image_url, published_at, category, is_noise, author, video, precision, seen_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
-            params![a.id, a.source.id(), a.title, a.summary, a.url, a.image_url, a.published_at, a.category.id(), a.is_noise, a.author, a.video, precision_to_i(a.precision), at],
+            "INSERT OR IGNORE INTO articles (id, source, title, summary, url, image_url, published_at, category, is_noise, author, video, precision,
+                outlet_updated_at, has_video, video_duration, seen_at, subsite_id, archived_copy_url)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
+            params![
+                a.id,
+                a.source.id(),
+                a.title,
+                a.summary,
+                a.url,
+                a.image_url,
+                a.published_at,
+                a.category.id(),
+                a.is_noise,
+                a.author,
+                a.video,
+                precision_to_i(a.precision),
+                a.outlet_updated_at,
+                a.has_video,
+                a.video_duration,
+                at,
+                subsites::of_article(a).map(|p| p.id),
+                a.archived_copy_url
+            ],
         )?;
         Self::put_on_shelf(conn, shelf, a, at)?;
         if let Some(author) = &a.author {

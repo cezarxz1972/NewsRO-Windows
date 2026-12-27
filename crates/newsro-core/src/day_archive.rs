@@ -662,6 +662,11 @@ impl DayArchive {
         Ok(archive::agerpres_listing(&String::from_utf8_lossy(&data), section))
     }
 
+    /// Online again: what no outlet answered before is asked the next time the day is opened.
+    pub fn forget_failures(&self) {
+        lock(&self.answers).retain(|(_, _, answer)| !answer.status.is_failure());
+    }
+
     /// Forgets what is kept for stepping from day to day.
     pub fn release_memory(&self) {
         lock(&self.sitemaps).clear();
