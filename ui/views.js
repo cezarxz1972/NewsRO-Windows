@@ -1,5 +1,5 @@
-// NewsRO views and helpers that sit on top of app.js: quick filters, hydration events, Briefing,
-// Ediție pe dată, Settings, the Reader's find bar and the copy / context menus.
+// NewsRO views and helpers that sit on top of app.js: quick filters, hydration events, Settings,
+// the Reader's find bar and the copy / context menus.
 // Loaded BEFORE app.js; everything here only runs on events, after app.js has defined its helpers.
 'use strict';
 
@@ -9,13 +9,14 @@ const softChecked = new Set();
 
 async function refreshSoft(articles) {
   const fresh = articles.filter((a) => !softChecked.has(a.id));
-  if (!fresh.length) return;
+  if (!fresh.length) return false;
   fresh.forEach((a) => softChecked.add(a.id));
   try {
     const [soft, bait] = await Promise.all([invoke('soft_ids', { articles: fresh }), invoke('clickbait_ids', { articles: fresh })]);
     soft.forEach((id) => state.soft.add(id));
     bait.forEach((id) => state.clickbait.add(id));
   } catch { /* the filter simply shows everything */ }
+  return true;
 }
 
 function toggleFilter(key) {
@@ -347,7 +348,7 @@ const exportBriefing = (format) => exported(() => {
 });
 
 /** The day as it is on screen: without what the quick filters hide. */
-const exportEdition = (format) => exported(() => invoke('export_review', { articles: state.edition.data.articles.filter((a) => !a.isNoise && passes(a)), format, day: state.edition.day }));
+const exportEdition = (format) => exported(() => invoke('export_review', { articles: editionArticles().filter(passes), format, day: state.edition.day }));
 
 // ---------- Reader: find in article (Ctrl+F) ----------
 
@@ -439,153 +440,6 @@ function bindFind() {
   });
 }
 
-// ---------- Briefing and Ediție pe dată: any day, any outlets ----------
-
-const FIRST_DAY = '2008-01-01';
-const PERIODS = [['morning', 'Dimineața'], ['evening', 'Seara'], ['allDay', 'Toată ziua']];
-const EDITION_DAYS = [['Ieri', 1, 0], ['Acum o săptămână', 7, 0], ['Acum un an', 0, 1], ['Acum 10 ani', 0, 10]];
-const hourFmt = new Intl.DateTimeFormat('en-GB', { timeZone: 'Europe/Bucharest', hour: '2-digit', hourCycle: 'h23' });
-const currentPeriod = () => (Number(hourFmt.format(Date.now())) < 13 ? 'morning' : 'evening');
-const shiftDay = (iso, days, years = 0) => {
-  const [y, m, d] = iso.split('-').map(Number);
-  return new Date(Date.UTC(y - years, m - 1, d + days)).toISOString().slice(0, 10);
-};
-const clampDay = (day) => [FIRST_DAY, day, isoDay(Date.now())].sort()[1];
-
-/** What was read no longer answers the question: the answer still on its way is dropped too. */
-function forget(p) {
-  p.token++;
-  Object.assign(p, { data: null, error: null });
-}
-
-/** `p`: state.briefing or state.edition. Only the answer to the last question is shown. */
-async function loadPage(p, view, ask) {
-  if (p.loading === p.token) return;
-  const token = p.loading = p.token;
-  // Several outlets picked in a row are asked for once.
-  if (p.isPicking) {
-    p.isPicking = false;
-    await new Promise((r) => { setTimeout(r, 450); });
-    if (p.token !== token) return;
-  }
-  let found;
-  try { found = { data: await ask() }; } catch (e) { found = { error: String(e) }; }
-  if (p.token !== token) return;
-  p.loading = null;
-  Object.assign(p, found);
-  if (state.view === view) render();
-}
-
-function pickOutlet(p, source) {
-  if (source === 'all') p.sources.clear(); else if (!p.sources.delete(source)) p.sources.add(source);
-  forget(p);
-  p.isPicking = true;
-  render();
-}
-
-/** "◀ [day] ▶" */
-const dayPicker = (name, day) => `<span class="day-nav"><button class="btn" id="${name}-prev" title="Ziua anterioară" aria-label="Ziua anterioară" ${day <= FIRST_DAY ? 'disabled' : ''}>◀</button>
-  <span class="date-pill"><input type="date" id="${name}-day" value="${day}" min="${FIRST_DAY}" max="${isoDay(Date.now())}" aria-label="Alege ziua"></span>
-  <button class="btn" id="${name}-next" title="Ziua următoare" aria-label="Ziua următoare" ${day >= isoDay(Date.now()) ? 'disabled' : ''}>▶</button></span>`;
-
-const names = (sources) => sources.map((s) => SOURCES[s]?.name ?? s).join(', ');
-const retryNotice = (text) => `<p class="notice">${esc(text)} <button class="btn" id="page-retry">Reîncearcă</button></p>`;
-
-const briefingDay = () => state.briefing.day ?? isoDay(Date.now());
-
-function reloadBriefing() {
-  forget(state.briefing);
-  if (state.view === 'briefing') render();
-}
-
-function renderBriefing() {
-  const b = state.briefing;
-  b.period ??= currentPeriod();
-  const found = b.data?.briefing;
-  setTitle('Briefing', found ? `${found.dateTitle} · ${found.periodLabel}` : '', true);
-  const head = `<div class="search-head">${dayPicker('brief', briefingDay())}<div class="pills">${PERIODS.map(([k, label]) => pill(`data-period="${k}"`, b.period === k, label)).join('')}</div></div>
-    ${outletChips('bsrc', b.sources)}`;
-  const page = $('#page');
-  if (b.error) { page.innerHTML = head + retryNotice(b.error); return; }
-  if (!found) {
-    page.innerHTML = head + '<div class="skeleton sk-line"></div>'.repeat(8);
-    loadPage(b, 'briefing', () => invoke('get_briefing', { day: b.day, period: b.period, sources: [...b.sources] }));
-    return;
-  }
-  const silent = found.silent.length ? retryNotice(`${found.silent.length === 1 ? 'Nu a răspuns' : 'Nu au răspuns'}: ${names(found.silent)}.`) : '';
-  const hourless = found.withoutHour && b.period !== 'allDay'
-    ? `<p class="notice">${counted(found.withoutHour, 'știre din această zi nu are', 'știri din această zi nu au')} ora publicării. <button class="btn" data-period="allDay">Arată toată ziua</button></p>` : '';
-  if (!found.sections.length) { page.innerHTML = `${head}${silent}${hourless}<div class="empty"><strong>Nicio știre în acest interval</strong>Alege altă perioadă, altă zi sau alte surse.</div>`; return; }
-  page.innerHTML = head + silent + found.sections.map((s) => `<h2 class="section-title">${esc(s.title)}</h2><div class="brief">${s.items.map((it) => {
-    remember(it.article);
-    return `<button class="brief-item ${state.read.has(it.article.id) ? 'read' : ''}" data-id="${esc(it.article.id)}"><span class="brief-time">${esc(it.time ?? '—')}</span>
-      <span><strong>${esc(it.headline)}</strong>${it.summary ? `<span class="brief-sum">${esc(it.summary)}</span>` : ''}
-      <span class="brief-src">${it.sources.map(mark).join('')}${it.sourceCount > 1 ? `${it.sourceCount} surse` : esc(SOURCES[it.sources[0]]?.name ?? '')}</span></span></button>`;
-  }).join('')}</div>`).join('') + hourless;
-}
-
-function setEdition(day) {
-  state.edition.day = clampDay(day);
-  reloadEdition();
-}
-
-function reloadEdition() {
-  forget(state.edition);
-  state.edition.shown = 120;
-  if (state.view === 'date') render();
-}
-
-async function askEdition() {
-  const { day, sources } = state.edition;
-  const data = await invoke('date_archive', { query: day, sources: [...sources] });
-  await refreshSoft(data.stories.flatMap((s) => [s.lead, ...s.related]));
-  if (state.view === 'date') resetHydration();
-  return data;
-}
-
-const monthLong = new Intl.DateTimeFormat('ro-RO', { month: 'long', timeZone: 'UTC' });
-
-function renderEdition() {
-  const e = state.edition;
-  e.day ??= isoDay(Date.now());
-  const d = e.data;
-  const [yy, mm, dd] = e.day.split('-').map(Number);
-  setTitle(`Știri ${dd} ${cap(monthLong.format(Date.UTC(yy, mm - 1, dd)))} ${yy}`, d ? d.title : '', true);
-  const statuses = d?.statuses ?? {};
-  const counts = {};
-  for (const a of d?.articles ?? []) if (!a.isNoise) counts[a.source] = (counts[a.source] ?? 0) + 1;
-  const head = `<div class="search-head">${dayPicker('edition', e.day)}
-    <div class="pills">${EDITION_DAYS.map(([label, days, years]) => `<button class="pill" data-edition-shift="${days}" data-years="${years}">${label}</button>`).join('')}</div></div>
-    ${outletChips('esrc', e.sources, d && Object.values(counts).reduce((n, x) => n + x, 0), (s) => (statuses[s] ? counts[s] ?? 0 : null), (s) => statuses[s]?.state === 'failed')}`;
-  const page = $('#page');
-  if (e.error) { page.innerHTML = head + retryNotice(e.error); return; }
-  if (!d) { page.innerHTML = head + skeleton(); loadPage(e, 'date', askEdition); return; }
-  const failed = Object.keys(statuses).filter((s) => statuses[s].state === 'failed');
-  const silent = failed.length ? retryNotice(`${failed.length === 1 ? 'Nu a răspuns' : 'Nu au răspuns'}: ${names(failed)}.`) : '';
-  const partial = Object.keys(statuses).filter((s) => statuses[s].state === 'unavailable').map((s) => `${SOURCES[s]?.name}: ${statuses[s].reason}`);
-  const notes = silent + (partial.length ? `<p class="notice">${esc(partial.join(' · '))}</p>` : '');
-  const stories = d.stories.filter((s) => !s.lead.isNoise && passes(s.lead));
-  let html = head + filterBar() + notes;
-  if (!stories.length) { page.innerHTML = html + '<div class="empty"><strong>Nicio știre găsită</strong>Încearcă altă zi sau alte surse.</div>'; return; }
-  const used = new Set();
-  const top = stories.slice(0, 7);
-  top.forEach((s) => used.add(s));
-  html += `<h2 class="section-title accent">Cele mai importante</h2><div class="top-grid">${card(top[0].lead, top[0], true)}<div class="side">${top.slice(1, 3).map((s) => card(s.lead, s)).join('')}</div></div>`;
-  if (top.length > 3) html += `<div class="grid" style="margin-top:16px">${top.slice(3, 7).map((s) => card(s.lead, s)).join('')}</div>`;
-  for (const [cat, label] of Object.entries(CATEGORIES)) {
-    const list = stories.filter((s) => !used.has(s) && s.lead.category === cat).slice(0, 4);
-    if (!list.length) continue;
-    list.forEach((s) => used.add(s));
-    html += `<h2 class="section-title">${esc(label)}</h2><div class="grid">${list.map((s) => card(s.lead, s)).join('')}</div>`;
-  }
-  const rest = stories.filter((s) => !used.has(s));
-  if (rest.length) {
-    html += `<h2 class="section-title">Toate știrile zilei</h2>${rows(rest.slice(0, e.shown).map((s) => row(s.lead, s)).join(''))}`;
-    if (rest.length > e.shown) html += `<button class="more-btn" id="edition-more">Mai multe (${rest.length - e.shown})</button>`;
-  }
-  page.innerHTML = html;
-}
-
 // ---------- Settings: Stocare & Curățare automată ----------
 
 const mb = (b) => `${(b / 1048576).toFixed(b < 10485760 ? 1 : 0)} MB`;
@@ -650,19 +504,10 @@ function onExtendProgress(p) {
 function bindViewControls() {
   bindMenu();
   document.addEventListener('click', async (e) => {
-    const t = e.target.closest('button, [data-period], [data-edition-shift]');
+    const t = e.target.closest('button');
     if (!t) return;
     if (t.dataset.siteCheck) { invoke('open_site_check', { source: t.dataset.siteCheck }).catch((err) => toast(String(err))); return; }
-    if (t.dataset.period) { state.briefing.period = t.dataset.period; reloadBriefing(); return; }
-    if (t.dataset.editionShift) { setEdition(shiftDay(isoDay(Date.now()), -Number(t.dataset.editionShift), Number(t.dataset.years))); return; }
-    if (t.dataset.bsrc) { pickOutlet(state.briefing, t.dataset.bsrc); return; }
-    if (t.dataset.esrc) { pickOutlet(state.edition, t.dataset.esrc); return; }
     switch (t.id) {
-      case 'brief-prev': case 'brief-next': state.briefing.day = clampDay(shiftDay(briefingDay(), t.id === 'brief-next' ? 1 : -1)); reloadBriefing(); break;
-      case 'edition-prev': setEdition(shiftDay(state.edition.day, -1)); break;
-      case 'edition-next': setEdition(shiftDay(state.edition.day, 1)); break;
-      case 'edition-more': state.edition.shown += 200; render(); break;
-      case 'page-retry': if (state.view === 'date') reloadEdition(); else reloadBriefing(); break;
       case 'clean-now': {
         t.disabled = true;
         const r = await invoke('clean_cache_now').catch((err) => { toast(String(err)); return null; });
@@ -678,13 +523,7 @@ function bindViewControls() {
   });
   document.addEventListener('change', async (e) => {
     const id = e.target.id;
-    // A year typed digit by digit is a real date long before it is the wanted one.
-    if (id === 'brief-day' || id === 'edition-day') {
-      if (!e.target.value || !e.target.validity.valid) return;
-      if (id === 'edition-day') setEdition(e.target.value);
-      else { state.briefing.day = e.target.value; reloadBriefing(); }
-    }
-    else if (id === 'set-interval') state.storage = await invoke('set_storage_settings', { interval: e.target.value }).catch(() => state.storage);
+    if (id === 'set-interval') state.storage = await invoke('set_storage_settings', { interval: e.target.value }).catch(() => state.storage);
     else if (id === 'set-limit') { state.storage = await invoke('set_storage_settings', { limitMb: Number(e.target.value) }).catch(() => state.storage); renderSettings(); }
   });
 }

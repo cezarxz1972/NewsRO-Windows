@@ -217,6 +217,15 @@ mod tests {
     use super::*;
     use crate::service::EngineConfig;
 
+    /// The window runs these on any thread; said here, a slip shows without building the app.
+    #[allow(dead_code)]
+    fn run_on_any_thread(engine: &Engine, query: &DateQuery, scope: &BriefingScope, stop: &Stop) {
+        fn is_send(_: impl Send) {}
+        is_send(engine.date_archive(query, &[], &[], stop, |_| {}));
+        is_send(engine.briefing(query.day, BriefingPeriod::AllDay, scope, &[], stop, |_| {}));
+        is_send(engine.extend_index(1, stop, |_, _, _| {}));
+    }
+
     #[tokio::test]
     async fn future_days_are_refused_without_network() {
         let engine = Engine::new(Arc::new(Store::in_memory().unwrap()), None, EngineConfig::default());

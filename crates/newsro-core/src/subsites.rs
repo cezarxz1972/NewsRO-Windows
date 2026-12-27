@@ -258,6 +258,11 @@ static ENCLOSING: LazyLock<HashMap<&'static str, BTreeSet<&'static str>>> = Lazy
     ALL.iter().map(|part| (part.id, ALL.iter().filter(|other| other.id != part.id && is_under(part, other)).map(|o| o.id).collect())).collect()
 });
 
+/// The parts `id` is filed under.
+pub fn enclosing(id: &str) -> Vec<&'static str> {
+    ENCLOSING.get(id).map(|outer| outer.iter().copied().collect()).unwrap_or_default()
+}
+
 pub fn by_id(id: &str) -> Option<&'static ProTvSubsite> {
     ALL.iter().find(|p| p.id == id)
 }

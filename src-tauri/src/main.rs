@@ -9,6 +9,7 @@
 
 mod alerts;
 mod commands;
+mod days;
 mod dialogs;
 mod editorial;
 mod extras;
@@ -24,7 +25,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64};
 use std::sync::{Arc, Mutex};
 
-use newsro_core::briefing::DailyBriefing;
+use newsro_core::day_archive::Stopper;
 use newsro_core::service::{Engine, EngineConfig, THUMBNAIL_FOLDER};
 use newsro_core::maintenance::{CacheMaintenanceService, Trigger};
 use newsro_core::research::Command;
@@ -35,7 +36,9 @@ pub struct AppState {
     pub engine: Arc<Engine>,
     pub maintenance: Arc<CacheMaintenanceService>,
     pub research: research::Research,
-    pub extend_cancel: Arc<AtomicBool>,
+    pub days: days::Days,
+    /// "Extinde indexul local" while it runs.
+    pub extending: Mutex<Option<Stopper>>,
     pub hydration_epoch: AtomicU64,
     /// A video is playing: the WebView2 cache must not be touched.
     pub video_active: AtomicBool,
@@ -43,10 +46,6 @@ pub struct AppState {
     pub last_alert_check: AtomicI64,
     /// Wakes the background check when the alert settings change.
     pub alerts_changed: Arc<tokio::sync::Notify>,
-    /// The Briefing on screen, for its export.
-    /// The Briefing on screen and the turn it was asked in.
-    pub briefing: Mutex<Option<(u64, DailyBriefing)>>,
-    pub briefing_turn: AtomicU64,
     /// Told once by the window: a damaged database was set aside.
     pub startup_notice: Mutex<Option<String>>,
 }
@@ -78,7 +77,7 @@ fn commands() -> Commands {
         commands::set_read,
         commands::soft_ids,
         commands::read_ids,
-        commands::get_briefing,
+        days::get_briefing,
         commands::citation,
         commands::save_markdown,
         commands::export_collection,
@@ -88,7 +87,9 @@ fn commands() -> Commands {
         commands::extend_index_start,
         commands::extend_index_cancel,
         commands::set_video_active,
-        commands::date_archive,
+        days::date_archive,
+        days::day_stop,
+        days::protv_parts,
         commands::get_article,
         commands::resolve_video,
         commands::library_list,
@@ -200,13 +201,12 @@ fn main() {
                 engine,
                 maintenance,
                 research: research::Research::default(),
-                extend_cancel: Arc::new(AtomicBool::new(false)),
+                days: days::Days::default(),
+                extending: Mutex::default(),
                 hydration_epoch: AtomicU64::new(0),
                 video_active: AtomicBool::new(false),
                 last_alert_check: AtomicI64::new(0),
                 alerts_changed: Arc::default(),
-                briefing: Mutex::default(),
-                briefing_turn: AtomicU64::default(),
                 startup_notice: Mutex::new(startup_notice),
             });
             // Launch + 5 s, low priority: never competes with the first feed load.
@@ -287,6 +287,7 @@ pub fn set_active(app: &tauri::AppHandle, state: &AppState, label: &str, active:
     } else {
         state.engine.suspend();
         state.research.send(Command::Pause);
+        state.days.interrupt();
     }
     if !active {
         let _ = app.emit("app-active", false);

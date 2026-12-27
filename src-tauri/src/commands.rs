@@ -2,18 +2,17 @@
 //! Results are plain serde structs (camelCase JSON); no network request ever leaves WebView2,
 //! so there are no CORS issues.
 
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use newsro_core::dates::CalendarDay;
-use std::sync::atomic::Ordering;
-
-use newsro_core::briefing::{BriefingPeriod, DailyBriefing};
 use newsro_core::citation::{self, ExportEntry};
+use newsro_core::dates::CalendarDay;
+use newsro_core::day_archive::Stopper;
 use newsro_core::finder::Match;
 use newsro_core::hygiene::Wanted;
 use newsro_core::maintenance::{AutoClearInterval, MaintenanceReport, StorageLimit, StorageUsage};
 use newsro_core::model::{Article, ArticleVideo, ExtractedArticle, Source, VideoKind};
-use newsro_core::service::{DateArchiveResult, Engine, FeedResult, HydrationUpdate, LatestResult};
+use newsro_core::service::{Engine, FeedResult, HydrationUpdate, LatestResult};
 use newsro_core::store::Shelf;
 use newsro_core::video::{is_hls, observator};
 use serde::{Deserialize, Serialize};
@@ -129,12 +128,6 @@ pub fn detect_date(query: String) -> Option<DetectedDate> {
     Engine::detect_date(&query).map(|q| DetectedDate { day: q.day.iso(), title: q.day.title(), keywords: q.keywords })
 }
 
-#[tauri::command]
-pub async fn date_archive(state: State<'_, AppState>, query: String, sources: Option<Vec<String>>) -> CmdResult<DateArchiveResult> {
-    let parsed = Engine::detect_date(&query).ok_or_else(|| "Data nu a fost recunoscută.".to_string())?;
-    Ok(state.engine.date_archive(&parsed, &self::sources(sources)).await)
-}
-
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OpenedPayload {
@@ -175,34 +168,7 @@ pub fn read_ids(state: State<'_, AppState>) -> Vec<String> {
     state.engine.store().read_ids(5000).map(|s| s.into_iter().collect()).unwrap_or_default()
 }
 
-// ---------- Briefing, citations, Markdown export ----------
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BriefingView {
-    pub briefing: DailyBriefing,
-    pub markdown: String,
-}
-
-#[tauri::command]
-pub async fn get_briefing(state: State<'_, AppState>, day: Option<String>, period: Option<BriefingPeriod>, sources: Option<Vec<String>>) -> CmdResult<BriefingView> {
-    let now = newsro_core::dates::now_ms();
-    let day = match day {
-        Some(d) => Engine::detect_date(&d).map(|q| q.day).ok_or_else(|| "Data nu a fost recunoscută.".to_string())?,
-        None => CalendarDay::containing(now),
-    };
-    let period = period.unwrap_or_else(|| BriefingPeriod::current(now));
-    let turn = state.briefing_turn.fetch_add(1, Ordering::SeqCst) + 1;
-    let briefing = state.engine.briefing(day, period, &self::sources(sources)).await;
-    let markdown = briefing.markdown();
-    let mut shown = state.briefing.lock().unwrap_or_else(|e| e.into_inner());
-    // A slow old day never takes the place of the one asked for after it.
-    if shown.as_ref().is_none_or(|(at, _)| *at < turn) {
-        *shown = Some((turn, briefing.clone()));
-    }
-    drop(shown);
-    Ok(BriefingView { markdown, briefing })
-}
+// ---------- Citations, Markdown export ----------
 
 /// Text for `Ctrl+Shift+C`: kind = "reference" | "link" | "text".
 #[tauri::command]
@@ -277,23 +243,25 @@ struct ExtendProgress {
 /// "Extinde indexul local (ultimele pagini)": progress arrives as `extend-progress` events.
 #[tauri::command]
 pub async fn extend_index_start(app: AppHandle, state: State<'_, AppState>, days: Option<u32>) -> CmdResult<usize> {
-    state.extend_cancel.store(false, Ordering::SeqCst);
-    let cancel = state.extend_cancel.clone();
+    let (stopper, stop) = Stopper::new();
+    // A run still going gives way to the new one.
+    if let Some(running) = state.extending.lock().unwrap_or_else(|e| e.into_inner()).replace(stopper) {
+        running.stop();
+    }
     let days = days.unwrap_or(14).clamp(1, 60);
-    let progress_app = app.clone();
-    let added = state
-        .engine
-        .extend_index(days, &cancel, move |day, days, added| {
-            let _ = progress_app.emit("extend-progress", ExtendProgress { day, days, added, done: false });
-        })
-        .await;
-    let _ = app.emit("extend-progress", ExtendProgress { day: days, days, added, done: true });
+    let tell = |day, added, done| {
+        let _ = app.emit("extend-progress", ExtendProgress { day, days, added, done });
+    };
+    let added = state.engine.extend_index(days, &stop, |day, _, added| tell(day, added, false)).await;
+    tell(days, added, true);
     Ok(added)
 }
 
 #[tauri::command]
 pub fn extend_index_cancel(state: State<'_, AppState>) {
-    state.extend_cancel.store(true, Ordering::SeqCst);
+    if let Some(running) = state.extending.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        running.stop();
+    }
 }
 
 #[tauri::command]

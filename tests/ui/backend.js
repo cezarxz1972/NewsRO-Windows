@@ -23,9 +23,25 @@
     video: a.hasVideo ? { kind: 'hls', url: 'https://media.example/v.m3u8', posterUrl: a.imageUrl, embedUrl: null } : null,
   });
 
-  const briefing = ({ day, period, sources }) => ({
-    markdown: '# Briefing',
+  const part = (id, displayName, category, group, path, within = []) => ({ id, displayName, category, group, within, pathPrefixes: [path], hosts: [], isLegacy: false, isVideoVertical: false });
+  const parts = [part('politic', 'Politic', 'news', 'Știri', '/stiri/politic'), part('inspectorul-pro', 'Inspectorul PRO', 'show', 'Emisiuni', '/stiri/inspectorul-pro'),
+    part('romania-te-iubesc', 'România, te iubesc!', 'show', 'Emisiuni', '/stiri/romania-te-iubesc'), part('show-buzz', 'Show Buzz', 'lifestyle', 'Magazin', '/show-buzz'), part('horoscop', 'Horoscop', 'lifestyle', 'Magazin', '/show-buzz/horoscop', ['show-buzz'])];
+  /** ProTV stories are spread over the site's parts. */
+  for (const a of stories.flatMap((s) => [s.lead, ...s.related])) {
+    if (a.source !== 'protv') continue;
+    const n = Number(a.id.match(/\d+$/)[0]);
+    a.url = a.id = `https://stirileprotv.ro${parts[n % 5].pathPrefixes[0]}/stire-${n}.html`;
+  }
+  const counts = (list) => list.reduce((all, a) => {
+    const p = a.source === 'protv' && parts.find((x) => a.url.includes(`${x.pathPrefixes[0]}/stire`));
+    if (p) all[p.id] = (all[p.id] ?? 0) + 1;
+    return all;
+  }, {});
+
+  const briefing = ({ question: { day, period, sources, subsites } }) => ({
+    markdown: '# Briefing', isInterrupted: false,
     briefing: { day: day ?? new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/Bucharest' }).format(now), dateTitle: `Ziua ${day}`, period, periodLabel: { morning: 'Dimineața', evening: 'Seara', allDay: 'Toată ziua' }[period], generatedAt: now + backend.calls.length, storyCount: 2, withoutHour: period === 'allDay' ? 0 : 3, silent: [],
+      scope: subsites.map((id) => parts.find((p) => p.id === id).displayName).join(', ') || null, subsiteCounts: { politic: 4, 'inspectorul-pro': 2 }, isLoading: false, progress: null,
       sections: [{ domain: 'politic', title: 'Politic', items: [
         { article: items[0], headline: items[0].title, summary: 'Pe scurt.', publishedAt: items[0].publishedAt, time: '14:05', sources: sources?.length ? sources : ['digi24', 'protv'], sourceCount: sources?.length || 2 },
         { article: items[1], headline: 'O știre veche fără oră', summary: '', publishedAt: items[1].publishedAt, time: null, sources: ['protv'], sourceCount: 1 }] }] },
@@ -34,7 +50,24 @@
   const day = ({ query, sources }) => {
     const chosen = sources?.length ? sources : outlets;
     const list = stories.filter((s) => chosen.includes(s.lead.source));
-    return { day: query, stories: list, referenceTime: now, title: `Ziua ${query}`, queryText: query, previousQuery: '', nextQuery: null, keywords: '', articles: list.flatMap((s) => [s.lead, ...s.related]).filter((a) => chosen.includes(a.source)), statuses: Object.fromEntries(chosen.map((s) => [s, { state: 'found', count: 5 }])) };
+    const articles = list.flatMap((s) => [s.lead, ...s.related]).filter((a) => chosen.includes(a.source));
+    return { day: query, stories: list, referenceTime: now, title: `Ziua ${query}`, queryText: query, previousQuery: '', nextQuery: null, keywords: '', articles, statuses: Object.fromEntries(chosen.map((s) => [s, { state: 'found', count: 5 }])),
+      subsiteCounts: counts(articles), isLoading: false, progress: null, isInterrupted: false };
+  };
+
+  /** The day as it is while Știrile ProTV is still being read; `finish` or "Oprește" ends it. */
+  const slowDay = (args) => {
+    const found = day(args);
+    const halfway = structuredClone(found);
+    halfway.isLoading = true;
+    halfway.progress = 'Arhivă Știrile ProTV · 14 mai 2012 · pagina 10118 · 18 articole găsite';
+    halfway.statuses.protv = { state: 'loading' };
+    setTimeout(() => backend.emit('day', { token: args.token, data: halfway }), 20);
+    return new Promise((done) => {
+      backend.finish = () => done(found);
+      backend.interrupt = () => done({ ...halfway, isLoading: false, progress: null, isInterrupted: true, statuses: { ...halfway.statuses, protv: { state: 'partial', count: 5 } } });
+      answers.day_stop = ({ token }) => { if (token === args.token) done({ ...halfway, isLoading: false, progress: null, statuses: { ...halfway.statuses, protv: { state: 'partial', count: 5 } } }); };
+    });
   };
 
   const settings = new Map();
@@ -49,7 +82,7 @@
       const a = stories.flatMap((s) => [s.lead, ...s.related]).find((x) => x.url === url);
       return { content: text(a), updated: null, saved: false, offline: false };
     },
-    get_briefing: briefing, date_archive: day,
+    get_briefing: briefing, date_archive: day, protv_parts: () => parts,
     app_info: () => ({ mica: false }), startup_notice: () => null, power_status: () => ({ onBattery: false, batterySaver: false, percent: null }),
     get_setting: ({ key }) => settings.get(key) ?? null, set_setting: ({ key, value }) => { settings.set(key, value); },
     library_list: () => items.filter((a) => saved.has(a.id)), library_is_saved: ({ id }) => saved.has(id),
@@ -76,7 +109,7 @@
 
   const listeners = {};
   const backend = window.backend = {
-    calls: [], answers, stories, items, article, read, fullscreen: false,
+    calls: [], answers, stories, items, article, read, slowDay, fullscreen: false,
     asked: (cmd) => backend.calls.filter((c) => c.cmd === cmd).map((c) => c.args),
     emit: (event, payload) => (listeners[event] ?? []).forEach((fn) => fn({ event, payload })),
   };

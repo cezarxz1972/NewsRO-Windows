@@ -92,9 +92,9 @@ await check('A Briefing of any day, from any outlets', async (page) => {
   await page.click('[data-period="allDay"]');
   await page.click('[data-bsrc="protv"]');
   await page.click('[data-bsrc="hotnews"]');
-  await until(page, () => document.querySelector('.brief-item') && backend.asked('get_briefing').at(-1).sources.length === 2);
-  same((await asked(page, 'get_briefing')).at(-1), { day: '2014-05-03', period: 'allDay', sources: ['protv', 'hotnews'] }, 'question');
-  same((await asked(page, 'get_briefing')).filter((q) => q.sources.length === 1).length, 0, 'questions while still choosing');
+  await until(page, () => document.querySelector('.brief-item') && backend.asked('get_briefing').at(-1).question.sources.length === 2);
+  same((await asked(page, 'get_briefing')).at(-1).question, { day: '2014-05-03', period: 'allDay', sources: ['protv', 'hotnews'], subsites: [], fresh: [] }, 'question');
+  same((await asked(page, 'get_briefing')).filter(({ question }) => question.sources.length === 1).length, 0, 'questions while still choosing');
   await shot(page, 'briefing');
   await choose(page, '#view-more', 'Exportă pentru Excel');
   const { generatedAt } = await page.evaluate(() => state.briefing.data.briefing);
@@ -119,7 +119,7 @@ await check('A slow old answer never replaces the newest', async (page) => {
   await page.evaluate(() => { setEdition('2012-01-01'); setEdition('2013-02-02'); });
   await until(page, () => state.edition.data?.day === '2013-02-02');
   await page.waitForTimeout(700);
-  same(await page.evaluate(() => [state.edition.data.day, document.querySelector('#view-subtitle').textContent]), ['2013-02-02', 'Ziua 2013-02-02'], 'edition');
+  same(await page.evaluate(() => [state.edition.data.day, document.querySelector('#view-title').textContent]), ['2013-02-02', 'Știri 2 Februarie 2013'], 'edition');
 });
 
 await check('An edition of any day, from any outlets', async (page) => {
@@ -140,6 +140,75 @@ await check('An edition of any day, from any outlets', async (page) => {
   const before = (await asked(page, 'date_archive')).length;
   await page.evaluate(() => { const f = document.querySelector('#edition-day'); f.value = '0201-05-03'; f.dispatchEvent(new Event('change', { bubbles: true })); });
   same((await asked(page, 'date_archive')).length, before, 'requests for year 201');
+});
+
+await check('A day is shown while it is read, and "Oprește" keeps what was found', async (page) => {
+  await page.evaluate(() => { backend.answers.date_archive = backend.slowDay; });
+  await view(page, 'date');
+  await page.waitForSelector('#day-stop');
+  await page.waitForSelector('#page .card');
+  same(await page.textContent('#day-status [role="status"]'), 'Arhivă Știrile ProTV · 14 mai 2012 · pagina 10118 · 18 articole găsite', 'progress');
+  await shot(page, 'editie-se-citeste');
+  // The date can be changed from the keyboard meanwhile.
+  await page.focus('#edition-prev');
+  await page.keyboard.press('Enter');
+  await until(page, () => backend.asked('date_archive').length === 2);
+  same(await page.evaluate(() => document.activeElement.id), 'edition-prev', 'focus');
+  await page.waitForSelector('#day-stop');
+  await page.click('#day-stop');
+  await page.waitForSelector('#page-retry');
+  same([await page.locator('#day-stop').count(), await page.textContent('#day-status .notice')], [0, 'Citită doar în parte: Știrile ProTV. Reîncearcă'], 'after the stop');
+  await page.click('#page-retry');
+  await until(page, () => backend.asked('date_archive').length === 3);
+  same((await asked(page, 'date_archive')).at(-1).fresh, ['protv'], 'asked again');
+});
+
+await check('A day goes on when the window is back', async (page) => {
+  await page.evaluate(() => { backend.answers.date_archive = backend.slowDay; });
+  await view(page, 'date');
+  await page.waitForSelector('#day-stop');
+  await page.evaluate(() => { backend.emit('app-active', false); backend.interrupt(); });
+  await until(page, () => state.edition.mustGoOn);
+  same((await asked(page, 'date_archive')).length, 1, 'requests while hidden');
+  await page.evaluate(() => backend.emit('app-active', true));
+  await until(page, () => backend.asked('date_archive').length === 2);
+  same((await asked(page, 'date_archive')).at(-1).fresh, ['protv'], 'only what is missing');
+});
+
+await check('The parts of the Știrile ProTV site', async (page) => {
+  await view(page, 'date');
+  await page.waitForSelector('#page .card');
+  need(!(await page.locator('[data-parts]').count()), 'the parts are offered without their outlet');
+  await page.click('[data-esrc="protv"]');
+  await until(page, () => state.edition.data);
+  await page.click('[data-parts="edition"]');
+  await page.waitForSelector('#menu button:has-text("Emisiuni")');
+  await shot(page, 'microsite-uri');
+  await page.click('#menu button:has-text("Emisiuni")');
+  await page.click('#menu button:has-text("Inspectorul PRO")');
+  same((await page.locator('#menu button').allTextContents()).map((t) => t.trim()), ['‹ Emisiuni', '✓Inspectorul PRO (2)', 'România, te iubesc! (2)'], 'the menu stays open');
+  await page.click('#menu button:has-text("te iubesc")');
+  await page.keyboard.press('Escape');
+  need(await page.evaluate(() => editionArticles().length && editionArticles().every((a) => /inspectorul|iubesc/.test(a.url))), 'another part is shown');
+  need((await page.$$eval('#page .part-tag', (all) => all.map((t) => t.textContent))).includes('· Inspectorul PRO'), 'no tag');
+  same(await page.textContent('#view-subtitle'), 'Știrile ProTV · Inspectorul PRO, România, te iubesc!', 'subtitle');
+  await shot(page, 'editie-emisiuni');
+  await view(page, 'briefing');
+  await page.click('[data-bsrc="protv"]');
+  await page.click('[data-parts="briefing"]');
+  await page.click('#menu button:has-text("Emisiuni")');
+  await page.click('#menu button:has-text("Inspectorul PRO")');
+  await until(page, () => backend.asked('get_briefing').at(-1)?.question.subsites.length === 1);
+  await page.click('[data-bsrc="protv"]');
+  same(await page.evaluate(() => state.briefing.parts.size), 0, 'parts without their outlet');
+});
+
+await check('The same day in another year', async (page) => {
+  await view(page, 'date');
+  await page.fill('#edition-day', '2024-02-29');
+  await page.selectOption('#edition-year', '2009');
+  same(await page.inputValue('#edition-day'), '2009-02-28', 'day');
+  same(await page.locator('#edition-year option').last().textContent(), '2008', 'the first year');
 });
 
 await check('Picking for the press review', async (page) => {
@@ -167,7 +236,7 @@ await check('A closed player gives its Play button back', async (page) => {
   await page.evaluate(() => { backend.emit('app-active', true); state.reader.content.video.embedUrl = null; backend.answers.resolve_video = () => ({ src: null, hls: false, embed: null, page: '' }); });
   await page.click('#play-btn');
   await page.click('#video-outside');
-  same(await asked(page, 'open_external'), [{ url: 'https://stirileprotv.ro/stire-1' }], 'the way out');
+  same(await asked(page, 'open_external'), [{ url: await page.evaluate(() => backend.items[1].url) }], 'the way out');
   await shot(page, 'video-indisponibil');
 });
 
@@ -313,6 +382,18 @@ await check('Search shows its filters and its menu', async (page) => {
   await shot(page, 'cautare');
   await choose(page, '#view-more', 'Salvează ca dosar');
   same(await page.inputValue('#folder-query'), 'buget', 'folder words');
+});
+
+await check('A day typed in the search field', async (page) => {
+  await page.evaluate(() => { backend.answers.detect_date = () => ({ title: '14 mai 2012', keywords: '' }); backend.answers.date_archive = backend.slowDay; });
+  await page.keyboard.press('Control+k');
+  await page.keyboard.type('14 mai 2012');
+  await page.waitForSelector('#day-stop');
+  await page.waitForSelector('#day-body .row');
+  await shot(page, 'cautare-zi');
+  await page.evaluate(() => backend.finish());
+  await page.waitForSelector('#day-stop', { state: 'detached' });
+  same(await page.locator('#page-retry').count(), 0, 'nothing to try again');
 });
 
 await check('A problem at launch stays on screen', async (page) => {

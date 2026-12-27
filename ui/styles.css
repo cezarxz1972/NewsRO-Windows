@@ -176,7 +176,9 @@ body.fullscreen .content, body.fullscreen .reader { border-radius: 0; border-lef
 .logo { display: inline-flex; align-items: center; height: 18px; }
 .logo img { height: 100%; width: auto; }
 .logo.square img { border-radius: 4px; }
-.card .body > .logo { align-self: flex-start; }
+.from { display: flex; align-items: center; gap: 7px; min-width: 0; }
+.part-tag { font-size: 12px; font-weight: 600; color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.brief-src .part-tag { font-size: inherit; font-weight: inherit; }
 @media (prefers-color-scheme: dark) { .logo.plate { background: #fff; padding: 2px 5px; border-radius: 4px; height: 22px; } }
 
 .video-badge { position: absolute; left: 8px; bottom: 8px; display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px 2px 6px; border-radius: 10px;

@@ -67,8 +67,9 @@ const state = {
   soft: new Set(),
   clickbait: new Set(),
   filters: { hardNews: false, hideRead: false, clickbait: false },
-  briefing: { period: null, day: null, sources: new Set(), data: null, error: null, token: 0 },
-  edition: { day: null, sources: new Set(), data: null, error: null, token: 0, shown: 120 },
+  // `parts`: of the Știrile ProTV site. `ask`: reads the day; the outlets named are asked again.
+  briefing: { period: null, day: null, sources: new Set(), parts: new Set(), data: null, error: null, ask: (fresh) => askBriefing(fresh) },
+  edition: { day: null, sources: new Set(), parts: new Set(), data: null, error: null, shown: 120, ask: (fresh) => askEdition(fresh) },
   serif: false,
   storage: null,
 };
@@ -167,7 +168,7 @@ const videoLength = (s) => [...(s >= 3600 ? [Math.floor(s / 3600)] : []), ...[Ma
 const videoBadge = (a, label = true) => (showsVideo(a) ? `<span class="video-badge">${PLAY}${a.videoDuration ? videoLength(a.videoDuration) : label ? 'Video' : ''}</span>` : '');
 
 /** Second line of a Latest row: outlet, author, how long ago and the outlet's last edit. */
-const wireMeta = (a) => `${mark(a.source)}<span>${esc(SOURCES[a.source]?.name)}</span>${authorSpan(a)}
+const wireMeta = (a) => `${mark(a.source)}<span>${esc(SOURCES[a.source]?.name)}</span>${partTag(a)}${authorSpan(a)}
   <span title="${esc(timesTooltip(a))}">· ${hasTime(a) ? `Publicat ${esc(ago(a.publishedAt))}` : '<span class="verifying">Se verifică ora publicării…</span>'}${outletEdit(a) ? ` · Actualizat ${esc(stamp(outletEdit(a)))}` : ''}</span>
   ${showsVideo(a) ? '<span>· ▶ Video</span>' : ''}${updatedPill(a)}${a.isNew ? '<span class="new-badge">NOU</span>' : ''}`;
 const wireTime = (a) => (hasTime(a) ? timeFmt.format(a.publishedAt) + (a.precision === 'second' ? `<small>:${secFmt.format(a.publishedAt).padStart(2, '0')}</small>` : '') : '<span class="verifying">…</span>');
@@ -184,7 +185,7 @@ function card(a, story, hero = false) {
   remember(a, story);
   const img = a.imageUrl ? `<div class="media"><img src="${hero ? wideThumb(a.imageUrl) : thumb(a.imageUrl)}" alt="" loading="lazy" decoding="async">${videoBadge(a)}</div>` : '';
   return `<button class="card ${hero ? 'hero' : ''} ${state.read.has(a.id) ? 'read' : ''}" data-id="${esc(a.id)}">${img}
-    <div class="body">${logo(a.source, hero ? 1.1 : 0.9)}<h2 class="title">${esc(a.title)}</h2>
+    <div class="body"><div class="from">${logo(a.source, hero ? 1.1 : 0.9)}${partTag(a)}</div><h2 class="title">${esc(a.title)}</h2>
     ${a.summary ? `<p class="summary">${esc(a.summary)}</p>` : ''}${metaLine(a, story)}</div></button>`;
 }
 
@@ -193,7 +194,7 @@ function row(a, story = null, highlight = '') {
   const title = highlight ? highlightTerms(a.title, highlight) : esc(a.title);
   const pic = a.imageUrl ? `<div class="thumb"><img src="${thumb(a.imageUrl, 240)}" alt="" loading="lazy" decoding="async">${videoBadge(a, false)}</div>` : '';
   return `<button class="row ${a.imageUrl ? '' : 'no-thumb'} ${state.read.has(a.id) ? 'read' : ''}" data-id="${esc(a.id)}">
-    <div>${logo(a.source, 0.8)}<h3 class="title">${title}</h3>${!pic && showsVideo(a) ? `<div class="meta">▶ Video${a.videoDuration ? ` · ${videoLength(a.videoDuration)}` : ''}</div>` : ''}${metaLine(a, story)}</div>${pic}</button>`;
+    <div><div class="from">${logo(a.source, 0.8)}${partTag(a)}</div><h3 class="title">${title}</h3>${!pic && showsVideo(a) ? `<div class="meta">▶ Video${a.videoDuration ? ` · ${videoLength(a.videoDuration)}` : ''}</div>` : ''}${metaLine(a, story)}</div>${pic}</button>`;
 }
 
 const rows = (html) => (html ? `<div class="rows">${html}</div>` : '');
@@ -974,8 +975,7 @@ function toggleSerif() {
 
 async function forceRefresh() {
   if (state.view === 'search' && search.query) { runSearch(); return; }
-  if (state.view === 'date') { reloadEdition(); return; }
-  if (state.view === 'briefing' && state.briefing.day && state.briefing.day !== isoDay(Date.now())) { reloadBriefing(); return; }
+  if (state.view === 'date' || (state.view === 'briefing' && briefingDay() !== isoDay(Date.now()))) { reloadDay(); return; }
   await Promise.all([loadFeed(true), loadLatest()]);
 }
 
@@ -1038,6 +1038,7 @@ function bind() {
   });
   bindFind();
   bindViewControls();
+  bindDays();
   bindPersonal();
   bindEditorial();
   bindExtras();
@@ -1147,6 +1148,7 @@ async function start() {
     invoke('read_ids').catch(() => []),
     invoke('get_setting', { key: 'quickFilters' }).catch(() => null),
     startPersonal(),
+    loadParts(),
   ]);
   state.read = new Set(readIds);
   try { Object.assign(state.filters, JSON.parse(filters ?? '{}')); } catch { /* defaults */ }
@@ -1162,12 +1164,13 @@ async function start() {
   watchPictures();
   listen('site-imported', (e) => onSiteImported(e.payload));
   listen('research', (e) => onResearch(e.payload));
+  listen('day', (e) => onDay(e.payload));
   listen('extend-progress', (e) => onExtendProgress(e.payload));
   listen('sync', (e) => onSync(e.payload));
   listen('app-active', (e) => {
     state.active = !!e.payload;
     setIdle();
-    if (!state.active) stopVideo(); else rowsAskedAgain();
+    if (!state.active) stopVideo(); else { rowsAskedAgain(); goOnReading(); }
     updateAutoRefresh();
   });
   listen('app-focus', (e) => {

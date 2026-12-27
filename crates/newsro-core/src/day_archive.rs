@@ -21,8 +21,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use futures::future::{join_all, select, Either};
-use futures::StreamExt;
+use futures::future::{join_all, select, BoxFuture, Either};
+use futures::{FutureExt, StreamExt};
 use tokio::sync::watch;
 
 use crate::archive::{self, ArchiveStatus, SitemapEntry};
@@ -46,6 +46,8 @@ const SITEMAP_FRESH: Duration = Duration::from_secs(600);
 const KEPT_SITEMAPS: usize = 4;
 /// Answers kept while the person changes outlets or the time of day: about three days of six outlets.
 const KEPT_ANSWERS: usize = 18;
+/// Stepping quickly from day to day asks nobody until it settles.
+const SETTLE: Duration = Duration::from_millis(250);
 /// Știrile ProTV may ask for a pause in the middle of a day; Agerpres wants a second between pages.
 const PROTV_LIMIT: Duration = Duration::from_secs(480);
 const AGERPRES_LIMIT: Duration = Duration::from_secs(75);
@@ -239,20 +241,19 @@ impl DayArchive {
             let reason = || ArchiveStatus::Unavailable { reason: "data este în viitor".into() };
             return sources.iter().map(|&source| DayAnswer { source, articles: Vec::new(), status: reason() }).collect();
         }
-        join_all(sources.iter().map(|&source| {
+        let mut outlets: Vec<BoxFuture<'_, DayAnswer>> = Vec::new();
+        for &source in sources {
             let known = if fresh.contains(&source) { None } else { self.known(source, day, now) };
             let on_update = on_update.clone();
-            async move {
-                match known {
-                    Some(answer) => {
-                        on_update(DayUpdate { source, articles: answer.articles.clone(), status: answer.status.clone(), note: None });
-                        answer
-                    }
-                    None => self.read_outlet(source, day, now, stop, on_update).await,
+            outlets.push(match known {
+                Some(answer) => {
+                    on_update(DayUpdate { source, articles: answer.articles.clone(), status: answer.status.clone(), note: None });
+                    std::future::ready(answer).boxed()
                 }
-            }
-        }))
-        .await
+                None => self.read_outlet(source, day, now, stop, on_update).boxed(),
+            });
+        }
+        join_all(outlets).await
     }
 
     fn known(&self, source: Source, day: CalendarDay, now: i64) -> Option<DayAnswer> {
@@ -272,6 +273,10 @@ impl DayArchive {
     }
 
     async fn read_outlet(&self, source: Source, day: CalendarDay, now: i64, stop: &Stop, on_update: OnUpdate) -> DayAnswer {
+        select(Box::pin(tokio::time::sleep(SETTLE)), Box::pin(stop.wait())).await;
+        if stop.is_asked() {
+            return DayAnswer { source, articles: Vec::new(), status: ArchiveStatus::Partial { count: 0 } };
+        }
         let found = Arc::new(DayBox { day, source, on_update: on_update.clone(), found: Mutex::default() });
         let waits: OnWait = {
             let found = found.clone();
@@ -402,7 +407,8 @@ impl DayArchive {
 
     async fn files(&self, urls: Vec<String>, day: CalendarDay, source: Source, found: &DayBox) -> Ending {
         let mut is_loaded = false;
-        let mut files = futures::stream::iter(urls.iter().map(|url| self.sitemap(url))).buffer_unordered(4);
+        let files: Vec<_> = urls.iter().map(|url| self.sitemap(url).boxed()).collect();
+        let mut files = futures::stream::iter(files).buffer_unordered(4);
         while let Some(file) = files.next().await {
             let Some(entries) = file else { continue };
             is_loaded = true;
@@ -506,8 +512,9 @@ impl DayArchive {
             let stories = if day.is_weekend() { None } else { self.agerpres_digest(day).await };
             stories.map(|s| found.add(s)).is_some()
         };
-        let sections = join_all(AGERPRES_SECTIONS.iter().map(|&(section, pace)| async move {
-            let stories = self.agerpres_section(section, pace, day, CalendarDay::containing(now)).await;
+        let today = CalendarDay::containing(now);
+        let sections = join_all(AGERPRES_SECTIONS.map(|(section, pace)| async move {
+            let stories = self.agerpres_section(section, pace, day, today).await;
             stories.map(|s| found.add(s)).is_some()
         }));
         let (has_digest, has_sections) = tokio::join!(digest, sections);

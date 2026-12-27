@@ -5,8 +5,11 @@
 
 const ALL_TIME = { period: { kind: 'all' }, label: 'Oricând' };
 const freshFilters = () => ({ sources: new Set(), mode: 'all', sort: 'relevance', when: ALL_TIME, videoOnly: false, deep: null, timeline: false, showsOutlets: false });
-/** `data`: the last snapshot. `asked`: rows asked for. `appeared`: rows already reported as seen. */
-const search = { query: '', token: 0, date: null, data: null, asked: 0, appeared: new Set(), footSeen: false, years: null, ...freshFilters() };
+/**
+ * `data`: the last snapshot. `asked`: rows asked for. `appeared`: rows already reported as seen.
+ * `date`: the single day typed instead of words, read by `day` (see days.js).
+ */
+const search = { query: '', token: 0, date: null, day: { data: null, error: null, ask: (fresh) => askTypedDay(fresh) }, data: null, asked: 0, appeared: new Set(), footSeen: false, years: null, ...freshFilters() };
 const MODES = [['all', 'Toate'], ['title', 'După titlu'], ['author', 'Autori']];
 const SORTS = [['relevance', 'Relevanță'], ['newest', 'Cele mai noi'], ['oldest', 'Cele mai vechi']];
 let searchDebounce = null;
@@ -28,6 +31,7 @@ async function runSearch() {
   const token = ++search.token;
   if (query !== search.query) search.deep = null;
   search.appeared.clear();
+  forget(search.day);
   Object.assign(search, { query, date: null, data: null, asked: 0 });
   invoke('research_end').catch(() => {});
   if (state.view !== 'search') { state.view = 'search'; highlightNav(); closeReader(); updateAutoRefresh(); }
@@ -35,26 +39,25 @@ async function runSearch() {
   const [detected, years] = await Promise.all([invoke('detect_date', { query }).catch(() => null), search.years ?? invoke('period_years').catch(() => null)]);
   if (token !== search.token) return;
   search.years = years;
-  if (detected) { searchDay(query, detected, token); return; }
+  if (detected) {
+    search.date = { title: detected.title, keywords: detected.keywords };
+    if (search.sort === 'relevance' && !detected.keywords) search.sort = 'newest';
+    render();
+    search.day.ask([]);
+    return;
+  }
   render();
   dossierButton(query, '#search-dossier');
   invoke('research_start', { token, query: searchArgs(), deep: search.deep }).catch((e) => toast(String(e)));
 }
 
 /** A typed day ("14 august 2023") opens the archives of that day. */
-async function searchDay(query, detected, token) {
-  search.date = { title: detected.title, keywords: detected.keywords, loading: true };
-  if (search.sort === 'relevance' && !detected.keywords) search.sort = 'newest';
-  render();
-  let day;
-  try {
-    day = await invoke('date_archive', { query, sources: selectedSources() });
-  } catch (e) {
-    day = { title: detected.title, error: String(e) };
-  }
-  if (token !== search.token) return;
-  search.date = day;
-  render();
+function askTypedDay(fresh) {
+  const { day } = search;
+  return readDay(day, 'date_archive', { query: search.query, sources: selectedSources(), fresh }, () => {
+    search.date = day.data ?? { ...search.date, error: day.error };
+    if (state.view === 'search') render();
+  });
 }
 
 /** The search view was left: nothing goes on behind it, and the next search starts unfiltered. */
@@ -63,6 +66,7 @@ function endSearch() {
   clearTimeout(searchDebounce);
   search.token++;
   search.appeared.clear();
+  forget(search.day);
   Object.assign(search, { query: '', date: null, data: null }, freshFilters());
   invoke('research_end').catch(() => {});
 }
@@ -105,16 +109,21 @@ function searchAuthor(name) {
 /** Untouched parts stay as they are: an open menu or a picture is not rebuilt at every snapshot. */
 function fill(selector, html) {
   const el = $(selector);
-  if (el && el.drawn !== html) { el.innerHTML = html; el.drawn = html; }
+  if (!el || el.drawn === html) return;
+  const at = el.contains(document.activeElement) ? document.activeElement.id : '';
+  el.innerHTML = html;
+  el.drawn = html;
+  // The keyboard stays on the button or field it was on.
+  if (at) document.getElementById(at)?.focus({ preventScroll: true });
 }
 
 const pill = (attributes, isOn, html) => `<button class="pill ${isOn ? 'active' : ''}" aria-pressed="${!!isOn}" ${attributes}>${html}</button>`;
 
-/** One pill per outlet; none chosen means all of them. `name`: the data attribute that is clicked. */
-function outletChips(name, chosen, total = null, count = () => null, isFailed = () => false) {
+/** One pill per outlet; none chosen means all of them. `name`: the data attribute that is clicked. `more`: what stands after them. */
+function outletChips(name, chosen, total = null, count = () => null, isFailed = () => false, more = '') {
   const n = (x) => (x == null ? '' : ` (${x})`);
   return `<div class="pills" role="group" aria-label="Surse">${pill(`data-${name}="all"`, !chosen.size, `Toate${n(total)}`)}${SOURCE_IDS.map((s) =>
-    pill(`data-${name}="${esc(s)}"${isFailed(s) ? ' title="Arhiva nu a răspuns"' : ''}`, chosen.has(s), `${mark(s)}${esc(SOURCES[s].name)}${n(count(s))}${isFailed(s) ? ' ⚠' : ''}`)).join('')}</div>`;
+    pill(`data-${name}="${esc(s)}"${isFailed(s) ? ' title="Arhiva nu a răspuns"' : ''}`, chosen.has(s), `${mark(s)}${esc(SOURCES[s].name)}${n(count(s))}${isFailed(s) ? ' ⚠' : ''}`)).join('')}${more}</div>`;
 }
 
 const sortMenu = () => `<select class="select" id="search-sort" aria-label="Sortare">${SORTS.map(([k, label]) => `<option value="${k}" ${search.sort === k ? 'selected' : ''}>${label}</option>`).join('')}</select>`;
@@ -353,23 +362,24 @@ function sortList(list, query) {
   return copy.sort((a, b) => score(b, query) - score(a, query) || b.publishedAt - a.publishedAt);
 }
 
-const STATUS_TEXT = { found: (s) => `${s.count}`, empty: () => 'nimic', failed: () => 'nu a răspuns', unavailable: (s) => s.reason };
-
 function renderDateSearch() {
   const d = search.date;
   const counts = {};
   for (const a of d.articles ?? []) counts[a.source] = (counts[a.source] ?? 0) + 1;
-  const chips = outletChips('ssrc', search.sources, d.articles?.length, (s) => (d.articles ? counts[s] ?? 0 : null));
-  setTitle('Arhivă', d.keywords?.length ? `„${[].concat(d.keywords).join(' ')}”` : '', true);
-  let html = `<div class="search-head"><span class="date-pill">📅 Arhiva: ${esc(d.title)}</span>
+  setTitle('Arhivă', d.keywords ? `„${d.keywords}”` : '', true);
+  const when = `<span class="date-pill">📅 Arhiva: ${esc(d.title)}</span>
     <span class="day-nav"><button class="btn" id="day-prev" ${d.previousQuery ? '' : 'disabled'}>◀ Ziua anterioară</button>
-    <button class="btn" id="day-next" ${d.nextQuery ? '' : 'disabled'}>Ziua următoare ▶</button></span></div>${chips}`;
-  if (d.loading) { $('#page').innerHTML = html + '<div class="skeleton sk-line"></div>'.repeat(8); return; }
-  if (d.error) { $('#page').innerHTML = html + `<p class="notice">${esc(d.error)}</p>`; return; }
-  const notes = Object.entries(d.statuses ?? {}).map(([s, st]) => `<span class="status-note" title="${esc(SOURCES[s]?.name)}">${mark(s)}${esc(STATUS_TEXT[st.state]?.(st) ?? '')}</span>`).join('');
-  html += `<div class="status-notes">${notes}</div>`;
-  const list = sortList(d.articles.filter((a) => !search.sources.size || search.sources.has(a.source)), d.keywords || '');
-  html += `<div class="search-section"><span>${list.length} articole</span><span>${esc(d.title)}</span></div>`;
-  html += list.length ? rows(list.slice(0, 400).map((a) => row(a, null, d.keywords)).join('')) : '<div class="empty"><strong>Niciun articol găsit</strong>Încearcă altă zi sau alte surse.</div>';
-  $('#page').innerHTML = html;
+    <button class="btn" id="day-next" ${d.nextQuery ? '' : 'disabled'}>Ziua următoare ▶</button></span>`;
+  const chips = outletChips('ssrc', search.sources, d.articles?.length, (s) => (d.articles ? counts[s] ?? 0 : null), (s) => isFailure(d.statuses?.[s]));
+  let status = '', body = '';
+  if (d.error) status = retryNotice(d.error);
+  else if (!d.articles) body = '<div class="skeleton sk-line"></div>'.repeat(8);
+  else {
+    const list = sortList(d.articles, d.keywords || '');
+    status = `${dayStatus(d)}
+      <div class="search-section"><span>${counted(list.length, 'articol', 'articole')}</span><span>${esc(d.title)}</span></div>`;
+    body = list.length ? rows(list.slice(0, 400).map((a) => row(a, null, d.keywords)).join(''))
+      : d.isLoading ? '<div class="skeleton sk-line"></div>'.repeat(8) : '<div class="empty"><strong>Niciun articol găsit</strong>Încearcă altă zi sau alte surse.</div>';
+  }
+  dayPage(when, chips, status, body);
 }

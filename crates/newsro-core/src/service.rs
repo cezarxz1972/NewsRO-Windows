@@ -327,6 +327,7 @@ impl Engine {
         self.paused.store(true, Ordering::SeqCst);
         self.generation.fetch_add(1, Ordering::SeqCst);
         self.memory.clear();
+        self.days.release_memory();
         // The article open in the Reader stays, so Ctrl+F still works in it afterwards.
         let mut articles = self.articles.lock().unwrap_or_else(|e| e.into_inner());
         let old = articles.len().saturating_sub(1);
