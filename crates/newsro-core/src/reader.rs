@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
 use futures::StreamExt;
@@ -31,6 +31,12 @@ pub const NO_ANSWER: &str = "Sursa nu a răspuns (timp depășit sau limită de 
 /// Most requests one step may spend on addresses that turn out not to exist.
 const MAX_ROUTES_PER_STEP: usize = 4;
 const MAX_SITEMAP: usize = 40 << 20;
+/// A listing page read a moment ago is still the same page.
+const PAGE_FRESH: Duration = Duration::from_secs(3 * 60);
+/// How long the routes of a search nobody continued are kept: what had to be looked up for them
+/// (an author page, the month being written) may be different later.
+const PLAN_FRESH: Duration = Duration::from_secs(20 * 60);
+const VOLUMES_FRESH: Duration = Duration::from_secs(3 * 3600);
 
 // ---------- Requests ----------
 
@@ -46,6 +52,7 @@ impl From<NetError> for Refusal {
         match e {
             NetError::Status(code) => Refusal::Status(code),
             NetError::BrowserCheck => Refusal::BrowserCheck,
+            NetError::Paused => Refusal::Status(429),
             NetError::TooLarge | NetError::Request(_) => Refusal::NoAnswer,
         }
     }
@@ -68,32 +75,47 @@ pub struct Paced {
     pub budget: Duration,
 }
 
+/// How long a page waits before it is asked for once more after "too many requests", a server out
+/// of breath or a dropped connection.
+const SECOND_TRY: Duration = Duration::from_secs(3);
+
 impl Paced {
-    async fn within<T>(&self, limit: Duration, work: impl std::future::Future<Output = Result<T, NetError>>) -> Result<T, Refusal> {
-        tokio::time::timeout(limit, work).await.map_or(Err(Refusal::NoAnswer), |r| r.map_err(Refusal::from))
+    /// Asks within `limit`, and once more when the first refusal looks like a passing one. A site
+    /// that names a longer pause than [`SECOND_TRY`] is not asked again here.
+    async fn ask<T, W>(&self, url: &str, limit: Duration, work: impl Fn() -> W) -> Result<T, Refusal>
+    where
+        W: std::future::Future<Output = Result<T, NetError>>,
+    {
+        let mut is_first = true;
+        loop {
+            self.http.wait_paced(url).await;
+            let answer = tokio::time::timeout(limit, work()).await;
+            let error = match answer {
+                Ok(Ok(found)) => return Ok(found),
+                Ok(Err(e)) => e,
+                Err(_) => return Err(Refusal::NoAnswer),
+            };
+            let named = self.http.breaker().remaining(url, crate::dates::now_ms()).unwrap_or_default();
+            if !is_first || named > SECOND_TRY || !(error.is_passing() || matches!(error, NetError::Status(429))) {
+                return Err(error.into());
+            }
+            is_first = false;
+            tokio::time::sleep(SECOND_TRY).await;
+        }
     }
 }
 
 impl Fetch for Paced {
     fn page<'a>(&'a self, url: &'a str) -> Answer<'a, Vec<u8>> {
-        Box::pin(async move {
-            self.http.wait_paced(url).await;
-            self.within(self.budget, self.http.get_bytes(url, false, &[], MAX_TEXT)).await
-        })
+        Box::pin(self.ask(url, self.budget, move || self.http.get_bytes(url, false, &[], MAX_TEXT)))
     }
 
     fn prefix<'a>(&'a self, url: &'a str, max: usize) -> Answer<'a, Vec<u8>> {
-        Box::pin(async move {
-            self.http.wait_paced(url).await;
-            self.within(self.budget, self.http.get_prefix(url, max)).await
-        })
+        Box::pin(self.ask(url, self.budget, move || self.http.get_prefix(url, max)))
     }
 
     fn if_changed<'a>(&'a self, url: &'a str, known: &'a Validators) -> Answer<'a, Option<(Vec<u8>, Validators)>> {
-        Box::pin(async move {
-            self.http.wait_paced(url).await;
-            self.within(Duration::from_secs(31), self.http.get_if_changed(url, known, MAX_SITEMAP)).await
-        })
+        Box::pin(self.ask(url, Duration::from_secs(31), move || self.http.get_if_changed(url, known, MAX_SITEMAP)))
     }
 }
 
@@ -161,10 +183,10 @@ type PlanKey = (Source, Vec<String>, MatchMode, Period, bool);
 pub struct ArchiveReader {
     fetch: Arc<dyn Fetch>,
     sitemaps: Arc<SitemapCache>,
-    plans: Mutex<Vec<(PlanKey, Arc<Plan>)>>,
+    plans: Mutex<Vec<(PlanKey, Instant, Arc<Plan>)>>,
     /// Pages the seeker looked at are often the ones read next.
-    recent: Mutex<Vec<(String, Loaded)>>,
-    observator: tokio::sync::Mutex<Option<Arc<Vec<Volume>>>>,
+    recent: Mutex<Vec<(String, Instant, Loaded)>>,
+    observator: tokio::sync::Mutex<Option<(Instant, Arc<Vec<Volume>>)>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -291,7 +313,7 @@ impl ArchiveReader {
         let mut is_missing = false;
         for &index in &order {
             let Some(endpoint) = endpoints.get(index) else { continue };
-            if let Some((_, known)) = lock(&self.recent).iter().find(|(url, _)| *url == endpoint.url) {
+            if let Some((.., known)) = lock(&self.recent).iter().find(|(url, read, _)| *url == endpoint.url && read.elapsed() < PAGE_FRESH) {
                 return Outcome::Page(known.clone());
             }
             if let Some(pause) = route.pause.filter(|_| page > 1) {
@@ -314,7 +336,8 @@ impl ArchiveReader {
                     }
                     if !endpoint.is_date_filtered && !loaded.dates.is_empty() {
                         let mut recent = lock(&self.recent);
-                        recent.push((endpoint.url.clone(), loaded.clone()));
+                        recent.retain(|(url, ..)| *url != endpoint.url);
+                        recent.push((endpoint.url.clone(), Instant::now(), loaded.clone()));
                         if recent.len() > 6 {
                             recent.remove(0);
                         }
@@ -407,10 +430,10 @@ impl ArchiveReader {
     }
 
     /// Observator's files hold 10,000 stories each in the order of their ids. What each covers is
-    /// read from its first few entries (16 KB), once per launch.
+    /// read from its first few entries (16 KB), a few times a day at most.
     async fn observator_archive(&self, now: i64) -> Result<Arc<Vec<Volume>>, String> {
         let mut known = self.observator.lock().await;
-        if let Some(volumes) = known.as_ref() {
+        if let Some((_, volumes)) = known.as_ref().filter(|k| k.0.elapsed() < VOLUMES_FRESH) {
             return Ok(volumes.clone());
         }
         let index = self.fetch.page(archive::OBSERVATOR_INDEX).await.map_err(reason)?;
@@ -436,7 +459,7 @@ impl ArchiveReader {
             }
         }
         let volumes = Arc::new(volumes);
-        *known = Some(volumes.clone());
+        *known = Some((Instant::now(), volumes.clone()));
         Ok(volumes)
     }
 
@@ -444,13 +467,16 @@ impl ArchiveReader {
 
     async fn plan(&self, source: Source, query: &Query, signed: &[String], now: i64) -> Result<Arc<Plan>, Refusal> {
         let key: PlanKey = (source, terms(&query.text), query.mode, query.period, query.sort == Sort::Relevance);
-        if let Some((_, plan)) = lock(&self.plans).iter().find(|(k, _)| *k == key) {
+        // The routes must stay the same while a search goes on: a cursor counts them.
+        if let Some((_, read, plan)) = lock(&self.plans).iter_mut().find(|(k, read, _)| *k == key && read.elapsed() < PLAN_FRESH) {
+            *read = Instant::now();
             return Ok(plan.clone());
         }
         let lookups = if query.mode == MatchMode::Author { self.look_up(source, query.text.trim(), signed, now).await? } else { Lookups::default() };
         let plan = Arc::new(plan::plan(source, query, &lookups, now));
         let mut plans = lock(&self.plans);
-        plans.push((key, plan.clone()));
+        plans.retain(|(k, ..)| *k != key);
+        plans.push((key, Instant::now(), plan.clone()));
         if plans.len() > 40 {
             plans.drain(..10);
         }

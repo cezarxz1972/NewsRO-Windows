@@ -314,12 +314,14 @@ impl Store {
 
     /// Removes the site; its saved articles and history stay readable.
     pub fn delete_custom_source(&self, id: &str) -> Result<()> {
-        let conn = self.conn();
+        let mut conn = self.conn();
+        // All three or none: a site half removed would leave rows the search index points to.
+        let tx = conn.transaction()?;
         // The library keeps its own copy, so saved articles stay.
-        conn.execute("DELETE FROM articles_fts WHERE rowid IN (SELECT rowid FROM articles WHERE source = ?1)", params![id])?;
-        conn.execute("DELETE FROM articles WHERE source = ?1", params![id])?;
-        conn.execute("DELETE FROM custom_sources WHERE id = ?1", params![id])?;
-        Ok(())
+        tx.execute("DELETE FROM articles_fts WHERE rowid IN (SELECT rowid FROM articles WHERE source = ?1)", params![id])?;
+        tx.execute("DELETE FROM articles WHERE source = ?1", params![id])?;
+        tx.execute("DELETE FROM custom_sources WHERE id = ?1", params![id])?;
+        Ok(tx.commit()?)
     }
 }
 

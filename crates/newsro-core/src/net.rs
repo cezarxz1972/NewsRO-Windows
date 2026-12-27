@@ -1,11 +1,14 @@
 //! One shared HTTP client (rustls, gzip/brotli, HTTP/2) with strict timeouts and size caps so the
 //! CPU and radio go back to idle quickly.
 
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::io::{Read, Write};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, ACCEPT_LANGUAGE, CACHE_CONTROL, PRAGMA, REFERER};
 
+use crate::breaker::{retry_after, Breaker};
 use crate::dates::now_ms;
 use crate::gate::SiteGate;
 use crate::sitemap_cache::Validators;
@@ -28,8 +31,59 @@ pub enum NetError {
     /// The site shows a check meant for a person: NewsRO stops asking for a while.
     #[error("site-ul cere o verificare în browser")]
     BrowserCheck,
+    /// The site asked for a pause that is not over.
+    #[error("site-ul cere o pauză între cereri")]
+    Paused,
     #[error(transparent)]
     Request(#[from] reqwest::Error),
+}
+
+impl NetError {
+    /// A connection that dropped or a server briefly out of breath: asking once more is worth it.
+    pub fn is_passing(&self) -> bool {
+        match self {
+            NetError::Status(code) => matches!(code, 500 | 502..=504 | 520..=524),
+            NetError::Request(e) => !e.is_timeout() && !e.is_builder() && !e.is_redirect(),
+            _ => false,
+        }
+    }
+}
+
+/// Pages kept so that a refresh can ask "anything new since?" and get a few bytes back (304).
+/// Only for sites that really say when a page changed; packed, and few.
+#[derive(Default)]
+struct Copies {
+    list: Mutex<VecDeque<(String, Validators, Arc<Vec<u8>>)>>,
+}
+
+impl Copies {
+    const MOST: usize = 24;
+    const LARGEST: usize = 3 << 20;
+
+    fn get(&self, url: &str) -> Option<(Validators, Arc<Vec<u8>>)> {
+        self.list.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|c| c.0 == url).map(|c| (c.1.clone(), c.2.clone()))
+    }
+
+    fn put(&self, url: &str, validators: Validators, text: &str) {
+        let mut list = self.list.lock().unwrap_or_else(|e| e.into_inner());
+        list.retain(|c| c.0 != url);
+        if (validators.etag.is_none() && validators.last_modified.is_none()) || text.len() > Copies::LARGEST {
+            return;
+        }
+        let mut out = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        if let Ok(packed) = out.write_all(text.as_bytes()).and_then(|()| out.finish()) {
+            list.push_back((url.to_string(), validators, Arc::new(packed)));
+        }
+        if list.len() > Copies::MOST {
+            list.pop_front();
+        }
+    }
+}
+
+fn unpacked(packed: &[u8]) -> Option<String> {
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(packed).read_to_string(&mut text).ok()?;
+    Some(text)
 }
 
 #[derive(Clone)]
@@ -37,6 +91,18 @@ pub struct Http {
     client: reqwest::Client,
     timeout: Duration,
     gate: Arc<SiteGate>,
+    breaker: Arc<Breaker>,
+    copies: Arc<Copies>,
+}
+
+/// What a page says about its own age. A `Last-Modified` equal to the moment of the answer is a
+/// clock, not a change (Agerpres and Kanal D print it so): it can never bring a "nothing new".
+fn validators_of(headers: &HeaderMap) -> Validators {
+    let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).map(str::to_string);
+    let time = |v: &Option<String>| v.as_deref().and_then(|v| chrono::DateTime::parse_from_rfc2822(v).ok()).map(|d| d.timestamp());
+    let (modified, answered) = (header("last-modified"), header("date"));
+    let is_clock = time(&modified).zip(time(&answered)).is_some_and(|(m, a)| (a - m).abs() < 60);
+    Validators { etag: header("etag"), last_modified: modified.filter(|_| !is_clock) }
 }
 
 fn is_browser_check(headers: &HeaderMap) -> bool {
@@ -77,7 +143,7 @@ impl Http {
             }))
             .build()
             .expect("HTTP client");
-        Http { client, timeout, gate: Arc::default() }
+        Http { client, timeout, gate: Arc::default(), breaker: Arc::default(), copies: Arc::default() }
     }
 
     pub fn timeout(&self) -> Duration {
@@ -87,6 +153,11 @@ impl Http {
     /// Which sites are paused because they asked for a browser check.
     pub fn gate(&self) -> &SiteGate {
         &self.gate
+    }
+
+    /// Which hosts are left alone because they keep failing or asked for a pause.
+    pub fn breaker(&self) -> &Breaker {
+        &self.breaker
     }
 
     /// Waits for the next free moment of a long reading of this site (see
@@ -124,7 +195,29 @@ impl Http {
         Ok(body)
     }
 
-    /// GET a page. `force` bypasses every intermediary cache (no conditional headers are ever sent).
+    /// A page that is read again and again (a feed, a homepage): the site is asked only for what
+    /// changed when it can tell, and the copy at hand answers when nothing did.
+    pub async fn get_current(&self, url: &str, force: bool) -> Result<String, NetError> {
+        let known = self.copies.get(url);
+        let mut headers = Vec::new();
+        if let Some((validators, _)) = &known {
+            headers.extend(validators.etag.as_deref().map(|v| ("if-none-match", v)));
+            headers.extend(validators.last_modified.as_deref().map(|v| ("if-modified-since", v)));
+        }
+        let response = match self.send(url, force, &headers, None).await {
+            Err(NetError::Status(304)) => match known.and_then(|(_, packed)| unpacked(&packed)) {
+                Some(text) => return Ok(text),
+                None => self.send(url, true, &[], None).await?,
+            },
+            other => other?,
+        };
+        let validators = validators_of(response.headers());
+        let text = String::from_utf8_lossy(&Self::read_capped(response, MAX_TEXT).await?).into_owned();
+        self.copies.put(url, validators, &text);
+        Ok(text)
+    }
+
+    /// GET a page. `force` bypasses every intermediary cache.
     pub async fn get_bytes(&self, url: &str, force: bool, extra: &[(&str, &str)], max: usize) -> Result<Vec<u8>, NetError> {
         Self::read_capped(self.send(url, force, extra, None).await?, max).await
     }
@@ -156,8 +249,7 @@ impl Http {
             Err(NetError::Status(304)) => return Ok(None),
             other => other?,
         };
-        let header = |name: &str| response.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_string);
-        let validators = Validators { etag: header("etag"), last_modified: header("last-modified") };
+        let validators = validators_of(response.headers());
         Ok(Some((Self::read_capped(response, max).await?, validators)))
     }
 
@@ -166,12 +258,15 @@ impl Http {
         if !self.gate.admits(url, force, now_ms()) {
             return Err(NetError::BrowserCheck);
         }
+        if !self.breaker.admits(url, true, now_ms()) {
+            return Err(NetError::Paused);
+        }
         let mut request = self.client.get(url);
         if let Some(timeout) = timeout {
             request = request.timeout(timeout);
         }
         if force {
-            request = request.header(CACHE_CONTROL, "no-cache, no-store, max-age=0").header(PRAGMA, "no-cache");
+            request = request.header(CACHE_CONTROL, "no-cache").header(PRAGMA, "no-cache");
         }
         for (k, v) in extra {
             if let (Ok(name), Ok(value)) = (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(v)) {
@@ -186,6 +281,12 @@ impl Http {
         let status = response.status();
         if status.as_u16() < 400 {
             self.gate.record_answer(url);
+        }
+        if matches!(status.as_u16(), 429 | 503) {
+            let asked = response.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(|v| retry_after(v, now_ms()));
+            if let Some(pause) = asked {
+                self.breaker.asked_to_wait(url, pause, now_ms());
+            }
         }
         if !status.is_success() {
             return Err(NetError::Status(status.as_u16()));
@@ -237,5 +338,88 @@ impl Http {
         let headers = response.headers().clone();
         let body = Self::read_capped(response, max).await?;
         Ok(RawResponse { status, headers, body })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Answers every connection with what `reply` makes of the request's text.
+    async fn server(reply: impl Fn(&str, usize) -> String + Send + Sync + 'static) -> (String, Arc<AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let count = Arc::new(AtomicUsize::new(0));
+        let (seen, reply) = (count.clone(), Arc::new(reply));
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let (seen, reply) = (seen.clone(), reply.clone());
+                tokio::spawn(async move {
+                    let mut buffer = vec![0u8; 8192];
+                    let n = socket.read(&mut buffer).await.unwrap_or(0);
+                    let text = String::from_utf8_lossy(&buffer[..n]).to_lowercase();
+                    let answer = reply(&text, seen.fetch_add(1, Ordering::SeqCst));
+                    let _ = socket.write_all(answer.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        (address, count)
+    }
+
+    fn http() -> Http {
+        Http::new(Duration::from_secs(5))
+    }
+
+    fn ok(headers: &str, body: &str) -> String {
+        format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n{body}", body.len())
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_feed_is_not_downloaded_twice() {
+        let (url, count) = server(|request, _| {
+            if request.contains("if-none-match: \"v1\"") {
+                "HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n".into()
+            } else {
+                ok("ETag: \"v1\"\r\n", "<rss>știri</rss>")
+            }
+        })
+        .await;
+        let http = http();
+        for force in [false, false, true] {
+            assert_eq!(http.get_current(&url, force).await.unwrap(), "<rss>știri</rss>");
+        }
+        assert_eq!(count.load(Ordering::SeqCst), 3);
+        // The address of one page never answers for another.
+        assert!(http.copies.get("http://altundeva/").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_clock_in_last_modified_is_no_proof_that_nothing_changed() {
+        let clock = "Date: Sun, 27 Dec 2026 02:54:46 GMT\r\nLast-Modified: Sun, 27 Dec 2026 02:54:45 GMT\r\n";
+        let (url, _) = server(move |request, i| {
+            assert!(!request.contains("if-modified-since"));
+            ok(clock, &format!("pagina {i}"))
+        })
+        .await;
+        let http = http();
+        assert_eq!(http.get_current(&url, false).await.unwrap(), "pagina 0");
+        assert_eq!(http.get_current(&url, false).await.unwrap(), "pagina 1");
+        let mut headers = HeaderMap::new();
+        headers.insert("date", HeaderValue::from_static("Sun, 27 Dec 2026 02:54:46 GMT"));
+        headers.insert("last-modified", HeaderValue::from_static("Sat, 26 Dec 2026 20:55:12 GMT"));
+        assert!(validators_of(&headers).last_modified.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_site_that_asks_for_a_pause_is_not_asked_again_before_it_is_over() {
+        let (url, count) = server(|_, _| "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 60\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()).await;
+        let http = http();
+        assert!(matches!(http.get_text(&url, false).await, Err(NetError::Status(429))));
+        assert!(matches!(http.get_text(&url, true).await, Err(NetError::Paused)));
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        assert!(NetError::Status(503).is_passing() && !NetError::Status(429).is_passing() && !NetError::Status(404).is_passing());
     }
 }

@@ -336,15 +336,7 @@ pub fn ordered_slugs(html: &str, source: Source, limit: usize) -> Vec<String> {
     out
 }
 
-static IMG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<img\b[^>]*>").unwrap());
 static BG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"background-image:\s*url\(['"]?([^'")]+)['"]?\)"#).unwrap());
-
-fn img_attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
-    let needle = format!(" {name}=\"");
-    let i = tag.find(&needle)?;
-    let rest = &tag[i + needle.len()..];
-    rest.find('"').map(|end| &rest[..end])
-}
 
 fn is_icon(v: &str) -> bool {
     let l = v.to_lowercase();
@@ -352,16 +344,7 @@ fn is_icon(v: &str) -> bool {
 }
 
 fn first_image(text: &str) -> Option<String> {
-    for m in IMG.find_iter(text) {
-        for a in ["data-src", "data-lazy-src", "src"] {
-            if let Some(v) = img_attr(m.as_str(), a) {
-                if (v.starts_with("http") || v.starts_with('/')) && !v.starts_with("data:") && !is_icon(v) {
-                    return Some(v.to_string());
-                }
-            }
-        }
-    }
-    None
+    crate::picture::first_in(text, |address, _| (address.starts_with("http") || address.starts_with('/')) && !is_icon(address))
 }
 
 fn upscale_wordpress(url: String) -> String {

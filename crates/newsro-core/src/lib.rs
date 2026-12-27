@@ -7,6 +7,7 @@
 pub mod alerts;
 pub mod archive;
 pub mod backup;
+pub mod breaker;
 pub mod briefing;
 pub mod citation;
 pub mod cleanup;
@@ -33,6 +34,7 @@ pub mod opml;
 pub mod net;
 pub mod parse;
 pub mod period;
+pub mod picture;
 pub mod pictures;
 pub mod plan;
 pub mod protv;

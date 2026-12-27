@@ -253,6 +253,14 @@ pub struct MaintenanceReport {
     pub bytes_after: u64,
 }
 
+struct Running<'a>(&'a AtomicBool);
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 pub struct CacheMaintenanceService {
     store: Arc<Store>,
     images: Option<PathBuf>,
@@ -317,6 +325,8 @@ impl CacheMaintenanceService {
         if self.running.swap(true, Ordering::SeqCst) {
             return MaintenanceReport { ran_at: now, ..Default::default() };
         }
+        // Also given back when a pass fails half-way, or no cleanup would ever run again.
+        let _running = Running(&self.running);
         let budget = self.limit().budget();
         let mut report = MaintenanceReport { ran_at: now, bytes_before: self.usage().total_bytes, ..Default::default() };
         let sitemaps = self.sitemaps();
@@ -351,7 +361,6 @@ impl CacheMaintenanceService {
             report.stale_files_removed = remove_stale(root, &[THUMBNAIL_FOLDER, SITEMAP_FOLDER], Duration::from_secs(24 * 3600).as_millis() as i64, now);
         }
         report.bytes_after = self.usage().total_bytes;
-        self.running.store(false, Ordering::SeqCst);
         report
     }
 }

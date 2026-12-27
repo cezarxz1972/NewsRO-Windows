@@ -187,7 +187,7 @@ impl Store {
         let mut rows = stmt.query(params![norm])?;
         let (mut articles, mut said, mut seen) = (Vec::new(), Vec::new(), HashSet::new());
         while let Some(row) = rows.next()? {
-            let article = Self::row_to_article(row)?;
+            let Ok(article) = Self::row_to_article(row) else { continue };
             if said.len() < QUOTE_LIMIT {
                 let body: Option<String> = row.get(body_column)?;
                 let new = statements(&entity, &article, body.as_deref()).into_iter().filter(|q| seen.insert(revisions::key(&q.text)));

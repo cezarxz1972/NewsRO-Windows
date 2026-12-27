@@ -3,8 +3,8 @@
 //! library (saved + history), bounded article bodies and small settings.
 //!
 //! Search runs strictly inside SQLite (`LIMIT`/`OFFSET`), never by loading the table into RAM:
-//! FTS5 prefix/phrase queries for the fast path plus `LIKE '%…%'` for mid-word and 1–2 letter
-//! substrings. Diacritics (including the legacy cedillas ş/ţ) are folded into `title_norm`,
+//! FTS5 prefix/phrase queries for the fast path, then the index's own word list for mid-word and
+//! 1–2 letter fragments, so no query ever scans the articles. Diacritics (including the legacy cedillas ş/ţ) are folded into `title_norm`,
 //! `summary_norm`, `author_norm`, `body_norm`, `source` and `url_slug` columns.
 
 use std::collections::{HashMap, HashSet};
@@ -42,6 +42,8 @@ pub const MAX_ARTICLES: i64 = 60_000;
 pub const BODY_TTL_MS: i64 = 7 * 24 * 3600 * 1000;
 pub const BODY_MAX_UNSAVED: i64 = 150;
 const SCHEMA_VERSION: i64 = 7;
+/// "Found again" is noted at most this often, so an unchanged refresh writes next to nothing.
+const SEEN_AGAIN_MS: i64 = 6 * 3_600_000;
 /// Per-article body text cap (characters) so one huge page never bloats the database.
 const BODY_MAX_CHARS: usize = 60_000;
 
@@ -173,10 +175,76 @@ fn fts_quote(term: &str) -> String {
     format!("\"{}\"", term.replace('"', ""))
 }
 
+/// How the database came up at launch.
+pub struct Opened {
+    pub store: Store,
+    /// The damaged database was set aside here, and a new one was started with everything that could
+    /// still be read from it.
+    pub damaged_copy: Option<PathBuf>,
+}
+
+/// Another program (a backup, an antivirus) may hold the file for a moment.
+const BUSY_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn is_damage(error: &StoreError) -> bool {
+    use rusqlite::ErrorCode::{DatabaseCorrupt, NotADatabase};
+    matches!(error, StoreError::Sqlite(e) if matches!(e.sqlite_error_code(), Some(DatabaseCorrupt | NotADatabase)))
+}
+
 impl Store {
     pub fn open(path: &Path) -> Result<Store> {
         let conn = Connection::open(path)?;
         Self::init(conn, Some(path.to_path_buf()))
+    }
+
+    /// Opens the database whatever state it is in. A damaged file is never deleted: it is renamed,
+    /// and what the person made themselves (saved articles, history, folders, added sites, settings,
+    /// read marks) is carried over to the new one row by row. A file that is only locked, or a disk
+    /// that refuses to be written, stays an error.
+    pub fn open_or_recover(path: &Path, now: i64) -> Result<Opened> {
+        match Self::open(path) {
+            Ok(store) => return Ok(Opened { store, damaged_copy: None }),
+            Err(e) if !is_damage(&e) => return Err(e),
+            Err(_) => {}
+        }
+        let named = |base: &Path, ext: &str| PathBuf::from(format!("{}{ext}", base.display()));
+        let copy = named(path, &format!(".deteriorat-{now}"));
+        std::fs::rename(path, &copy).map_err(|_| rusqlite::Error::InvalidPath(path.to_path_buf()))?;
+        for ext in ["-wal", "-shm"] {
+            let _ = std::fs::rename(named(path, ext), named(&copy, ext));
+        }
+        let store = Self::open(path)?;
+        store.salvage(&copy);
+        Ok(Opened { store, damaged_copy: Some(copy) })
+    }
+
+    /// Copies the rows of the person's own tables that a damaged database still gives.
+    fn salvage(&self, damaged: &Path) {
+        use rusqlite::types::Value;
+        let Ok(old) = Connection::open_with_flags(damaged, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY) else { return };
+        let conn = self.conn();
+        for table in ["library", "settings", "custom_sources", "smart_folders", "read_marks", "enriched_authors", "sync_records"] {
+            let names = |c: &Connection| -> Vec<String> {
+                let Ok(mut stmt) = c.prepare(&format!("SELECT name FROM pragma_table_info('{table}')")) else { return Vec::new() };
+                let names = stmt.query_map([], |r| r.get(0)).map(|rows| rows.flatten().collect()).unwrap_or_default();
+                names
+            };
+            let current = names(&conn);
+            let columns: Vec<String> = names(&old).into_iter().filter(|c| current.contains(c)).collect();
+            if columns.is_empty() {
+                continue;
+            }
+            let list = columns.join(", ");
+            let places = vec!["?"; columns.len()].join(", ");
+            let Ok(mut read) = old.prepare(&format!("SELECT {list} FROM {table}")) else { continue };
+            let Ok(mut rows) = read.query([]) else { continue };
+            while let Ok(Some(row)) = rows.next() {
+                let values: Vec<Value> = (0..columns.len()).filter_map(|i| row.get(i).ok()).collect();
+                if values.len() == columns.len() {
+                    let _ = conn.execute(&format!("INSERT OR REPLACE INTO {table} ({list}) VALUES ({places})"), params_from_iter(values));
+                }
+            }
+        }
     }
 
     pub fn in_memory() -> Result<Store> {
@@ -187,9 +255,11 @@ impl Store {
         // Small page cache and no mmap: the store must not grow the app's working set.
         // auto_vacuum must be set before the first page is written (or followed by a VACUUM) so
         // that files can really shrink on disk after cleanups.
+        conn.busy_timeout(BUSY_WAIT)?;
         conn.execute_batch("PRAGMA auto_vacuum=INCREMENTAL;")?;
         let auto_vacuum: i64 = conn.query_row("PRAGMA auto_vacuum", [], |r| r.get(0))?;
-        if auto_vacuum != 2 {
+        let renumbered = auto_vacuum != 2;
+        if renumbered {
             conn.execute_batch("VACUUM;")?;
         }
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-1024; PRAGMA mmap_size=0; PRAGMA temp_store=FILE;")?;
@@ -198,7 +268,26 @@ impl Store {
         if version < SCHEMA_VERSION {
             store.migrate(version)?;
         }
+        store.conn().execute_batch("CREATE VIRTUAL TABLE IF NOT EXISTS temp.articles_vocab USING fts5vocab(main, articles_fts, row);")?;
+        if renumbered {
+            // VACUUM may give the rows of `articles` other numbers, which the search index and the
+            // names point to.
+            store.rebuild_index()?;
+        }
         Ok(store)
+    }
+
+    /// Writes the whole search index again from the articles; the names are read again on their own.
+    pub fn rebuild_index(&self) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        tx.execute_batch("DELETE FROM articles_fts; DELETE FROM article_entities; UPDATE articles SET entities_v = NULL;")?;
+        let rows: Vec<i64> = tx.prepare("SELECT rowid FROM articles")?.query_map([], |r| r.get(0))?.flatten().collect();
+        for rowid in rows {
+            Self::reindex(&tx, rowid)?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     fn migrate(&self, from: i64) -> Result<()> {
@@ -319,10 +408,10 @@ impl Store {
     // ---------- FTS maintenance ----------
 
     pub(crate) fn reindex(conn: &Connection, rowid: i64) -> rusqlite::Result<()> {
-        conn.execute("DELETE FROM articles_fts WHERE rowid = ?1", params![rowid])?;
+        conn.prepare_cached("DELETE FROM articles_fts WHERE rowid = ?1")?.execute(params![rowid])?;
         let row = conn
+            .prepare_cached("SELECT title, summary, author, body_text, source, url FROM articles WHERE rowid = ?1")?
             .query_row(
-                "SELECT title, summary, author, body_text, source, url FROM articles WHERE rowid = ?1",
                 params![rowid],
                 |r| {
                     Ok((
@@ -337,18 +426,15 @@ impl Store {
             )
             .optional()?;
         if let Some((title, summary, author, body, source, url)) = row {
-            conn.execute(
-                "INSERT INTO articles_fts (rowid, title_norm, summary_norm, author_norm, body_norm, source, url_slug) VALUES (?1,?2,?3,?4,?5,?6,?7)",
-                params![
-                    rowid,
-                    fold(&title),
-                    fold(&summary),
-                    fold(author.as_deref().unwrap_or("")),
-                    fold(body.as_deref().unwrap_or("")),
-                    fold(Source::from_id(&source).map(Source::display_name).unwrap_or(&source)),
-                    fold(&slug(&url)),
-                ],
-            )?;
+            conn.prepare_cached("INSERT INTO articles_fts (rowid, title_norm, summary_norm, author_norm, body_norm, source, url_slug) VALUES (?1,?2,?3,?4,?5,?6,?7)")?.execute(params![
+                rowid,
+                fold(&title),
+                fold(&summary),
+                fold(author.as_deref().unwrap_or("")),
+                fold(body.as_deref().unwrap_or("")),
+                fold(Source::from_id(&source).map(Source::display_name).unwrap_or(&source)),
+                fold(&slug(&url)),
+            ])?;
         }
         Ok(())
     }
@@ -375,101 +461,92 @@ impl Store {
         let mut revised = 0;
         for a in articles.iter_mut() {
             let existing = tx
-                .query_row(
-                    "SELECT rowid, title, summary, previous_title, previous_summary, content_updated_at, precision, published_at, author, outlet_updated_at,
-                        has_video, video_duration FROM articles WHERE id = ?1",
-                    params![a.id],
-                    |r| {
-                        Ok((
-                            r.get::<_, i64>(0)?,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, String>(2)?,
-                            r.get::<_, Option<String>>(3)?,
-                            r.get::<_, Option<String>>(4)?,
-                            r.get::<_, Option<i64>>(5)?,
-                            r.get::<_, Option<i64>>(6)?,
-                            r.get::<_, i64>(7)?,
-                            r.get::<_, Option<String>>(8)?,
-                            r.get::<_, Option<i64>>(9)?,
-                            r.get::<_, Option<bool>>(10)?,
-                            r.get::<_, Option<u32>>(11)?,
-                        ))
-                    },
-                )
+                .prepare_cached(&format!("SELECT {ARTICLE_COLUMNS}, a.rowid, a.seen_at FROM articles a WHERE a.id = ?1"))?
+                .query_row(params![a.id], |r| Ok((Self::row_to_article(r)?, r.get::<_, i64>("rowid")?, r.get::<_, Option<i64>>("seen_at")?)))
                 .optional()?;
-            let mut title = a.title.clone();
-            let mut summary = a.summary.clone();
-            let (mut prev_title, mut prev_summary, mut updated_at) = (a.previous_title.clone(), a.previous_summary.clone(), a.content_updated_at);
-            if let Some((_, old_title, old_summary, p_title, p_summary, p_at, old_prec, old_published, old_author, old_update, old_video, old_duration)) = &existing {
-                a.has_video = a.has_video.max(*old_video);
-                a.video_duration = a.video_duration.or(*old_duration);
-                prev_title = p_title.clone().or(prev_title);
-                prev_summary = p_summary.clone().or(prev_summary);
-                updated_at = p_at.or(updated_at);
-                let placeholder = *old_title == title_from_slug(&a.url);
-                if !placeholder && is_meaningful_title_change(old_title, &a.title) {
-                    prev_title = Some(old_title.clone());
-                    updated_at = Some(now);
-                } else if !placeholder && !is_meaningful_title_change(old_title, &a.title) {
+            if let Some((old, ..)) = &existing {
+                a.has_video = a.has_video.max(old.has_video);
+                a.video_duration = a.video_duration.or(old.video_duration);
+                a.previous_title = old.previous_title.clone().or(a.previous_title.take());
+                a.previous_summary = old.previous_summary.clone().or(a.previous_summary.take());
+                a.content_updated_at = old.content_updated_at.or(a.content_updated_at);
+                let placeholder = old.title == title_from_slug(&a.url);
+                if !placeholder && is_meaningful_title_change(&old.title, &a.title) {
+                    a.previous_title = Some(old.title.clone());
+                    a.content_updated_at = Some(now);
+                } else if !placeholder {
                     // Whitespace / quote / entity noise: keep the stored wording (no flip-flopping).
-                    a.title = old_title.clone();
+                    a.title.clone_from(&old.title);
                 }
-                if !placeholder && is_meaningful_summary_change(old_summary, &a.summary) {
-                    prev_summary = Some(old_summary.clone());
-                    updated_at = Some(now);
+                if !placeholder && is_meaningful_summary_change(&old.summary, &a.summary) {
+                    a.previous_summary = Some(old.summary.clone());
+                    a.content_updated_at = Some(now);
                 }
-                if updated_at != *p_at {
+                if a.content_updated_at != old.content_updated_at {
                     revised += 1;
                 }
                 if a.summary.is_empty() {
-                    summary = old_summary.clone();
+                    a.summary.clone_from(&old.summary);
                 }
-                a.settle_date(*old_published, precision_from_i(*old_prec), *old_update);
+                a.settle_date(old.published_at, old.precision, old.outlet_updated_at);
                 if a.author.is_none() {
-                    a.author = old_author.clone();
+                    a.author.clone_from(&old.author);
                 }
-                title = a.title.clone();
+                if a.image_url.is_none() {
+                    a.image_url.clone_from(&old.image_url);
+                }
+                // A refresh finds mostly stories that did not change: nothing is written for them,
+                // apart from "found again" a few times a day.
+                let row = Article { url: a.url.clone(), source: a.source, video: a.video, ..old.clone() };
+                if *a == row {
+                    let (_, rowid, seen) = existing.as_ref().unwrap();
+                    if seen.is_none_or(|at| now - at >= SEEN_AGAIN_MS) {
+                        tx.prepare_cached("UPDATE articles SET seen_at = ?2 WHERE rowid = ?1")?.execute(params![rowid, now])?;
+                    }
+                    continue;
+                }
             }
-            a.previous_title = prev_title.clone();
-            a.previous_summary = prev_summary.clone();
-            a.content_updated_at = updated_at;
-            a.summary = summary.clone();
-            tx.execute(
+            tx.prepare_cached(
                 "INSERT INTO articles (id, source, title, summary, url, image_url, published_at, category, is_noise, author, video, precision,
                     previous_title, previous_summary, content_updated_at, outlet_updated_at, has_video, video_duration, seen_at)
                  VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)
                  ON CONFLICT(id) DO UPDATE SET title=excluded.title, summary=excluded.summary,
-                    image_url=COALESCE(excluded.image_url, articles.image_url),
-                    author=COALESCE(excluded.author, articles.author),
+                    image_url=excluded.image_url, author=excluded.author,
                     published_at=excluded.published_at, precision=excluded.precision,
                     category=excluded.category, is_noise=excluded.is_noise,
                     previous_title=excluded.previous_title, previous_summary=excluded.previous_summary,
                     content_updated_at=excluded.content_updated_at, outlet_updated_at=excluded.outlet_updated_at,
                     has_video=excluded.has_video, video_duration=excluded.video_duration, seen_at=excluded.seen_at",
-                params![
-                    a.id,
-                    a.source.id(),
-                    title,
-                    summary,
-                    a.url,
-                    a.image_url,
-                    a.published_at,
-                    a.category.id(),
-                    a.is_noise,
-                    a.author,
-                    a.video,
-                    precision_to_i(a.precision),
-                    prev_title,
-                    prev_summary,
-                    updated_at,
-                    a.outlet_updated_at,
-                    a.has_video,
-                    a.video_duration,
-                    now
-                ],
-            )?;
-            let rowid: i64 = tx.query_row("SELECT rowid FROM articles WHERE id = ?1", params![a.id], |r| r.get(0))?;
-            Self::reindex(&tx, rowid)?;
+            )?
+            .execute(params![
+                a.id,
+                a.source.id(),
+                a.title,
+                a.summary,
+                a.url,
+                a.image_url,
+                a.published_at,
+                a.category.id(),
+                a.is_noise,
+                a.author,
+                a.video,
+                precision_to_i(a.precision),
+                a.previous_title,
+                a.previous_summary,
+                a.content_updated_at,
+                a.outlet_updated_at,
+                a.has_video,
+                a.video_duration,
+                now
+            ])?;
+            let searchable_changed = existing.as_ref().is_none_or(|(old, ..)| old.title != a.title || old.summary != a.summary || old.author != a.author);
+            if searchable_changed {
+                let rowid = match &existing {
+                    Some((_, rowid, _)) => *rowid,
+                    None => tx.prepare_cached("SELECT rowid FROM articles WHERE id = ?1")?.query_row(params![a.id], |r| r.get(0))?,
+                };
+                Self::reindex(&tx, rowid)?;
+            }
         }
         // Rolling archive cap: the unsaved rows not found for the longest time go first.
         let count: i64 = tx.query_row("SELECT COUNT(*) FROM articles", [], |r| r.get(0))?;
@@ -501,7 +578,8 @@ impl Store {
         let category: String = row.get(7)?;
         Ok(Article {
             id: row.get(0)?,
-            source: Source::from_id(&source).unwrap_or(Source::Digi24),
+            // A source this version does not know is left out, never shown under another name.
+            source: Source::from_id(&source).ok_or_else(|| rusqlite::Error::InvalidColumnName(format!("source {source}")))?,
             title: row.get(2)?,
             summary: row.get(3)?,
             url: row.get(4)?,
@@ -548,9 +626,27 @@ impl Store {
         }
     }
 
+    /// Every word replaced by the indexed words that contain it (the most frequent ones when there
+    /// are very many). None when some word is part of no indexed word: nothing can match then.
+    fn fragment_expression(conn: &Connection, query: &ParsedQuery) -> Result<Option<String>> {
+        const MOST_WORDS: i64 = 400;
+        let mut stmt = conn.prepare_cached("SELECT term FROM temp.articles_vocab WHERE term LIKE ?1 ESCAPE '\\' ORDER BY doc DESC LIMIT ?2")?;
+        let mut parts = Vec::new();
+        for word in &query.words {
+            let terms: Vec<String> = stmt.query_map(params![format!("%{}%", escape_like(word)), MOST_WORDS], |r| r.get(0))?.flatten().collect();
+            if terms.is_empty() {
+                return Ok(None);
+            }
+            parts.push(format!("({})", terms.iter().map(|t| fts_quote(t)).collect::<Vec<_>>().join(" OR ")));
+        }
+        parts.extend(query.phrases.iter().map(|p| fts_quote(p)));
+        Ok(Some(parts.join(" AND ")))
+    }
+
     /// Diacritic-insensitive search over everything ever stored (no date cutoff), `limit`/`offset`
     /// paged in SQL. Fast path: FTS5 prefix/phrase `MATCH`. Words that are only a fragment of a
-    /// longer word ("ohan" in "Iohannis", or 1–2 letters) fall back to `LIKE '%…%'`. Every word
+    /// longer word ("ohan" in "Iohannis", or 1–2 letters) are looked up in the index's word list.
+    /// Every word
     /// must match (AND), in any of the columns (or only title/author per `mode`).
     pub fn search(&self, query: &str, mode: MatchMode, sources: &[Source], limit: usize, offset: usize) -> Result<Vec<Article>> {
         self.search_filtered(query, &Filter { mode, sources, ..Default::default() }, limit, offset)
@@ -605,24 +701,18 @@ impl Store {
             }
         }
 
-        // 2. Substring fallback (mid-word fragments, 1–2 letters), still inside SQLite.
+        // 2. Fragments from the middle of a word and 1–2 letters: the index's own word list says
+        // which whole words hold them, so no article is ever scanned.
         if found.len() < want {
-            let columns = match Self::column_for(mode) {
-                Some(c) => c.to_string(),
-                None => "(f.title_norm || ' ' || f.summary_norm || ' ' || f.author_norm || ' ' || f.body_norm || ' ' || f.source || ' ' || f.url_slug)".to_string(),
-            };
-            let col_expr = if mode == MatchMode::All { columns } else { format!("f.{columns}") };
-            let needles: Vec<String> = parsed.words.iter().chain(parsed.phrases.iter()).map(|w| format!("%{}%", escape_like(w))).collect();
-            let conds = needles.iter().map(|_| format!("{col_expr} LIKE ? ESCAPE '\\'")).collect::<Vec<_>>().join(" AND ");
-            let sql = format!(
-                "SELECT {ARTICLE_COLUMNS} FROM articles_fts f JOIN articles a ON a.rowid = f.rowid
-                 WHERE {conds} AND a.is_noise = 0{source_sql} ORDER BY a.published_at DESC LIMIT {want}"
-            );
-            let mut stmt = conn.prepare(&sql)?;
-            let rows = stmt.query_map(params_from_iter(needles.iter()), Self::row_to_article)?;
-            for a in rows.flatten() {
-                if seen.insert(a.id.clone()) {
-                    found.push(a);
+            if let Some(mut expr) = Self::fragment_expression(&conn, &parsed)? {
+                if let Some(col) = Self::column_for(mode) {
+                    expr = format!("{{{col}}} : ({expr})");
+                }
+                let mut stmt = conn.prepare(&sql)?;
+                for a in stmt.query_map(params![expr, want as i64], Self::row_to_article)?.flatten() {
+                    if seen.insert(a.id.clone()) {
+                        found.push(a);
+                    }
                 }
             }
         }
@@ -1298,6 +1388,120 @@ mod tests {
         assert!(store.list(Shelf::History).unwrap().is_empty());
         store.set_setting("readerSize", "20").unwrap();
         assert_eq!(store.setting("readerSize").unwrap().as_deref(), Some("20"));
+    }
+
+    fn dump(store: &Store) -> (i64, i64) {
+        let conn = store.conn();
+        let one = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+        (one("SELECT total_changes()"), one("SELECT seen_at FROM articles WHERE id = 'a'"))
+    }
+
+    #[test]
+    fn a_refresh_writes_nothing_for_stories_that_did_not_change() {
+        const T: i64 = 1_798_000_000_000;
+        let store = Store::in_memory().unwrap();
+        let mut list = [article("a", "Guvernul a aprobat bugetul pe 2027", T)];
+        store.upsert_articles_at(&mut list, T).unwrap();
+        let before = dump(&store);
+        store.upsert_articles_at(&mut [article("a", "Guvernul a aprobat bugetul pe 2027", T)], T + 60_000).unwrap();
+        assert_eq!(dump(&store), before);
+        // "Found again" is still noted, a few times a day.
+        store.upsert_articles_at(&mut [article("a", "Guvernul a aprobat bugetul pe 2027", T)], T + SEEN_AGAIN_MS).unwrap();
+        assert_eq!(dump(&store).1, T + SEEN_AGAIN_MS);
+        // A new picture or byline still arrives, and the byline can be searched.
+        let mut better = article("a", "Guvernul a aprobat bugetul pe 2027", T);
+        better.image_url = Some("https://hotnews.ro/a.jpg".into());
+        better.author = Some("Ana Pop".into());
+        store.upsert_articles_at(&mut [better], T + 120_000).unwrap();
+        assert_eq!(store.search("ana pop", MatchMode::Author, &[], 5, 0).unwrap()[0].image_url.as_deref(), Some("https://hotnews.ro/a.jpg"));
+        // The copy without them does not take them away, on screen either.
+        let mut poorer = [article("a", "Guvernul a aprobat bugetul pe 2027", T)];
+        store.upsert_articles_at(&mut poorer, T + 180_000).unwrap();
+        assert_eq!((poorer[0].author.as_deref(), poorer[0].image_url.is_some()), (Some("Ana Pop"), true));
+    }
+
+    fn folder(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("newsro-store-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_damaged_database_is_set_aside_and_the_persons_own_things_come_back() {
+        let dir = folder("damaged");
+        let path = dir.join("newsro.sqlite");
+        {
+            let store = Store::open(&path).unwrap();
+            let saved = article("a", "Un articol salvat", 5);
+            up(&store, &[saved.clone()]);
+            store.add(Shelf::Saved, &saved, 7).unwrap();
+            store.set_setting("theme", "dark").unwrap();
+            store.compact();
+        }
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[..16].fill(0);
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(Store::open(&path).is_err());
+        let opened = Store::open_or_recover(&path, 42).unwrap();
+        let copy = opened.damaged_copy.unwrap();
+        assert!(copy.exists() && copy.to_string_lossy().ends_with(".deteriorat-42"));
+        up(&opened.store, &[article("b", "După reparare", 9)]);
+        assert_eq!(opened.store.article_count().unwrap(), 1);
+        // A healthy file is opened as it is.
+        drop(opened.store);
+        assert!(Store::open_or_recover(&path, 43).unwrap().damaged_copy.is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn what_a_damaged_database_still_gives_is_carried_over() {
+        let dir = folder("salvage");
+        let old = dir.join("old.sqlite");
+        {
+            let store = Store::open(&old).unwrap();
+            let saved = article("a", "Un articol salvat", 5);
+            up(&store, &[saved.clone()]);
+            store.add(Shelf::Saved, &saved, 7).unwrap();
+            store.set_setting("theme", "dark").unwrap();
+            store.conn().execute("INSERT INTO read_marks (id, read_at) VALUES ('x', 3)", []).unwrap();
+        }
+        let store = Store::open(&dir.join("new.sqlite")).unwrap();
+        store.salvage(&old);
+        assert_eq!(store.list(Shelf::Saved).unwrap()[0].title, "Un articol salvat");
+        assert_eq!(store.setting("theme").unwrap().as_deref(), Some("dark"));
+        assert!(store.read_ids(10).unwrap().contains("x"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_old_file_is_made_shrinkable_without_mixing_up_its_search_index() {
+        let dir = folder("vacuum");
+        let path = dir.join("newsro.sqlite");
+        {
+            // As written before the database could shrink: rows deleted, numbers with gaps.
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("CREATE TABLE filler (x)").unwrap();
+            let store = Store { conn: Mutex::new(conn), path: Some(path.clone()) };
+            store.migrate(0).unwrap();
+            up(&store, &[article("a", "Prima", 1), article("b", "Cutremur la Vrancea", 2), article("c", "Alegeri la Cluj", 3)]);
+            store.conn().execute_batch("DELETE FROM articles_fts WHERE rowid = 1; DELETE FROM articles WHERE id = 'a'").unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.search("cutremur", MatchMode::All, &[], 5, 0).unwrap()[0].id, "b");
+        assert_eq!(store.search("alegeri", MatchMode::All, &[], 5, 0).unwrap()[0].id, "c");
+        assert_eq!(store.search("prima", MatchMode::All, &[], 5, 0).unwrap().len(), 0);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_source_from_a_newer_version_is_left_out_not_renamed() {
+        let store = Store::in_memory().unwrap();
+        up(&store, &[article("a", "Prima știre", 1), article("b", "A doua știre", 2)]);
+        store.conn().execute("UPDATE articles SET source = 'altceva' WHERE id = 'a'", []).unwrap();
+        let ids: Vec<String> = store.between(0, 10, &[]).unwrap().into_iter().map(|a| a.id).collect();
+        assert_eq!(ids, ["b"]);
     }
 
     #[test]

@@ -204,7 +204,7 @@ pub fn citation(state: State<'_, AppState>, kind: String, article: Article) -> C
     let author = state.engine.store().author(&article.id).ok().flatten().flatten().or_else(|| article.author.clone());
     let title = citation::citation_title(&article);
     Ok(match kind.as_str() {
-        "reference" => citation::reference(&article, author.as_deref(), Some(&title), None),
+        "reference" => citation::reference(&article, author.as_deref(), Some(&title)),
         "link" => citation::markdown_link(&article, Some(&title)),
         "text" => {
             let content = state.engine.cached_article(&article.url);
